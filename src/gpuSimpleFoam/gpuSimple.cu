@@ -172,7 +172,20 @@ struct DMesh
     //- cell -> boundary faces
     int *cbStart, *cbFace;
     double totalV;
+    //- buoyant mode (NULL otherwise): density on cells and boundary faces,
+    //  the drag coefficient Cf, e and w condition codes, gh on cells,
+    //  internal and boundary faces, inv(sum(Sf Sf/|Sf|)) for fvc::reconstruct
+    double *rho, *rhoB, *drag;
+    int *bEType, *bWType;
+    double *bPrt;
+    double *gh, *ghf, *ghfB, *recInv;
 };
+
+//- Kinematic viscosity at a cell or boundary face: mu/rho when buoyant
+__device__ inline double nuOf(const gsControls& ctl, const double* rho, const int i)
+{
+    return rho ? ctl.mu/rho[i] : ctl.nu;
+}
 
 
 // ---------------------------------------------------------------- kernels
@@ -647,6 +660,14 @@ __global__ void kUCells
             for (int i = 0; i < 3; i++) s += Cd[3*j+i]*uc[i];
             S[j] -= V*s;
         }
+    }
+
+    // -fvm::SuSp(Cf rho |U|, U): Cf >= 0, so all of it is implicit
+    if (m.drag)
+    {
+        const double* uc = U + 3*c;
+        D0 += m.V[c]*m.drag[c]*m.rho[c]
+             *sqrt(uc[0]*uc[0] + uc[1]*uc[1] + uc[2]*uc[2]);
     }
 
     double D = D0;
@@ -1232,12 +1253,12 @@ __global__ void kWallFn
     const double Cmu75 = pow(ctl.wfCmu, 0.75);
     const double kc = k[c];
     const double sk = sqrt(kc);
-    const double nuw = ctl.nu;
     double sA = 0, sG = 0, sE = 0;
     for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
     {
         const int b = m.cbFace[q];
         if (m.bEpsType[b] != GS_WALL_FUNCTION) continue;
+        const double nuw = nuOf(ctl, m.rhoB, b);
         const double y = m.bY[b];
         const double yPlus = Cmu25*y*sk/nuw;
         double G = 0, e;
@@ -1396,7 +1417,8 @@ __global__ void kSCells
     const DMesh m, const gsControls ctl, const int mode, const double alpha,
     const double* phi, const double* phiB, const double* x,
     const double* k, const double* eps, const double* Gk,
-    const double* rC1, const double* rMagS, SCoeffs sc
+    const double* rC1, const double* rMagS,
+    const double* divUc, const double* su, const double* sp, SCoeffs sc
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -1433,28 +1455,38 @@ __global__ void kSCells
     D0 -= netPhi;   // bounded Gauss
 
     const double V = m.V[c];
-    const double divU = netPhi/V;
-    const double kc = k[c], ec = eps[c];
+    // buoyant: phi is the mass flux, so divU comes from phi/rho_f and every
+    // model term carries rho (the compressible form of the same model)
+    const double divU = divUc ? divUc[c] : netPhi/V;
+    const double rc = m.rho ? m.rho[c] : 1.0;
     if (mode == 0)
     {
+        const double kc = k[c], ec = eps[c];
         if (ctl.realizable)
         {
             // realizableKE: C1 magS eps - Sp(C2 eps/(k + sqrt(nu eps)))
-            D0 += V*ctl.C2*ec/(kc + sqrt(ctl.nu*ec));
-            S += V*rC1[c]*rMagS[c]*ec;
+            D0 += V*rc*ctl.C2*ec/(kc + sqrt(nuOf(ctl, m.rho, c)*ec));
+            S += V*rc*rC1[c]*rMagS[c]*ec;
         }
         else
         {
-            const double cc = ((2.0/3.0)*ctl.C1 - ctl.C3)*divU;
-            D0 += V*(fmax(cc, 0.0) + ctl.C2*ec/kc);
-            S += V*(ctl.C1*Gk[c]*ec/kc - fmin(cc, 0.0)*ec);
+            const double cc = ((2.0/3.0)*ctl.C1 - ctl.C3)*rc*divU;
+            D0 += V*(fmax(cc, 0.0) + rc*ctl.C2*ec/kc);
+            S += V*(rc*ctl.C1*Gk[c]*ec/kc - fmin(cc, 0.0)*ec);
         }
+    }
+    else if (mode == 1)
+    {
+        const double kc = k[c], ec = eps[c];
+        const double cc = (2.0/3.0)*rc*divU;
+        D0 += V*(fmax(cc, 0.0) + rc*ec/kc);
+        S += V*(rc*Gk[c] - fmin(cc, 0.0)*kc);
     }
     else
     {
-        const double cc = (2.0/3.0)*divU;
-        D0 += V*(fmax(cc, 0.0) + ec/kc);
-        S += V*(Gk[c] - fmin(cc, 0.0)*kc);
+        // e (2) and w (3): the sources arrive assembled
+        if (sp) D0 += sp[c];
+        if (su) S += su[c];
     }
 
     double D = D0;
@@ -1565,11 +1597,11 @@ __global__ void kCopy(const int n, const double* a, double* b)
 
 //- boundEpsilon: eps = max(eps, Cmu k^2/(nutMaxCoeff nu)); realizableKE
 //  uses 0.09 rather than its variable Cmu
-__global__ void kBoundEps(const int n, const gsControls ctl, const double* k, double* eps)
+__global__ void kBoundEps(const int n, const gsControls ctl, const double* rho, const double* k, double* eps)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
-    eps[i] = fmax(eps[i], ctl.boundCmu*k[i]*k[i]/(ctl.nutMaxCoeff*ctl.nu));
+    eps[i] = fmax(eps[i], ctl.boundCmu*k[i]*k[i]/(ctl.nutMaxCoeff*nuOf(ctl, rho, i)));
 }
 
 //- realizableKE: rCmu (Shih's variable Cmu), C1 = max(eta/(5 + eta), 0.43)
@@ -1650,7 +1682,7 @@ __global__ void kBoundEpsB
     if (b >= m.nB) return;
     const int t = m.bEpsType[b];
     if (t != GS_ZERO_GRADIENT && t != GS_INLET_OUTLET) return;
-    const double v = fmax(epsb[b], ctl.boundCmu*kb[b]*kb[b]/(ctl.nutMaxCoeff*ctl.nu));
+    const double v = fmax(epsb[b], ctl.boundCmu*kb[b]*kb[b]/(ctl.nutMaxCoeff*nuOf(ctl, m.rhoB, b)));
     if (t == GS_INLET_OUTLET)
     {
         const double vf = phiB[b] < 0 ? 1.0 : 0.0;
@@ -1727,12 +1759,13 @@ __global__ void kNutB
     if (b >= m.nB) return;
     const int c = m.bCell[b];
     const int t = m.bNutType[b];
+    const double nu = nuOf(ctl, m.rhoB, b);
     double v;
     if (t == GS_WALL_FUNCTION)
     {
-        const double yPlus = pow(ctl.wfCmu, 0.25)*m.bY[b]*sqrt(k[c])/ctl.nu;
+        const double yPlus = pow(ctl.wfCmu, 0.25)*m.bY[b]*sqrt(k[c])/nu;
         v = yPlus > ctl.wfYPlusLam
-            ? ctl.nu*(yPlus*ctl.wfKappa/log(ctl.wfE*yPlus) - 1.0) : 0.0;
+            ? nu*(yPlus*ctl.wfKappa/log(ctl.wfE*yPlus) - 1.0) : 0.0;
     }
     else if (t == GS_ABL_WALL_FUNCTION)
     {
@@ -1740,15 +1773,15 @@ __global__ void kNutB
         const double y = m.bY[b];
         const double z0 = m.bZ0[b];
         const double uStar = pow(ctl.ablCmu, 0.25)*sqrt(k[c]);
-        const double yPlus = uStar*y/ctl.nu;
+        const double yPlus = uStar*y/nu;
         const double Edash = (y + z0)/z0;
-        v = ctl.nu*(yPlus*ctl.ablKappa/log(fmax(Edash, 1.0 + 1e-4)) - 1.0);
+        v = nu*(yPlus*ctl.ablKappa/log(fmax(Edash, 1.0 + 1e-4)) - 1.0);
     }
     else if (t == GS_ROUGH_WALL_FUNCTION)
     {
         // OpenFOAM's nutkRoughWallFunction::nut() and E(KsPlus, Cs)
         const double uStar = pow(ctl.wfCmu, 0.25)*sqrt(k[c]);
-        const double KsPlus = uStar*m.bZ0[b]/ctl.nu;
+        const double KsPlus = uStar*m.bZ0[b]/nu;
         const double Cs = m.bCs[b];
         double E = ctl.wfE;
         if (KsPlus >= 90.0)
@@ -1764,15 +1797,15 @@ __global__ void kNutB
             );
         }
         const double yPlus =
-            fmax(uStar*m.bY[b]/ctl.nu, 2.718281828459045/E);
+            fmax(uStar*m.bY[b]/nu, 2.718281828459045/E);
         // limited to a factor of two per iteration, as OpenFOAM does
         const double old = nutb[b];
         v = fmax
         (
             fmin
             (
-                ctl.nu*fmax(yPlus*ctl.wfKappa/log(E*yPlus) - 1.0, 0.0),
-                fmax(2.0*old, ctl.nu)
+                nu*fmax(yPlus*ctl.wfKappa/log(E*yPlus) - 1.0, 0.0),
+                fmax(2.0*old, nu)
             ),
             0.5*old
         );
@@ -1790,7 +1823,7 @@ __global__ void kNutB
         }
         const double magUp = sqrt(d2);
         const double magGradU = magUp*m.bDelta[b];
-        double ut = sqrt((nutb[b] + ctl.nu)*magGradU);
+        double ut = sqrt((nutb[b] + nu)*magGradU);
         if (ut > rootVSmall)
         {
             int iter = 0;
@@ -1800,10 +1833,10 @@ __global__ void kNutB
                 const double kUu = fmin(ctl.wfKappa*magUp/ut, 50.0);
                 const double fkUu = exp(kUu) - 1.0 - kUu*(1.0 + 0.5*kUu);
                 const double f =
-                    -ut*y/ctl.nu + magUp/ut
+                    -ut*y/nu + magUp/ut
                   + (1.0/ctl.wfE)*(fkUu - kUu*kUu*kUu/6.0);
                 const double df =
-                    y/ctl.nu + magUp/(ut*ut)
+                    y/nu + magUp/(ut*ut)
                   + (1.0/ctl.wfE)*kUu*fkUu/ut;
                 const double utNew = ut + f/df;
                 err = fabs((ut - utNew)/ut);
@@ -1811,7 +1844,7 @@ __global__ void kNutB
             }
             while (ut > rootVSmall && err > 0.01 && ++iter < 10);
         }
-        v = fmax(0.0, ut*ut/(magGradU + rootVSmall) - ctl.nu);
+        v = fmax(0.0, ut*ut/(magGradU + rootVSmall) - nu);
     }
     else if (t == GS_FIXED_VALUE)
     {
@@ -1823,7 +1856,279 @@ __global__ void kNutB
         v = nut[c];
     }
     nutb[b] = v;
-    nuB[b] = ctl.nu + v;
+    nuB[b] = nu + v;
+}
+
+// ---------------------------------------------------------------- buoyant
+
+//- rho nuEff = mu + rho nut (cells or boundary faces)
+__global__ void kMuEff(const int n, const double mu, const double* rho, const double* nut, double* out)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = mu + rho[i]*nut[i];
+}
+
+//- Diffusivity rho (lamRho + nut/sigma) + lamConst
+__global__ void kGammaRho
+(
+    const int n, const double* rho, const double* nut, const double sigma,
+    const double lamConst, const double lamRho, double* gam, const double* sigmaEach
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    gam[i] = rho[i]*(lamRho + nut[i]/(sigmaEach ? sigmaEach[i] : sigma)) + lamConst;
+}
+
+//- thermo.correct() for a Boussinesq fluid with constant Cv:
+//  T = eT0 + e/Cv, rho = rho0 (1 - beta (T - T0)).  clamp: fvConstraint
+//  limitTemperature on the cells first.
+//  shortcut: limitTemperature's clamp of the non-fixed boundary values is
+//  not applied, add it if a case ever runs into the limits at a boundary
+__global__ void kRhoFromE(const int n, const gsControls ctl, const int clamp, double* e, double* rho)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double T = ctl.eT0 + e[i]/ctl.Cv;
+    if (clamp && ctl.TMax > ctl.TMin && (T < ctl.TMin || T > ctl.TMax))
+    {
+        T = fmin(fmax(T, ctl.TMin), ctl.TMax);
+        e[i] = (T - ctl.eT0)*ctl.Cv;
+    }
+    rho[i] = ctl.rho0*(1.0 - ctl.beta*(T - ctl.T0));
+}
+
+//- Ekp = 0.5 |U|^2 + p/rho of a cell, with p = p_rgh + rho gh
+__device__ inline double ekpCell
+(
+    const DMesh& m, const double* U, const double* p, const int c
+)
+{
+    const double* u = U + 3*c;
+    return 0.5*(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]) + p[c]/m.rho[c] + m.gh[c];
+}
+
+//- Right-hand side of the energy equation: the host's source, rho (U & g)
+//  and -fvc::div(phi, Ekp) by bounded Gauss upwind
+__global__ void kESource
+(
+    const DMesh m, const gsControls ctl, const double* phi, const double* phiB,
+    const double* U, const double* Ub, const double* p, const double* pb,
+    const double* suHost, double* su
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double ekc = ekpCell(m, U, p, c);
+    double s = 0, netPhi = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int nb = m.cfNbr[q];
+        if (e >= 0)
+        {
+            const double ph = phi[e];
+            s += ph*(ph >= 0 ? ekc : ekpCell(m, U, p, nb));
+            netPhi += ph;
+        }
+        else
+        {
+            const double ph = phi[~e];
+            s -= ph*(ph >= 0 ? ekpCell(m, U, p, nb) : ekc);
+            netPhi -= ph;
+        }
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        const double* ub = Ub + 3*b;
+        const double ekb =
+            0.5*(ub[0]*ub[0] + ub[1]*ub[1] + ub[2]*ub[2])
+          + pb[b]/m.rhoB[b] + m.ghfB[b];
+        s += phiB[b]*ekb;
+        netPhi += phiB[b];
+    }
+    const double* u = U + 3*c;
+    su[c] =
+        suHost[c]
+      + m.V[c]*m.rho[c]*(u[0]*ctl.g[0] + u[1]*ctl.g[1] + u[2]*ctl.g[2])
+      - (s - netPhi*ekc);
+}
+
+//- div(phi/interpolate(rho)), the divergence of the volumetric flux
+__global__ void kDivU(const DMesh m, const double* phi, const double* phiB, double* divU)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double s = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int f = e >= 0 ? e : ~e;
+        const double wf = m.w[f];
+        const double rf = wf*m.rho[m.own[f]] + (1.0 - wf)*m.rho[m.nei[f]];
+        s += (e >= 0 ? 1.0 : -1.0)*phi[f]/rf;
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        s += phiB[b]/m.rhoB[b];
+    }
+    divU[c] = s/m.V[c];
+}
+
+__global__ void kMul(const int n, const double* a, const double* b, double* out)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i]*b[i];
+}
+
+//- Internal faces of the p_rgh equation: ghGradRhof = -ghf snGrad(rho) |Sf|,
+//  phiHbyA = interpolate(rho) (Sf & interpolate(HbyA)) + rhorAUf ghGradRhof
+//  and the matrix coefficient rhorAUf |Sf| nonOrthDeltaCoeffs
+__global__ void kBuoyFaces
+(
+    const DMesh m, const gsControls ctl, const double* HbyA,
+    const double* rhorAU, const double* gRho,
+    double* ghGrad, double* phiHbyA, double* g
+)
+{
+    const int f = blockIdx.x*blockDim.x + threadIdx.x;
+    if (f >= m.nF) return;
+    const int o = m.own[f], n = m.nei[f];
+    const double wf = m.w[f];
+    const double orth = m.nodc[f]*(m.rho[n] - m.rho[o]);
+    double cg = 0;
+    if (ctl.laplacianCorrected)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            cg += m.corr[3*f+i]*(wf*gRho[3*o+i] + (1.0 - wf)*gRho[3*n+i]);
+        }
+        if (ctl.laplacianCorrected == 2)
+        {
+            cg *= fmin
+            (
+                ctl.laplacianLimit*fabs(orth)
+               /((1.0 - ctl.laplacianLimit)*fabs(cg) + 2.220446049250313e-16),
+                1.0
+            );
+        }
+    }
+    const double ggr = -m.ghf[f]*(orth + cg)*m.magSf[f];
+    ghGrad[f] = ggr;
+    double sh = 0;
+    for (int j = 0; j < 3; j++)
+    {
+        sh += m.Sf[3*f+j]*(wf*HbyA[3*o+j] + (1.0 - wf)*HbyA[3*n+j]);
+    }
+    const double rf = wf*rhorAU[o] + (1.0 - wf)*rhorAU[n];
+    phiHbyA[f] = (wf*m.rho[o] + (1.0 - wf)*m.rho[n])*sh + rf*ggr;
+    g[f] = rf*m.magSf[f]*m.nodc[f];
+}
+
+//- Boundary faces of the p_rgh equation.  FB is the face's part of
+//  ghGradRhof + p_rghEqn.flux()/rhorAUf that does not depend on the new
+//  p_rgh; pGradB the fixedFluxPressure gradient (constrainPressure)
+__global__ void kBuoyBFaces
+(
+    const DMesh m, const double* HbyA, const double* Ub, const double* rAU,
+    const double* pb, double* phiHbyAB, double* pic, double* pbc,
+    double* FB, double* pGradB
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const int c = m.bCell[b];
+    const double rb = m.rhoB[b];
+    const double rAb = rb*rAU[c];
+    const double ggr = -m.ghfB[b]*m.bDelta[b]*(rb - m.rho[c])*m.bMagSf[b];
+    const double* sf = m.bSf + 3*b;
+    const double* ub = Ub + 3*b;
+    double sh = 0;
+    if (m.bUType[b] != GS_SYMMETRY)
+    {
+        const double* h = m.bUType[b] == GS_FIXED_VALUE ? ub : HbyA + 3*c;
+        sh = sf[0]*h[0] + sf[1]*h[1] + sf[2]*h[2];
+    }
+    const double flux0 = rb*sh + rAb*ggr;
+    pic[b] = 0;
+    pbc[b] = 0;
+    pGradB[b] = 0;
+    if (m.bPType[b] == GS_FIXED_VALUE)
+    {
+        const double gb = rAb*m.bMagSf[b]*m.bDelta[b];
+        pic[b] = -gb;
+        pbc[b] = -gb*pb[b];
+        phiHbyAB[b] = flux0;
+        FB[b] = ggr;
+    }
+    else if (m.bPType[b] == GS_FIXED_FLUX)
+    {
+        const double fu = rb*(sf[0]*ub[0] + sf[1]*ub[1] + sf[2]*ub[2]);
+        phiHbyAB[b] = fu;
+        FB[b] = ggr - (flux0 - fu)/rAb;
+        pGradB[b] = (flux0 - fu)/(m.bMagSf[b]*rAb);
+    }
+    else
+    {
+        phiHbyAB[b] = flux0;
+        FB[b] = ggr;
+    }
+}
+
+//- fixedFluxPressure faces: value = cell value + gradient/deltaCoeffs
+__global__ void kFixedFluxP(const DMesh m, const double* p, const double* pGradB, double* pb)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB || m.bPType[b] != GS_FIXED_FLUX) return;
+    pb[b] = p[m.bCell[b]] + pGradB[b]/m.bDelta[b];
+}
+
+//- netForce.relax(fvc::reconstruct(ghGradRhof + p_rghEqn.flux()/rhorAUf),
+//  alpha); gp holds -netForce, so the momentum source and the velocity
+//  corrector read it as they read grad(p)
+__global__ void kNetForce
+(
+    const DMesh m, const double alpha, const double* p, const double* pb,
+    const double* rhorAU, const double* g, const double* fc, const int useCorr,
+    const double* ghGrad, const double* FB, double* gp
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double v[3] = {0, 0, 0};
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int f = e >= 0 ? e : ~e;
+        const int o = m.own[f], n = m.nei[f];
+        const double wf = m.w[f];
+        const double rf = wf*rhorAU[o] + (1.0 - wf)*rhorAU[n];
+        double fl = g[f]*(p[n] - p[o]);
+        if (useCorr) fl += fc[f];
+        const double F = (ghGrad[f] - fl/rf)/m.magSf[f];
+        for (int j = 0; j < 3; j++) v[j] += m.Sf[3*f+j]*F;
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        double F = FB[b];
+        if (m.bPType[b] == GS_FIXED_VALUE)
+        {
+            F -= m.bMagSf[b]*m.bDelta[b]*(pb[b] - p[c]);
+        }
+        F /= m.bMagSf[b];
+        for (int j = 0; j < 3; j++) v[j] += m.bSf[3*b+j]*F;
+    }
+    const double* R = m.recInv + 9*c;
+    for (int j = 0; j < 3; j++)
+    {
+        const double nf = R[3*j]*v[0] + R[3*j+1]*v[1] + R[3*j+2]*v[2];
+        const double old = gp[3*c+j];
+        gp[3*c+j] = alpha > 0 && alpha < 1 ? old + alpha*(-nf - old) : -nf;
+    }
 }
 
 } // anonymous namespace
@@ -1865,7 +2170,15 @@ struct gsSolverImpl
     double *tCmu, *tC1, *tMagS;   // realizableKE
     SCoeffs sc;
     std::vector<double> accSHost;
-    int prevSIters[2] = {1, 1};
+    int prevSIters[4] = {1, 1, 1, 1};
+
+    // buoyant: e and w (cells, boundary, inlet reference), their sources,
+    // grad(rho), rho rAU, the buoyancy flux and the boundary helpers
+    double *e = nullptr, *eb, *eRef, *w, *wb, *wRef;
+    double *eSu, *eSp, *wSu, *wSp, *tSu, *tDivU;
+    double *gRho, *rhorAU, *ghGrad, *FB, *pGradB;
+    //- sources of the scalar being solved (modes 2 and 3)
+    const double *curSu = nullptr, *curSp = nullptr;
 
     // AmgX
     AMGX_config_handle rsrcCfg;
@@ -1942,16 +2255,34 @@ struct gsSolverImpl
         double& rInit, double& rFinal, int& iters
     )
     {
-        kGamma<<<blocks(m.nC), TPB>>>(m.nC, tnut, sigma, ctl.nu, tGam);
-        kGamma<<<blocks(m.nB), TPB>>>(m.nB, tnutb, sigma, ctl.nu, tGamB);
+        if (ctl.buoyant)
+        {
+            // k, epsilon: rho nut/sigma + mu; e: rho nut/Prt + kappa/Cv;
+            // w: rho (nut/Sct + Dm)
+            const double lamConst = mode == 2 ? ctl.alphaLam : mode == 3 ? 0.0 : ctl.mu;
+            const double lamRho = mode == 3 ? ctl.Dm : 0.0;
+            kGammaRho<<<blocks(m.nC), TPB>>>(m.nC, m.rho, tnut, sigma, lamConst, lamRho, tGam, nullptr);
+            // the wall heat flux has its own Prandtl number (alphatWallFunction)
+            kGammaRho<<<blocks(m.nB), TPB>>>(m.nB, m.rhoB, tnutb, sigma, lamConst, lamRho, tGamB, mode == 2 ? m.bPrt : nullptr);
+        }
+        else
+        {
+            kGamma<<<blocks(m.nC), TPB>>>(m.nC, tnut, sigma, ctl.nu, tGam);
+            kGamma<<<blocks(m.nB), TPB>>>(m.nB, tnutb, sigma, ctl.nu, tGamB);
+        }
         kGradSca<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
         if (gradLimit > 0)
         {
             kLimitGradSca<<<blocks(m.nC), TPB>>>(m, gradLimit, x, xb, tgS);
         }
-        kSFaces<<<blocks(m.nF), TPB>>>(m, ctl.limitedLinearK, ctl.turbConvection, ctl.laplacianCorrected, ctl.laplacianLimit, phi, x, tgS, tGam, sc);
+        // e and w: bounded Gauss upwind
+        kSFaces<<<blocks(m.nF), TPB>>>(m, ctl.limitedLinearK, mode >= 2 ? 1 : ctl.turbConvection, ctl.laplacianCorrected, ctl.laplacianLimit, phi, x, tgS, tGam, sc);
         kSBFaces<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, xb, tGamB, mode == 0, sc);
-        kSCells<<<blocks(m.nC), TPB>>>(m, ctl, mode, alpha, phi, phiB, x, tk, teps, tGk, tC1, tMagS, sc);
+        kSCells<<<blocks(m.nC), TPB>>>
+        (
+            m, ctl, mode, alpha, phi, phiB, x, tk, teps, tGk, tC1, tMagS,
+            ctl.buoyant ? tDivU : nullptr, curSu, curSp, sc
+        );
         kSFix<<<blocks(m.nC), TPB>>>(m, sc, fix, x, offC, tDiag, tRowSum, tB);
 
         // Jacobi sweeps to OpenFOAM's criterion, in batches (as for U)
@@ -2018,6 +2349,10 @@ struct gsSolverImpl
         }
 
         // epsilon wall functions: G and epsilon in the wall cells
+        if (ctl.buoyant)
+        {
+            kDivU<<<blocks(m.nC), TPB>>>(m, phi, phiB, tDivU);
+        }
         kWallFn<<<blocks(m.nC), TPB>>>(m, ctl, U, Ub, tk, tnutb, tGk, teps);
         kEvalS<<<blocks(m.nB), TPB>>>(m, m.bEpsType, m.bEpsRef, phiB, teps, tepsb, 1);
 
@@ -2028,7 +2363,7 @@ struct gsSolverImpl
             ctl.epsRelTol, ctl.epsMaxIter,
             rep->epsInitial, rep->epsFinal, rep->epsIters
         );
-        kBoundEps<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps);
+        kBoundEps<<<blocks(m.nC), TPB>>>(m.nC, ctl, m.rho, tk, teps);
         kBoundEpsB<<<blocks(m.nB), TPB>>>(m, ctl, phiB, tkb, tepsb);
 
         solveTurbulence
@@ -2043,7 +2378,7 @@ struct gsSolverImpl
         kEvalS<<<blocks(m.nB), TPB>>>(m, m.bKType, m.bKRef, phiB, tk, tkb, 2);
 
         // correctNut
-        kBoundEps<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps);
+        kBoundEps<<<blocks(m.nC), TPB>>>(m.nC, ctl, m.rho, tk, teps);
         kBoundEpsB<<<blocks(m.nB), TPB>>>(m, ctl, phiB, tkb, tepsb);
         if (ctl.realizable)
         {
@@ -2108,6 +2443,57 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
     double tv = 0;
     for (int c = 0; c < m.nC; c++) tv += h.V[c];
     m.totalV = tv;
+
+    m.rho = m.rhoB = m.drag = m.gh = m.ghf = m.ghfB = m.recInv = nullptr;
+    m.bEType = m.bWType = nullptr;
+    m.bPrt = nullptr;
+    if (s.ctl.buoyant)
+    {
+        if (!s.ctl.turbulence)
+        {
+            throw std::string("the buoyant mode needs the turbulence model");
+        }
+        m.rho = s.track(dalloc<double>(m.nC));
+        m.rhoB = s.track(dalloc<double>(m.nB));
+        m.drag = s.track(dalloc<double>(m.nC));
+        m.bEType = s.track(dcopy(h.bEType, m.nB));
+        m.bWType = s.track(dcopy(h.bWType, m.nB));
+        if (h.bPrt) m.bPrt = s.track(dcopy(h.bPrt, m.nB));
+        m.gh = s.track(dcopy(h.gh, m.nC));
+        m.ghf = s.track(dcopy(h.ghf, m.nF));
+        m.ghfB = s.track(dcopy(h.ghf + m.nF, m.nB));
+
+        // inv(surfaceSum(Sf Sf/|Sf|)), for fvc::reconstruct
+        std::vector<double> T(9*size_t(m.nC), 0.0);
+        auto add = [&](const int c, const double* sf, const double mag)
+        {
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    T[9*size_t(c) + 3*i + j] += sf[i]*sf[j]/mag;
+        };
+        for (int f = 0; f < m.nF; f++)
+        {
+            add(h.owner[f], h.Sf + 3*f, h.magSf[f]);
+            add(h.neighbour[f], h.Sf + 3*f, h.magSf[f]);
+        }
+        for (int b = 0; b < m.nB; b++) add(h.bCell[b], h.bSf + 3*b, h.bMagSf[b]);
+        for (int c = 0; c < m.nC; c++)
+        {
+            double* a = T.data() + 9*size_t(c);
+            const double c00 = a[4]*a[8] - a[5]*a[7];
+            const double c01 = a[5]*a[6] - a[3]*a[8];
+            const double c02 = a[3]*a[7] - a[4]*a[6];
+            const double det = a[0]*c00 + a[1]*c01 + a[2]*c02;
+            const double r[9] =
+            {
+                c00/det, (a[2]*a[7] - a[1]*a[8])/det, (a[1]*a[5] - a[2]*a[4])/det,
+                c01/det, (a[0]*a[8] - a[2]*a[6])/det, (a[2]*a[3] - a[0]*a[5])/det,
+                c02/det, (a[1]*a[6] - a[0]*a[7])/det, (a[0]*a[4] - a[1]*a[3])/det
+            };
+            std::memcpy(a, r, sizeof(r));
+        }
+        m.recInv = s.track(dcopy(T.data(), T.size()));
+    }
 
     // cell -> faces
     std::vector<int> cfStart(m.nC + 1, 0), cbStart(m.nC + 1, 0);
@@ -2204,6 +2590,14 @@ extern "C" {
 const char* gsLastError(void)
 {
     return lastError_.c_str();
+}
+
+
+void gsSizes(int* mesh, int* controls, int* report)
+{
+    *mesh = int(sizeof(gsMesh));
+    *controls = int(sizeof(gsControls));
+    *report = int(sizeof(gsReport));
 }
 
 
@@ -2308,9 +2702,33 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
             s->sc.icS = s->track(dalloc<double>(nC));
             s->sc.bcS = s->track(dalloc<double>(nC));
             const int nSlots =
-                3*(std::max(std::max(s->ctl.kMaxIter, s->ctl.epsMaxIter), 1) + 3);
+                3*(std::max
+                (
+                    std::max(std::max(s->ctl.kMaxIter, s->ctl.epsMaxIter), 1),
+                    s->ctl.buoyant ? std::max(s->ctl.eMaxIter, s->ctl.wMaxIter) : 1
+                ) + 3);
             s->accS = s->track(dalloc<double>(nSlots));
             s->accSHost.resize(nSlots);
+        }
+        if (s->ctl.buoyant)
+        {
+            s->e = s->track(dalloc<double>(nC));
+            s->eb = s->track(dalloc<double>(nB));
+            s->eRef = s->track(dalloc<double>(nB));
+            s->w = s->track(dalloc<double>(nC));
+            s->wb = s->track(dalloc<double>(nB));
+            s->wRef = s->track(dalloc<double>(nB));
+            s->eSu = s->track(dalloc<double>(nC));
+            s->eSp = s->track(dalloc<double>(nC));
+            s->wSu = s->track(dalloc<double>(nC));
+            s->wSp = s->track(dalloc<double>(nC));
+            s->tSu = s->track(dalloc<double>(nC));
+            s->tDivU = s->track(dalloc<double>(nC));
+            s->gRho = s->track(dalloc<double>(3*nC));
+            s->rhorAU = s->track(dalloc<double>(nC));
+            s->ghGrad = s->track(dalloc<double>(nF));
+            s->FB = s->track(dalloc<double>(nB));
+            s->pGradB = s->track(dalloc<double>(nB));
         }
 
         GS_AMGX(AMGX_initialize());
@@ -2379,6 +2797,13 @@ int gsIterate(gsSolver sp, gsReport* rep)
         // p at the start of the iteration, for its relaxation
         GS_CUDA(cudaMemcpyAsync(s.pPrev, s.p, size_t(m.nC)*sizeof(double), cudaMemcpyDeviceToDevice));
 
+        if (ctl.buoyant)
+        {
+            // the diffusivity of the momentum equation is rho nuEff
+            kMuEff<<<blocks(m.nC), TPB>>>(m.nC, ctl.mu, m.rho, s.tnut, s.u.nuC);
+            kMuEff<<<blocks(m.nB), TPB>>>(m.nB, ctl.mu, m.rhoB, s.tnutb, s.u.nuB);
+        }
+
         // ------------------------------------------------ momentum predictor
         kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
         if (ctl.gradULimit > 0)
@@ -2389,7 +2814,11 @@ int gsIterate(gsSolver sp, gsReport* rep)
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
         kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
-        kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        if (!ctl.buoyant)
+        {
+            // buoyant: gp is -netForce of the last iteration
+            kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        }
 
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
         if (std::getenv("GS_DEBUG"))
@@ -2476,10 +2905,39 @@ int gsIterate(gsSolver sp, gsReport* rep)
         s.sync();
         const auto t1 = clock::now();
 
+        // ------------------------------------------------ energy (buoyant)
+        if (ctl.buoyant)
+        {
+            kESource<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.Ub, s.p, s.pb, s.eSu, s.tSu);
+            s.curSu = s.tSu;
+            s.curSp = s.eSp;
+            s.solveTurbulence
+            (
+                2, s.e, s.eb, m.bEType, s.eRef, 0.0, ctl.Prt, ctl.alphaE,
+                nullptr, ctl.eTolerance, ctl.eRelTol, ctl.eMaxIter,
+                rep->eInitial, rep->eFinal, rep->eIters
+            );
+            kRhoFromE<<<blocks(m.nC), TPB>>>(m.nC, ctl, 1, s.e, m.rho);
+            kEvalS<<<blocks(m.nB), TPB>>>(m, m.bEType, s.eRef, s.phiB, s.e, s.eb, 0);
+            kRhoFromE<<<blocks(m.nB), TPB>>>(m.nB, ctl, 0, s.eb, m.rhoB);
+        }
+
         // ------------------------------------------------ pressure corrector
+        const double* rAUp = ctl.buoyant ? s.rhorAU : s.u.rAU;
+        double* gradP = ctl.buoyant ? s.tgS : s.gp;
         kHbyA<<<blocks(m.nC), TPB>>>(m, s.u, s.U, s.HbyA);
-        kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
-        kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
+        if (ctl.buoyant)
+        {
+            kMul<<<blocks(m.nC), TPB>>>(m.nC, m.rho, s.u.rAU, s.rhorAU);
+            kGradSca<<<blocks(m.nC), TPB>>>(m, m.rho, m.rhoB, s.gRho);
+            kBuoyFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.HbyA, s.rhorAU, s.gRho, s.ghGrad, s.phiHbyA, s.gP);
+            kBuoyBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc, s.FB, s.pGradB);
+        }
+        else
+        {
+            kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
+            kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
+        }
         kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 
         double tSolve = 0, tSetup = 0;
@@ -2488,8 +2946,8 @@ int gsIterate(gsSolver sp, gsReport* rep)
             const int useCorr = ctl.laplacianCorrected ? 1 : 0;
             if (useCorr)
             {
-                kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
-                kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, s.u.rAU, s.gp, s.p, s.fcP);
+                kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, gradP);
+                kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, rAUp, gradP, s.p, s.fcP);
             }
             kPCells<<<blocks(m.nC), TPB>>>
             (
@@ -2643,6 +3101,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
             {
                 rep->pFinal = r;
                 kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
+                if (ctl.buoyant)
+                {
+                    kFixedFluxP<<<blocks(m.nB), TPB>>>(m, s.p, s.pGradB, s.pb);
+                }
                 kFlux<<<blocks(m.nF), TPB>>>(m, s.phiHbyA, s.gP, s.fcP, useCorr, s.p, s.phi);
                 kBFlux<<<blocks(m.nB), TPB>>>(m, s.phiHbyAB, s.pic, s.pbc, s.p, s.phiB);
             }
@@ -2664,12 +3126,25 @@ int gsIterate(gsSolver sp, gsReport* rep)
         rep->contGlobal = cg/m.totalV;
 
         // ------------------------------------------------ correctors
-        if (ctl.alphaP > 0)
+        if (ctl.buoyant)
         {
-            kRelaxP<<<blocks(m.nC), TPB>>>(m.nC, ctl.alphaP, s.pPrev, s.p);
+            // p_rgh itself is not relaxed: the net pressure-buoyancy force is
+            const int useCorr = ctl.laplacianCorrected ? 1 : 0;
+            kNetForce<<<blocks(m.nC), TPB>>>
+            (
+                m, ctl.alphaP, s.p, s.pb, s.rhorAU, s.gP, s.fcP, useCorr,
+                s.ghGrad, s.FB, s.gp
+            );
         }
-        kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
-        kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        else
+        {
+            if (ctl.alphaP > 0)
+            {
+                kRelaxP<<<blocks(m.nC), TPB>>>(m.nC, ctl.alphaP, s.pPrev, s.p);
+            }
+            kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
+            kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        }
         kUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, s.gp, s.U);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
         if (ctl.limitMag)
@@ -2679,6 +3154,19 @@ int gsIterate(gsSolver sp, gsReport* rep)
             {
                 kLimitMagB<<<blocks(m.nB), TPB>>>(m, ctl.limitMagMax, s.Ub);
             }
+        }
+        if (ctl.buoyant)
+        {
+            // humidity, with the new phi and rho
+            s.curSu = s.wSu;
+            s.curSp = s.wSp;
+            s.solveTurbulence
+            (
+                3, s.w, s.wb, m.bWType, s.wRef, 0.0, ctl.Sct, ctl.alphaW,
+                nullptr, ctl.wTolerance, ctl.wRelTol, ctl.wMaxIter,
+                rep->wInitial, rep->wFinal, rep->wIters
+            );
+            s.curSu = s.curSp = nullptr;
         }
         s.sync();
         const auto t3 = clock::now();
@@ -2782,6 +3270,85 @@ int gsGetTurbulence(gsSolver s, double* k, double* eps, double* nut)
         GS_CUDA(cudaMemcpy(k, s->tk, c, cudaMemcpyDeviceToHost));
         GS_CUDA(cudaMemcpy(eps, s->teps, c, cudaMemcpyDeviceToHost));
         GS_CUDA(cudaMemcpy(nut, s->tnut, c, cudaMemcpyDeviceToHost));
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsSetBuoyant
+(
+    gsSolver s,
+    const double* e, const double* eB, const double* eRef,
+    const double* w, const double* wB, const double* wRef,
+    const double* rho, const double* rhoB,
+    const double* netForce, const double* drag,
+    const double* eSu, const double* eSp,
+    const double* wSu, const double* wSp
+)
+{
+    try
+    {
+        if (!s->e)
+        {
+            throw std::string("gsSetBuoyant: the solver was not created buoyant");
+        }
+        const DMesh& m = s->m;
+        const size_t c = size_t(m.nC)*sizeof(double), b = size_t(m.nB)*sizeof(double);
+        auto up = [&](double* d, const double* h, const size_t bytes)
+        {
+            if (h)
+            {
+                GS_CUDA(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice));
+            }
+            else
+            {
+                GS_CUDA(cudaMemset(d, 0, bytes));
+            }
+        };
+        up(s->e, e, c); up(s->eb, eB, b); up(s->eRef, eRef, b);
+        up(s->w, w, c); up(s->wb, wB, b); up(s->wRef, wRef, b);
+        up(m.rho, rho, c); up(m.rhoB, rhoB, b);
+        up(m.drag, drag, c);
+        up(s->eSu, eSu, c); up(s->eSp, eSp, c);
+        up(s->wSu, wSu, c); up(s->wSp, wSp, c);
+        std::vector<double> neg(3*size_t(m.nC));
+        for (size_t i = 0; i < neg.size(); i++) neg[i] = -netForce[i];
+        GS_CUDA(cudaMemcpy(s->gp, neg.data(), 3*c, cudaMemcpyHostToDevice));
+        s->sync();
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsGetBuoyant
+(
+    gsSolver s, double* e, double* w, double* rho, double* netForce,
+    double* pB, double* eB, double* wB, double* rhoB
+)
+{
+    try
+    {
+        const DMesh& m = s->m;
+        const size_t c = size_t(m.nC)*sizeof(double), b = size_t(m.nB)*sizeof(double);
+        GS_CUDA(cudaMemcpy(e, s->e, c, cudaMemcpyDeviceToHost));
+        GS_CUDA(cudaMemcpy(w, s->w, c, cudaMemcpyDeviceToHost));
+        GS_CUDA(cudaMemcpy(rho, m.rho, c, cudaMemcpyDeviceToHost));
+        GS_CUDA(cudaMemcpy(netForce, s->gp, 3*c, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < 3*size_t(m.nC); i++) netForce[i] = -netForce[i];
+        GS_CUDA(cudaMemcpy(pB, s->pb, b, cudaMemcpyDeviceToHost));
+        GS_CUDA(cudaMemcpy(eB, s->eb, b, cudaMemcpyDeviceToHost));
+        GS_CUDA(cudaMemcpy(wB, s->wb, b, cudaMemcpyDeviceToHost));
+        GS_CUDA(cudaMemcpy(rhoB, m.rhoB, b, cudaMemcpyDeviceToHost));
         return 0;
     }
     catch (const std::string& e)

@@ -57,8 +57,10 @@ enum gsBc
                                 (rough wall, z0 per face) */
     GS_SPALDING_WALL_FUNCTION = 6, /* nut: nutUSpaldingWallFunction (Spalding's
                                       law of the wall, all y+) */
-    GS_ROUGH_WALL_FUNCTION = 7 /* nut: nutkRoughWallFunction (sand-grain
+    GS_ROUGH_WALL_FUNCTION = 7, /* nut: nutkRoughWallFunction (sand-grain
                                   roughness Ks and constant Cs per face) */
+    GS_FIXED_FLUX = 8       /* p_rgh (buoyant): fixedFluxPressure, the
+                               gradient that makes the face flux rho (Sf & U) */
 };
 
 /* Convection scheme of div(phi,U) */
@@ -126,6 +128,14 @@ typedef struct
                                      (nutkRoughWallFunction faces) */
     const int* wallCell;          /* nCells: 1 where epsilon is set by the
                                      wall function */
+    /* buoyant (gsControls.buoyant), else NULL */
+    const int* bEType;            /* gsBc per boundary face, for the energy e */
+    const int* bWType;            /* for the humidity w */
+    const double* bPrt;           /* turbulent Prandtl number of the heat flux per boundary face
+                                     (alphatWallFunction walls carry their own); NULL = Prt */
+    const double* gh;             /* nCells: (g & C) - ghRef */
+    const double* ghf;            /* nInternalFaces + nBoundaryFaces:
+                                     (g & Cf) - ghRef */
 } gsMesh;
 
 typedef struct
@@ -179,6 +189,21 @@ typedef struct
     double alphaK, alphaEps;
     double kTolerance, kRelTol, epsTolerance, epsRelTol;
     int kMaxIter, epsMaxIter;
+    /* buoyant: the air loop of urbanMicroclimateFoam (density-weighted steady
+       SIMPLE on p_rgh with a Boussinesq equation of state, sensible internal
+       energy e and humidity w; the p of every call is then p_rgh and phi the
+       mass flux).  Needs turbulence = 1. */
+    int buoyant;
+    double mu;                    /* dynamic viscosity; nu = mu/rho */
+    double rho0, beta, T0;        /* rho = rho0 (1 - beta (T - T0)) */
+    double Cv, eT0;               /* T = eT0 + e/Cv */
+    double alphaLam;              /* kappa/Cv, laminar energy diffusivity */
+    double Prt, Sct, Dm;          /* alphat = rho nut/Prt; w: rho (Dm + nut/Sct) */
+    double g[3];
+    double TMin, TMax;            /* fvConstraint limitTemperature; both 0: none */
+    double alphaE, alphaW;        /* equation relaxation of e and w */
+    double eTolerance, eRelTol, wTolerance, wRelTol;
+    int eMaxIter, wMaxIter;
 } gsControls;
 
 typedef struct
@@ -195,6 +220,9 @@ typedef struct
     double kInitial, kFinal, epsInitial, epsFinal;
     int kIters, epsIters;
     double tTurbulence;
+    /* buoyant */
+    double eInitial, eFinal, wInitial, wFinal;
+    int eIters, wIters;
 } gsReport;
 
 typedef struct gsSolverImpl* gsSolver;
@@ -233,6 +261,34 @@ GS_API int gsGetTurbulence(gsSolver s, double* k, double* eps, double* nut);
 GS_API int gsGetNutBoundary(gsSolver s, double* nutB);
 
 
+/* Buoyant fields.  e, w, rho: cells; the B arrays: boundary faces (fixed
+   values are kept, the rest recomputed); eRef, wRef: the inlet value of
+   inletOutlet faces; netForce 3*nCells, the relaxed
+   reconstruct(ghGradRhof - snGrad(p_rgh) |Sf|) of the last iteration.
+   Optional (NULL: none), all per cell and constant until the next call:
+   drag, the coefficient Cf of -SuSp(Cf rho |U|, U); eSu/eSp and wSu/wSp,
+   volume-integrated explicit and implicit sources of the e and w equations
+   in fvMatrix convention (the equation gains eSp on its diagonal and eSu on
+   its right-hand side). */
+GS_API int gsSetBuoyant
+(
+    gsSolver s,
+    const double* e, const double* eB, const double* eRef,
+    const double* w, const double* wB, const double* wRef,
+    const double* rho, const double* rhoB,
+    const double* netForce, const double* drag,
+    const double* eSu, const double* eSp,
+    const double* wSu, const double* wSp
+);
+/* e, w, rho: nCells; netForce 3*nCells; pB, eB, wB, rhoB: nBoundaryFaces */
+GS_API int gsGetBuoyant
+(
+    gsSolver s, double* e, double* w, double* rho, double* netForce,
+    double* pB, double* eB, double* wB, double* rhoB
+);
+/* sizeof(gsMesh), sizeof(gsControls), sizeof(gsReport) of this library, for a
+   front end that loads it at run time and carries its own copy of this header */
+GS_API void gsSizes(int* mesh, int* controls, int* report);
 GS_API void gsDestroy(gsSolver s);
 
 GS_API const char* gsLastError(void);
