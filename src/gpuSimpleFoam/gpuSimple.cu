@@ -2226,7 +2226,6 @@ struct gsSolverImpl
     int sinceSetup = 0;
     //- Adaptive setup: iterations of the last pass, and of the first pass after
     //  the last full setup
-    int lastPassIters = 0;
     int refPassIters = 0;
     bool uploaded;
 
@@ -3049,26 +3048,6 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 fresh = true;
                 rep->pSetups++;
             }
-            else if
-            (
-                ctl.pAdaptive
-             && s.refPassIters > 0
-             && s.lastPassIters > ctl.pAdaptFactor*s.refPassIters
-            )
-            {
-                // The hierarchy has gone stale: the last pass took several
-                // times the iterations it took right after the last full
-                // setup. Rebuild now instead of waiting for the interval.
-                GS_AMGX(AMGX_solver_setup(s.pSlv, s.A));
-                s.sinceSetup = 0;
-                fresh = true;
-                rep->pSetups++;
-                std::fprintf
-                (
-                    stderr, "AmgX: adaptive setup (%d iterations, %d after the last setup)\n",
-                    s.lastPassIters, s.refPassIters
-                );
-            }
             else if (ctl.pResetup)
             {
                 GS_AMGX(AMGX_solver_resetup(s.pSlv, s.A));
@@ -3082,8 +3061,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
             // for a pass and fall on the next, so it only decides when to
             // stop.
             const bool debug = std::getenv("GS_DEBUG") != nullptr;
-            for (int pass = 0; pass < 20 && r > target && its < ctl.pMaxIter; pass++)
+            bool polish = false;
+            for (int pass = 0; pass < 20 && (polish || (r > target && its < ctl.pMaxIter)); pass++)
             {
+                polish = false;
                 GS_AMGX(AMGX_vector_upload(s.vx, m.nC, 1, s.p));
                 GS_AMGX(AMGX_solver_solve(s.pSlv, s.vb, s.vx));
                 int n = 0;
@@ -3091,7 +3072,6 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 AMGX_SOLVE_STATUS status = AMGX_SOLVE_FAILED;
                 AMGX_solver_get_status(s.pSlv, &status);
                 its += n;
-                s.lastPassIters = n;
                 if (fresh)
                 {
                     s.refPassIters = n;
@@ -3110,6 +3090,30 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 {
                     r = rNew;
                     GS_CUDA(cudaMemcpy(s.pSave, s.p, pBytes, cudaMemcpyDeviceToDevice));
+                    if
+                    (
+                        !fresh && ctl.pAdaptive && s.refPassIters > 0
+                     && n > ctl.pAdaptFactor*s.refPassIters
+                    )
+                    {
+                        // The hierarchy has gone stale: this pass took several
+                        // times the iterations of one right after a setup. It
+                        // met the tolerance in the sum, but what is left of the
+                        // error sits where the matrix changed most: velocity
+                        // spikes of 100 m/s in a handful of cells, enough to
+                        // take a cold start down. Rebuild now, not at the next
+                        // solve, and take one more pass whatever r is.
+                        GS_AMGX(AMGX_solver_setup(s.pSlv, s.A));
+                        s.sinceSetup = 0;
+                        fresh = true;
+                        polish = true;
+                        rep->pSetups++;
+                        std::fprintf
+                        (
+                            stderr, "AmgX: adaptive setup (%d iterations, %d after the last setup)\n",
+                            n, s.refPassIters
+                        );
+                    }
                 }
                 else if (!fresh)
                 {
