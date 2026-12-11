@@ -22,9 +22,24 @@ set +u; source $R/OpenFOAM-14/etc/bashrc WM_MPLIB=SYSTEMOPENMPI; set -u
 export AMGX_DIR=$R/amgx-install
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 cd $R/gpuSimpleFoam-fork && GS_CUDA_ARCH="80 86 89" ./Allwmake > $R/windpar-build.log 2>&1; echo "Allwmake rc=$?"
-W=$(mktemp -d /tmp/gsfw.XXXXXX); cp -r tutorials/windAroundBuildingsPorous $W/base; cd $W/base
-for a in surfaceFeatures blockMesh snappyHexMesh createZones; do $a > log.$a 2>&1 || { echo "$a failed"; tail -5 log.$a; exit 1; }; done
+W=$(mktemp -d /tmp/gsfw.XXXXXX)
+if [ -n "${CASE:-}" ]; then
+    # CASE=<folder under $R>: an Eddy3D wind study of one direction (E3D build-case --write-scripts) in
+    # place of the tutorial, meshed and initialised by the chains of its own scripts (mesh.sh and
+    # prep.sh, written by ice/eddy3d-native.py). For COLD=1.
+    cp -r $R/$CASE $W/study; export STUDY=$W/study
+    for a in mesh prep; do bash $STUDY/$a.sh > $W/log.$a 2>&1 || { echo "$a failed"; tail -5 $W/log.$a; exit 1; }; done
+    D=$(ls -d $STUDY/case_*); rm $D/constant/polyMesh; cp -r $STUDY/mesh/constant/polyMesh $D/constant/; mv $D $W/base; cd $W/base
+    foamDictionary system/controlDict -entry writeFormat -set ascii > /dev/null   # compare_fields.py reads text
+    foamDictionary system/controlDict -entry startFrom -set latestTime > /dev/null   # the +N runs continue; Eddy3D writes startTime 0
+    cp $W/log.mesh log.snappyHexMesh
+else
+    cp -r tutorials/windAroundBuildingsPorous $W/base; cd $W/base
+    for a in surfaceFeatures blockMesh snappyHexMesh createZones; do $a > log.$a 2>&1 || { echo "$a failed"; tail -5 log.$a; exit 1; }; done
+fi
 set_ctl() { foamDictionary system/controlDict -entry endTime -set $1 > /dev/null; foamDictionary system/controlDict -entry writeInterval -set $2 > /dev/null; }
+# the yardstick run: the pressure smoother swapped for the other of the two
+swap() { if grep -q symGaussSeidel system/fvSolution; then sed -i 's/symGaussSeidel/GaussSeidel/' system/fvSolution; else sed -i 's/GaussSeidel/symGaussSeidel/' system/fvSolution; fi; echo "yardstick p smoother: $(foamDictionary system/fvSolution -entry solvers/p/smoother -value)"; }
 set_ctl $N0 ${WI:-$N0}
 s=$(date +%s); foamRun > log.cpu0 2>&1; echo "CPU start run rc=$? $N0 iterations $(( $(date +%s) - s )) s, $(grep -c '^Time =' log.cpu0) steps, cells $(grep -oE 'cells: *[0-9]+' log.snappyHexMesh | tail -1 | tail -1)"
 ls -d [0-9]* | tr '\n' ' '; echo
@@ -43,7 +58,7 @@ if [ -n "${COLD:-}" ]; then
     cold() {   # name, program, optional "key value" for the pressure solver
         d=$W/$1; mkdir $d; cp -r $W/base/0 $W/base/constant $W/base/system $d/; cd $d
         [ -n "${3:-}" ] && foamDictionary system/fvSolution -entry solvers/p/${3% *} -set ${3#* } > /dev/null
-        [ $1 = coldctl ] && sed -i 's/symGaussSeidel/GaussSeidel/' system/fvSolution
+        [ $1 = coldctl ] && swap
         s=$(date +%s.%N); GS_DEBUG=1 $2 > log.run 2>&1
         printf "%s rc=%d wall %.1f s, %d iterations, solver clock %s s, wrote %d times\n" $1 $? $(echo "$(date +%s.%N) - $s" | bc) $(grep -c '^Time =' log.run) "$(grep -oE '^ExecutionTime = [0-9.]+' log.run | tail -1 | cut -d' ' -f3)" $(ls -d [0-9]* | wc -l)
         last
@@ -57,15 +72,18 @@ if [ -n "${COLD:-}" ]; then
         [ -z "${WI:-}" ] && return
         echo "--- cold start, mean of iterations $((N0 / 3)) to $N0: $3"; python3 $R/umf-stage/ice/compare_fields.py $1 $2 $((N0 / 3)):$N0 . U p k epsilon nut
     }
+    # the second GPU run takes the other amgxAdaptiveSetup (Eddy3D writes yes; the driver's default is no)
+    A2=true; grep -qE 'amgxAdaptiveSetup +(yes|true|on);' $W/base/system/fvSolution && A2=false
     cold coldgpu gpuSimpleFoam
-    cold coldgpua gpuSimpleFoam "amgxAdaptiveSetup true"
-    both $W/coldgpu $W/coldgpua "GPU with the early rebuild vs GPU without"
+    cold coldgpua gpuSimpleFoam "amgxAdaptiveSetup $A2"
+    both $W/coldgpu $W/coldgpua "GPU as written vs GPU with amgxAdaptiveSetup $A2"
     cold coldctl foamRun
     mkdir -p $R/windpar-out; for d in coldgpu coldgpua; do cp $W/$d/log.run $R/windpar-out/$d.log; done
     rm -rf $W; echo "DONE gsf-windpar cold"; exit 0
 fi
 # every linear solve to 1e-11, and no early stop on residualControl
 sed -i -E -e 's/(tolerance +)[0-9.e-]+;/\11e-11;/' -e 's/(relTol +)[0-9.e-]+;/\10;/' -e 's/ 1e-5;/ 1e-30;/g' system/fvSolution
+[ -n "${CASE:-}" ] && foamDictionary system/fvSolution -entry SIMPLE/residualControl -remove > /dev/null
 for n in 1 $N1; do
     for side in cpu gpu; do
         d=$W/$side$n; cp -r $W/base $d; cd $d; set_ctl $((N0 + n)) $((N0 + n))   # one write, at the end, by both solvers
@@ -77,11 +95,12 @@ for n in 1 $N1; do
     echo "--- +$n: GPU vs CPU"; python3 $R/umf-stage/ice/compare_fields.py $W/cpu$n $W/gpu$n $((N0 + n)) . U p k epsilon nut
     python3 $R/umf-stage/ice/bfdiff.py $W/cpu$n $W/gpu$n $((N0 + n)) . nut U k epsilon p | grep -v ' 0.000e+00 '
 done
-d=$W/ctl$N1; cp -r $W/base $d; cd $d; set_ctl $((N0 + N1)) $((N0 + N1)); sed -i 's/symGaussSeidel/GaussSeidel/' system/fvSolution
-foamRun > log.run 2>&1; echo "ctl +$N1 rc=$? symGaussSeidel left: $(grep -c symGaussSeidel system/fvSolution)"
-echo "--- +$N1: CPU with GaussSeidel vs CPU"; python3 $R/umf-stage/ice/compare_fields.py $W/cpu$N1 $W/ctl$N1 $((N0 + N1)) . U p k epsilon nut
+d=$W/ctl$N1; cp -r $W/base $d; cd $d; set_ctl $((N0 + N1)) $((N0 + N1)); swap
+foamRun > log.run 2>&1; echo "ctl +$N1 rc=$?"
+echo "--- +$N1: CPU with the other smoother vs CPU"; python3 $R/umf-stage/ice/compare_fields.py $W/cpu$N1 $W/ctl$N1 $((N0 + N1)) . U p k epsilon nut
 cd $W/cpu1 && postProcess -func writeCellCentres -time $((N0 + 1)) > log.C 2>&1
 rm -rf $R/windpar-keep; mkdir -p $R/windpar-keep; cp -r $W/cpu1 $W/gpu1 $R/windpar-keep/
-python3 $R/umf-stage/ice/where.py $R/windpar-keep/cpu1 $R/windpar-keep/gpu1 $((N0 + 1)) . U p k epsilon nut 2>&1 | grep -v "^   cell" | cut -c1-260 | head -12
+# where.py reads a text mesh; an Eddy3D study's mesh is binary
+[ -z "${CASE:-}" ] && python3 $R/umf-stage/ice/where.py $R/windpar-keep/cpu1 $R/windpar-keep/gpu1 $((N0 + 1)) . U p k epsilon nut 2>&1 | grep -v "^   cell" | cut -c1-260 | head -12
 rm -rf $W
 echo "DONE gsf-windpar"
