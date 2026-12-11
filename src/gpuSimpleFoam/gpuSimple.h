@@ -59,8 +59,13 @@ enum gsBc
                                       law of the wall, all y+) */
     GS_ROUGH_WALL_FUNCTION = 7, /* nut: nutkRoughWallFunction (sand-grain
                                   roughness Ks and constant Cs per face) */
-    GS_FIXED_FLUX = 8       /* p_rgh (buoyant): fixedFluxPressure, the
+    GS_FIXED_FLUX = 8,      /* p_rgh (buoyant): fixedFluxPressure, the
                                gradient that makes the face flux rho (Sf & U) */
+    GS_SLIP = 9             /* vectors: slip on a patch that is not a symmetry
+                               patch. As GS_SYMMETRY, except that grad(U)'s
+                               face value is the cell's, not its reflection
+                               average (only a symmetry PATCH gives the
+                               gradient field that condition) */
 };
 
 /* Convection scheme of div(phi,U) */

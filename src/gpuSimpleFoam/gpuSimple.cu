@@ -553,6 +553,7 @@ __global__ void kUBFaces
             break;
         }
         case GS_SYMMETRY:
+        case GS_SLIP:
         {
             // basicSymmetry: snGradTransformDiag = |n| componentwise
             const int c = m.bCell[b];
@@ -937,8 +938,9 @@ __global__ void kPBFaces
     if (b >= m.nB) return;
     const int c = m.bCell[b];
     // constrainHbyA: U's value where U is not assignable (fixedValue);
-    // symmetry keeps its constraint type, so its flux is zero; else the cell's
-    if (m.bUType[b] == GS_SYMMETRY)
+    // symmetry keeps its constraint type, so its flux is zero (slip is not
+    // assignable: its tangential value has none either); else the cell's
+    if (m.bUType[b] == GS_SYMMETRY || m.bUType[b] == GS_SLIP)
     {
         phiHbyAB[b] = 0;
     }
@@ -1151,7 +1153,11 @@ __global__ void kContinuity(const DMesh m, const double* phi, const double* phiB
 //  the cell value); 1: the wall-function faces only (epsilonWallFunction's
 //  updateCoeffs sets them to the new wall-cell values); 2: the assignable
 //  zero-gradient/symmetry faces only (bounding assigns the bounded cell
-//  value there and leaves the other conditions alone)
+//  value there and leaves the other conditions alone); 3: the energy before
+//  its solve (a mixed temperature condition "fixes its value" to
+//  thermo.correct(), so its face keeps the energy of the temperature evaluated
+//  from the cells BEFORE the solve: fixed faces take ref, inletOutlet faces
+//  are evaluated, the rest stays)
 __global__ void kEvalS
 (
     const DMesh m, const int* type, const double* ref, const double* phiB,
@@ -1161,6 +1167,12 @@ __global__ void kEvalS
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
     const int t = type[b];
+    if (which == 3)
+    {
+        if (t == GS_FIXED_VALUE) xb[b] = ref[b];
+        else if (t == GS_INLET_OUTLET) xb[b] = phiB[b] < 0 ? ref[b] : x[m.bCell[b]];
+        return;
+    }
     if (t == GS_FIXED_VALUE) return;
     if (which == 1 && t != GS_WALL_FUNCTION) return;
     if (which == 2 && t != GS_ZERO_GRADIENT) return;
@@ -1604,18 +1616,13 @@ __global__ void kBoundEps(const int n, const gsControls ctl, const double* rho, 
     eps[i] = fmax(eps[i], ctl.boundCmu*k[i]*k[i]/(ctl.nutMaxCoeff*nuOf(ctl, rho, i)));
 }
 
-//- realizableKE: rCmu (Shih's variable Cmu), C1 = max(eta/(5 + eta), 0.43)
-//  and magS, from grad(U) and the current k and epsilon
-__global__ void kRealizable
+//- realizableKE's rCmu (Shih's variable Cmu) from grad(U) (g, 9 values), k
+//  and epsilon; ms returns magS
+__device__ inline double rCmuOf
 (
-    const DMesh m, const gsControls ctl, const double* G, const double* k,
-    const double* eps, double* cmu, double* c1, double* magS
+    const gsControls& ctl, const double* g, const double k, const double eps, double& ms
 )
 {
-    const int c = blockIdx.x*blockDim.x + threadIdx.x;
-    if (c >= m.nC) return;
-    const double* g = G + 9*c;
-
     // dev(symm(grad(U))); G[3*i+j] = dU_j/dx_i
     double S[9];
     double tr = 0;
@@ -1632,7 +1639,7 @@ __global__ void kRealizable
     double S2 = 0;
     for (int q = 0; q < 9; q++) S2 += S[q]*S[q];
     S2 *= 2.0;
-    const double ms = sqrt(fmax(S2, 0.0));
+    ms = sqrt(fmax(S2, 0.0));
 
     // (S&S) && S
     double SS = 0;
@@ -1661,10 +1668,22 @@ __global__ void kRealizable
         }
     }
     const double Us = sqrt(S2/2.0 + skew2);
-    const double ec = fmax(eps[c], 1e-15);
-    cmu[c] = 1.0/(ctl.A0 + As*Us*k[c]/ec);
+    return 1.0/(ctl.A0 + As*Us*k/fmax(eps, 1e-15));
+}
 
-    const double eta = ms*k[c]/ec;
+//- realizableKE: rCmu, C1 = max(eta/(5 + eta), 0.43) and magS, from grad(U)
+//  and the current k and epsilon
+__global__ void kRealizable
+(
+    const DMesh m, const gsControls ctl, const double* G, const double* k,
+    const double* eps, double* cmu, double* c1, double* magS
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double ms;
+    cmu[c] = rCmuOf(ctl, G + 9*c, k[c], eps[c], ms);
+    const double eta = ms*k[c]/fmax(eps[c], 1e-15);
     c1[c] = fmax(eta/(5.0 + eta), 0.43);
     magS[c] = ms;
 }
@@ -1744,7 +1763,9 @@ __global__ void kNutCells
     nuC[i] = ctl.nu + v;
 }
 
-//- correctNut, boundary: calculated faces Cmu k_b^2/eps_b, symmetry the
+//- correctNut, boundary: calculated faces Cmu k_b^2/eps_b (realizableKE: rCmu
+//  of the face's own grad(U), k and epsilon, as the field expression
+//  rCmu*sqr(k)/epsilon leaves it), symmetry the
 //  cell value, nutkWallFunction nu (yPlus kappa/log(E yPlus) - 1) above
 //  yPlusLam (0 below), nutAtmosphericBoundaryLayerWallFunction
 //  nu (yPlus kappa/log((y + z0)/z0) - 1) with the ABL's Cmu and kappa
@@ -1752,7 +1773,7 @@ __global__ void kNutB
 (
     const DMesh m, const gsControls ctl, const double* U, const double* Ub,
     const double* k, const double* kb, const double* epsb, const double* nut,
-    const double* cmuCell, double* nutb, double* nuB
+    const double* Gb, double* nutb, double* nuB
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -1848,7 +1869,8 @@ __global__ void kNutB
     }
     else if (t == GS_FIXED_VALUE)
     {
-        const double cmu = ctl.realizable ? cmuCell[c] : ctl.Cmu;
+        double ms;
+        const double cmu = ctl.realizable ? rCmuOf(ctl, Gb + 9*b, kb[b], epsb[b], ms) : ctl.Cmu;
         v = cmu*kb[b]*kb[b]/epsb[b];
     }
     else
@@ -2047,7 +2069,7 @@ __global__ void kBuoyBFaces
     const double* sf = m.bSf + 3*b;
     const double* ub = Ub + 3*b;
     double sh = 0;
-    if (m.bUType[b] != GS_SYMMETRY)
+    if (m.bUType[b] != GS_SYMMETRY && m.bUType[b] != GS_SLIP)
     {
         const double* h = m.bUType[b] == GS_FIXED_VALUE ? ub : HbyA + 3*c;
         sh = sf[0]*h[0] + sf[1]*h[1] + sf[2]*h[2];
@@ -2275,6 +2297,13 @@ struct gsSolverImpl
         {
             kLimitGradSca<<<blocks(m.nC), TPB>>>(m, gradLimit, x, xb, tgS);
         }
+        if (mode == 2)
+        {
+            // OpenFOAM's order for the energy: the gradient above (the non-orthogonal
+            // correction) read the face values the last thermo.correct() left, the first
+            // time last time step's; the matrix takes this iteration's
+            kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, x, xb, 3);
+        }
         // e and w: bounded Gauss upwind
         kSFaces<<<blocks(m.nF), TPB>>>(m, ctl.limitedLinearK, mode >= 2 ? 1 : ctl.turbConvection, ctl.laplacianCorrected, ctl.laplacianLimit, phi, x, tgS, tGam, sc);
         kSBFaces<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, xb, tGamB, mode == 0, sc);
@@ -2330,7 +2359,8 @@ struct gsSolverImpl
         rInit = r0;
         iters = accepted;
         prevSIters[mode] = accepted;
-        kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, x, xb, 0);
+        // the energy's mixed faces keep their value from before the solve (kEvalS, which 3)
+        kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, x, xb, mode == 2 ? 2 : 0);
     }
 
     //- kEpsilon::correct(), after the pressure-velocity corrector
@@ -2385,7 +2415,9 @@ struct gsSolverImpl
             kRealizable<<<blocks(m.nC), TPB>>>(m, ctl, G, tk, teps, tCmu, tC1, tMagS);
         }
         kNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps, tCmu, tnut, u.nuC);
-        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB);
+        // grad(U) on the faces, of the gradient this correction started with
+        kGradUBoundary<<<blocks(m.nB), TPB>>>(m, U, Ub, G, Gb);
+        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, Gb, tnutb, u.nuB);
     }
 };
 
@@ -2918,7 +2950,6 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 rep->eInitial, rep->eFinal, rep->eIters
             );
             kRhoFromE<<<blocks(m.nC), TPB>>>(m.nC, ctl, 1, s.e, m.rho);
-            kEvalS<<<blocks(m.nB), TPB>>>(m, m.bEType, s.eRef, s.phiB, s.e, s.eb, 0);
             kRhoFromE<<<blocks(m.nB), TPB>>>(m.nB, ctl, 0, s.eb, m.rhoB);
         }
 
@@ -3097,20 +3128,18 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 }
             }
             tSolve += sec(ts, clock::now());
+            // the boundary faces follow the cells after every solve, as OpenFOAM's do: the
+            // next corrector's gradient reads them
+            kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
+            if (ctl.buoyant)
+            {
+                kFixedFluxP<<<blocks(m.nB), TPB>>>(m, s.p, s.pGradB, s.pb);
+            }
             if (corr == ctl.nNonOrthCorr)
             {
                 rep->pFinal = r;
-                kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
-                if (ctl.buoyant)
-                {
-                    kFixedFluxP<<<blocks(m.nB), TPB>>>(m, s.p, s.pGradB, s.pb);
-                }
                 kFlux<<<blocks(m.nF), TPB>>>(m, s.phiHbyA, s.gP, s.fcP, useCorr, s.p, s.phi);
                 kBFlux<<<blocks(m.nB), TPB>>>(m, s.phiHbyAB, s.pic, s.pbc, s.p, s.phiB);
-            }
-            else
-            {
-                kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
             }
             rep->pIters += its;
         }

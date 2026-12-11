@@ -194,8 +194,9 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
     }
     if (type == "slip")
     {
-        // slip is symmetry for vectors and zero gradient for scalars
-        return vector ? GS_SYMMETRY : GS_ZERO_GRADIENT;
+        // slip is symmetry for vectors (without the symmetry patch's
+        // reflected gradient) and zero gradient for scalars
+        return vector ? GS_SLIP : GS_ZERO_GRADIENT;
     }
     if (vector && (type == "inletOutlet" || type == "atmosphericBoundaryLayerVelocity"))
     {
