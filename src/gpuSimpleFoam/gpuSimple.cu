@@ -1905,15 +1905,27 @@ __global__ void kGammaRho
 
 //- thermo.correct() for a Boussinesq fluid with constant Cv:
 //  T = eT0 + e/Cv, rho = rho0 (1 - beta (T - T0)).  clamp: fvConstraint
-//  limitTemperature on the cells first.
-//  shortcut: limitTemperature's clamp of the non-fixed boundary values is
-//  not applied, add it if a case ever runs into the limits at a boundary
-__global__ void kRhoFromE(const int n, const gsControls ctl, const int clamp, double* e, double* rho)
+//  limitTemperature first, on the cells and (type given) on the boundary
+//  faces that do not fix their value. A zero-gradient face holds the cell
+//  value of before the clamp, and its density goes into the pressure
+//  equation: unclamped, one cell at a limit next to a slip patch took the
+//  whole solution with it.
+//  shortcut: a coupled wall counts as fixed here; OpenFOAM clamps it too
+//  (its condition is a mixed one), which differs only for a wall
+//  temperature outside the limits
+__global__ void kRhoFromE
+(
+    const int n, const gsControls ctl, const int clamp, const int* type, double* e, double* rho
+)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     double T = ctl.eT0 + e[i]/ctl.Cv;
-    if (clamp && ctl.TMax > ctl.TMin && (T < ctl.TMin || T > ctl.TMax))
+    if
+    (
+        clamp && !(type && type[i] == GS_FIXED_VALUE)
+     && ctl.TMax > ctl.TMin && (T < ctl.TMin || T > ctl.TMax)
+    )
     {
         T = fmin(fmax(T, ctl.TMin), ctl.TMax);
         e[i] = (T - ctl.eT0)*ctl.Cv;
@@ -2949,8 +2961,8 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 nullptr, ctl.eTolerance, ctl.eRelTol, ctl.eMaxIter,
                 rep->eInitial, rep->eFinal, rep->eIters
             );
-            kRhoFromE<<<blocks(m.nC), TPB>>>(m.nC, ctl, 1, s.e, m.rho);
-            kRhoFromE<<<blocks(m.nB), TPB>>>(m.nB, ctl, 0, s.eb, m.rhoB);
+            kRhoFromE<<<blocks(m.nC), TPB>>>(m.nC, ctl, 1, nullptr, s.e, m.rho);
+            kRhoFromE<<<blocks(m.nB), TPB>>>(m.nB, ctl, 1, m.bEType, s.eb, m.rhoB);
         }
 
         // ------------------------------------------------ pressure corrector
