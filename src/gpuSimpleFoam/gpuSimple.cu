@@ -3101,7 +3101,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 }
                 else if (!fresh)
                 {
-                    // stale hierarchy: back to the last good p, full setup
+                    // stale hierarchy: back to the last good p, full setup. The
+                    // discarded pass does not count against the case's maxIter:
+                    // it alone can reach it, and the solve would end unsolved
+                    its -= n;
                     GS_CUDA(cudaMemcpy(s.p, s.pSave, pBytes, cudaMemcpyDeviceToDevice));
                     GS_AMGX(AMGX_solver_setup(s.pSlv, s.A));
                     s.sinceSetup = 0;
