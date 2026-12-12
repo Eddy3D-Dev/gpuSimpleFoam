@@ -40,6 +40,10 @@ fi
 set_ctl() { foamDictionary system/controlDict -entry endTime -set $1 > /dev/null; foamDictionary system/controlDict -entry writeInterval -set $2 > /dev/null; }
 # the yardstick run: the pressure smoother swapped for the other of the two
 swap() { if grep -q symGaussSeidel system/fvSolution; then sed -i 's/symGaussSeidel/GaussSeidel/' system/fvSolution; else sed -i 's/GaussSeidel/symGaussSeidel/' system/fvSolution; fi; echo "yardstick p smoother: $(foamDictionary system/fvSolution -entry solvers/p/smoother -value)"; }
+# PROBES="(x y z) ...": U and p at those points every iteration of every run, read by ice/probe_stats.py
+if [ -n "${PROBES:-}" ]; then
+    echo "probesWhere { type probes; libs (\"libsampling.so\"); writeControl timeStep; writeInterval 1; fields (U p); probeLocations ($PROBES); }" >> system/functions
+fi
 set_ctl $N0 ${WI:-$N0}
 s=$(date +%s); foamRun > log.cpu0 2>&1; echo "CPU start run rc=$? $N0 iterations $(( $(date +%s) - s )) s, $(grep -c '^Time =' log.cpu0) steps, cells $(grep -oE 'cells: *[0-9]+' log.snappyHexMesh | tail -1 | tail -1)"
 ls -d [0-9]* | tr '\n' ' '; echo
@@ -72,12 +76,22 @@ if [ -n "${COLD:-}" ]; then
         [ -z "${WI:-}" ] && return
         echo "--- cold start, mean of iterations $((N0 / 3)) to $N0: $3"; python3 $R/umf-stage/ice/compare_fields.py $1 $2 $((N0 / 3)):$N0 . U p k epsilon nut
     }
+    # cell centres, so each comparison names its worst cell (compare_fields.py, CENTRES)
+    (cd $W/base && { foamPostProcess -func writeCellCentres -time 0 || postProcess -func writeCellCentres -time 0; } > log.C 2>&1)
+    if [ -f $W/base/0/C ]; then export CENTRES=$W/base/0/C; else echo "no cell centres: $(tail -1 $W/base/log.C)"; fi
     # the second GPU run takes the other amgxAdaptiveSetup (Eddy3D writes yes; the driver's default is no)
     A2=true; grep -qE 'amgxAdaptiveSetup +(yes|true|on);' $W/base/system/fvSolution && A2=false
     cold coldgpu gpuSimpleFoam
     cold coldgpua gpuSimpleFoam "amgxAdaptiveSetup $A2"
     both $W/coldgpu $W/coldgpua "GPU as written vs GPU with amgxAdaptiveSetup $A2"
     cold coldctl foamRun
+    # against the second CPU run too: a difference that is the GPU's shows against both
+    both $W/coldctl $W/coldgpu "coldgpu vs the CPU with the other smoother"
+    if [ -n "${PROBES:-}" ]; then   # a second CPU yardstick (a tighter pressure solve), and what every run did at the probes
+        cold coldctl2 foamRun "relTol 0.05"
+        python3 $R/gpuSimpleFoam-fork/ice/probe_stats.py $((N0 / 3)) $W/base $W/coldctl $W/coldctl2 $W/coldgpu $W/coldgpua
+        mkdir -p $R/windpar-probes; for d in base coldctl coldctl2 coldgpu coldgpua; do cp $W/$d/postProcessing/probesWhere/0/U $R/windpar-probes/$d.U; done
+    fi
     mkdir -p $R/windpar-out; for d in coldgpu coldgpua; do cp $W/$d/log.run $R/windpar-out/$d.log; done
     rm -rf $W; echo "DONE gsf-windpar cold"; exit 0
 fi
