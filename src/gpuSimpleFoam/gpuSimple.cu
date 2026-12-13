@@ -66,7 +66,7 @@ std::string lastError_;
 // BiCGStab or CG needs 20-80 iterations and multicolour Gauss-Seidel costs
 // more per iteration (README.md).
 const char* const defaultPConfig =
-    "config_version=2, exception_handling=1, "
+    "config_version=2, exception_handling=1, determinism_flag=1, "
     "solver(main)=PCG, "
     "main:convergence=RELATIVE_INI_CORE, main:norm=L2, "
     "main:monitor_residual=1, main:print_solve_stats=0, "
@@ -117,31 +117,74 @@ __device__ inline double warpSum(double v)
     return v;
 }
 
-//- Block-reduce up to 2 values and atomically add them to acc[0..1]
-__device__ inline void blockAdd2(double a, double b, double* acc)
+template<int N>
+struct ReduceIdx
 {
-    __shared__ double sa[TPB/32];
-    __shared__ double sb[TPB/32];
-    a = warpSum(a);
-    b = warpSum(b);
+    int slot[N];
+};
+
+template<int N>
+__device__ inline void blockSumN(const double v[N], double out[N])
+{
+    __shared__ double sh[N][TPB/32];
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
-    if (lane == 0)
+    for (int j = 0; j < N; j++)
     {
-        sa[wid] = a;
-        sb[wid] = b;
+        const double w = warpSum(v[j]);
+        if (lane == 0) sh[j][wid] = w;
     }
     __syncthreads();
     if (wid == 0)
     {
-        a = (lane < TPB/32) ? sa[lane] : 0.0;
-        b = (lane < TPB/32) ? sb[lane] : 0.0;
-        a = warpSum(a);
-        b = warpSum(b);
-        if (lane == 0)
+        for (int j = 0; j < N; j++)
         {
-            atomicAdd(acc, a);
-            atomicAdd(acc + 1, b);
+            out[j] = warpSum(lane < TPB/32 ? sh[j][lane] : 0.0);
+        }
+    }
+}
+
+//- Block-reduce N values and store block j's partial sum to scratch[j*gridDim.x + blockIdx.x]
+template<int N>
+__device__ inline void blockStoreN(const double v[N], double* scratch)
+{
+    double out[N];
+    blockSumN<N>(v, out);
+    if (threadIdx.x == 0)
+    {
+        for (int j = 0; j < N; j++)
+        {
+            scratch[size_t(j)*gridDim.x + blockIdx.x] = out[j];
+        }
+    }
+}
+
+//- Deterministically reduce nBlocks partial sums per slot into acc[map.slot[j]]
+template<int N>
+__global__ void kReduceN
+(
+    const double* scratch, const int nBlocks, double* acc, const ReduceIdx<N> map
+)
+{
+    double v[N];
+    const int tid = threadIdx.x;
+    for (int j = 0; j < N; j++)
+    {
+        double sum = 0.0;
+        const double* col = scratch + size_t(j)*nBlocks;
+        for (int b = tid; b < nBlocks; b += TPB)
+        {
+            sum += col[b];
+        }
+        v[j] = sum;
+    }
+    double out[N];
+    blockSumN<N>(v, out);
+    if (tid == 0)
+    {
+        for (int j = 0; j < N; j++)
+        {
+            acc[map.slot[j]] = out[j];
         }
     }
 }
@@ -742,33 +785,33 @@ __device__ inline double offSum
     return s;
 }
 
-//- sum of x over cells (strided component) into acc[0]
-__global__ void kSum(const int n, const double* x, const int stride, const int k, double* acc)
+//- sum of x over cells (strided component) into per-block scratch
+__global__ void kSum(const int n, const double* x, const int stride, const int k, double* scratch)
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
-    const double v = c < n ? x[stride*c + k] : 0.0;
-    blockAdd2(v, 0.0, acc);
+    const double v[1] = {c < n ? x[stride*c + k] : 0.0};
+    blockStoreN<1>(v, scratch);
 }
 
-//- OpenFOAM's normalised residual pieces: acc[0] += |b - Ax|,
-//  acc[1] += |Ax - sumA xRef| + |b - sumA xRef|
+//- OpenFOAM's normalised residual pieces into per-block scratch:
+//  slot 0: |b - Ax|, slot 1: |Ax - sumA xRef| + |b - sumA xRef|
 __global__ void kResidual
 (
     const DMesh m, const double* diag, const double* upper, const double* lower,
     const double* x, const int stride, const int k, const double* b,
-    const double xRef, double* acc
+    const double xRef, double* scratch
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
-    double r = 0, nf = 0;
+    double v[2] = {0.0, 0.0};
     if (c < m.nC)
     {
         const double Ax = diag[c]*x[stride*c + k] + offProduct(m, upper, lower, x, stride, k, c);
         const double sA = (diag[c] + offSum(m, upper, lower, c))*xRef;
-        r = fabs(b[c] - Ax);
-        nf = fabs(Ax - sA) + fabs(b[c] - sA);
+        v[0] = fabs(b[c] - Ax);
+        v[1] = fabs(Ax - sA) + fabs(b[c] - sA);
     }
-    blockAdd2(r, nf, acc);
+    blockStoreN<2>(v, scratch);
 }
 
 //- The momentum matrix's off-diagonal coefficients in cell order (parallel
@@ -793,31 +836,8 @@ __global__ void kCellCoeffs
     for (int k = 0; k < 3; k++) rowSum[3*c+k] = Dk[3*c+k] + sum;
 }
 
-//- Block-reduce N values and atomically add value j to acc[idx[j]]
-template<int N>
-__device__ inline void blockAddN(double v[N], double* acc, const int idx[N])
-{
-    __shared__ double sh[N][TPB/32];
-    const int lane = threadIdx.x & 31;
-    const int wid = threadIdx.x >> 5;
-    for (int j = 0; j < N; j++)
-    {
-        const double w = warpSum(v[j]);
-        if (lane == 0) sh[j][wid] = w;
-    }
-    __syncthreads();
-    if (wid == 0)
-    {
-        for (int j = 0; j < N; j++)
-        {
-            const double w = warpSum(lane < TPB/32 ? sh[j][lane] : 0.0);
-            if (lane == 0) atomicAdd(acc + idx[j], w);
-        }
-    }
-}
-
-//- x = U (all three components) and sum(U_k) into acc[3k + 2]
-__global__ void kGatherU(const int n, const double* U, double* x, double* acc)
+//- x = U (all three components) and block sums of U_k into scratch
+__global__ void kGatherU(const int n, const double* U, double* x, double* scratch)
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     double v[3] = {0, 0, 0};
@@ -829,8 +849,7 @@ __global__ void kGatherU(const int n, const double* U, double* x, double* acc)
             x[3*c + k] = v[k];
         }
     }
-    const int idx[3] = {2, 5, 8};
-    blockAddN<3>(v, acc, idx);
+    blockStoreN<3>(v, scratch);
 }
 
 //- U_k = x_k for one component
@@ -851,7 +870,8 @@ __global__ void kScatterCmpt(const int n, const double* x, double* U, const int 
 __global__ void kJacobiRes3
 (
     const DMesh m, const double* offC, const double* diag, const double* rowSum,
-    const double* x, double* xNew, const double* b, double* acc, const int i
+    const double* x, double* xNew, const double* b, const double* acc,
+    double* scratch, const int i
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -882,14 +902,7 @@ __global__ void kJacobiRes3
             v[3*k + 2] = xn;
         }
     }
-    const int i0 = 9*i, i1 = 9*(i + 1);
-    const int idx[9] =
-    {
-        i0, i0 + 1, i1 + 2,
-        i0 + 3, i0 + 4, i1 + 5,
-        i0 + 6, i0 + 7, i1 + 8
-    };
-    blockAddN<9>(v, acc, idx);
+    blockStoreN<9>(v, scratch);
 }
 
 //- HbyA = H/A per component: fvMatrix::H adds (cmptAv(ic) - ic_k) U_k for
@@ -1128,8 +1141,8 @@ __global__ void kLimitMagB
     }
 }
 
-//- continuity errors: acc[0] += |sum phi|, acc[1] += sum phi (per cell)
-__global__ void kContinuity(const DMesh m, const double* phi, const double* phiB, double* acc)
+//- continuity errors: block sums of |sum phi| and sum phi (per cell)
+__global__ void kContinuity(const DMesh m, const double* phi, const double* phiB, double* scratch)
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     double net = 0;
@@ -1145,7 +1158,8 @@ __global__ void kContinuity(const DMesh m, const double* phi, const double* phiB
             net += phiB[m.cbFace[q]];
         }
     }
-    blockAdd2(fabs(net), net, acc);
+    const double v[2] = {fabs(net), net};
+    blockStoreN<2>(v, scratch);
 }
 
 
@@ -1560,8 +1574,8 @@ __global__ void kSFix
     b[c] = bb;
 }
 
-//- ring0 = x, sum(x) into acc[2]
-__global__ void kGatherS(const int n, const double* x, double* r0, double* acc)
+//- ring0 = x, block sum(x) into scratch
+__global__ void kGatherS(const int n, const double* x, double* r0, double* scratch)
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     double v[1] = {0};
@@ -1570,8 +1584,7 @@ __global__ void kGatherS(const int n, const double* x, double* r0, double* acc)
         v[0] = x[c];
         r0[c] = v[0];
     }
-    const int idx[1] = {2};
-    blockAddN<1>(v, acc, idx);
+    blockStoreN<1>(v, scratch);
 }
 
 //- One Jacobi sweep of a scalar with its normalised residual (3 slots per
@@ -1579,7 +1592,8 @@ __global__ void kGatherS(const int n, const double* x, double* r0, double* acc)
 __global__ void kJacobiRes1
 (
     const DMesh m, const double* offC, const double* diag, const double* rowSum,
-    const double* x, double* xNew, const double* b, double* acc, const int i
+    const double* x, double* xNew, const double* b, const double* acc,
+    double* scratch, const int i
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -1601,8 +1615,7 @@ __global__ void kJacobiRes1
         xNew[c] = xn;
         v[2] = xn;
     }
-    const int idx[3] = {3*i, 3*i + 1, 3*(i + 1) + 2};
-    blockAddN<3>(v, acc, idx);
+    blockStoreN<3>(v, scratch);
 }
 
 __global__ void kCopy(const int n, const double* a, double* b)
@@ -2201,6 +2214,7 @@ struct gsSolverImpl
     double* vals;
     // reductions
     double* acc;
+    double* redScratch;
 
     // kEpsilon / realizableKE
     double *tk = nullptr, *teps, *tnut, *tkb, *tepsb, *tnutb, *tGk, *tgS;
@@ -2269,13 +2283,17 @@ struct gsSolverImpl
         const double* x, const int stride, const int k, const double* b
     )
     {
+        const int nBlocks = blocks(m.nC);
         zeroAcc();
-        kSum<<<blocks(m.nC), TPB>>>(m.nC, x, stride, k, acc);
+        kSum<<<nBlocks, TPB>>>(m.nC, x, stride, k, redScratch);
+        const ReduceIdx<1> sumMap = {{0}};
+        kReduceN<1><<<1, TPB>>>(redScratch, nBlocks, acc, sumMap);
         double sx, dummy;
         readAcc(sx, dummy);
         const double xRef = sx/m.nC;
-        zeroAcc();
-        kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, xRef, acc);
+        kResidual<<<nBlocks, TPB>>>(m, diag, upper, lower, x, stride, k, b, xRef, redScratch);
+        const ReduceIdx<2> resMap = {{0, 1}};
+        kReduceN<2><<<1, TPB>>>(redScratch, nBlocks, acc, resMap);
         double r, nf;
         readAcc(r, nf);
         return r/(nf + 1e-20);
@@ -2331,8 +2349,13 @@ struct gsSolverImpl
 
         // Jacobi sweeps to OpenFOAM's criterion, in batches (as for U)
         const int R = maxBatch + 1;
+        const int nBlocks = blocks(m.nC);
         GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double)));
-        kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], accS);
+        kGatherS<<<nBlocks, TPB>>>(m.nC, x, xRing[0], redScratch);
+        {
+            const ReduceIdx<1> gatherMap = {{2}};
+            kReduceN<1><<<1, TPB>>>(redScratch, nBlocks, accS, gatherMap);
+        }
         const int maxSweep = std::min(std::max(maxIter, 0), int(accSHost.size()/3) - 3);
         int launched = 0, accepted = -1;
         double r0 = 0, target = 0;
@@ -2343,11 +2366,13 @@ struct gsSolverImpl
             nb = std::min(std::min(nb, maxBatch), maxSweep + 1 - launched);
             for (int i = launched; i < launched + nb; i++)
             {
-                kJacobiRes1<<<blocks(m.nC), TPB>>>
+                kJacobiRes1<<<nBlocks, TPB>>>
                 (
                     m, offC, tDiag, tRowSum, xRing[i % R], xRing[(i + 1) % R],
-                    tB, accS, i
+                    tB, accS, redScratch, i
                 );
+                const ReduceIdx<3> sweepMap = {{3*i, 3*i + 1, 3*(i + 1) + 2}};
+                kReduceN<3><<<1, TPB>>>(redScratch, nBlocks, accS, sweepMap);
             }
             GS_CUDA(cudaMemcpy
             (
@@ -2719,6 +2744,7 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
         s->pDiagFull = s->track(dalloc<double>(nC));
         s->pB = s->track(dalloc<double>(nC));
         s->acc = s->track(dalloc<double>(2));
+        s->redScratch = s->track(dalloc<double>(9*size_t(std::max(blocks(s->m.nC), 1))));
 
         if (s->ctl.turbulence)
         {
@@ -2887,8 +2913,13 @@ int gsIterate(gsSolver sp, gsReport* rep)
         {
             kUSource<<<blocks(m.nC), TPB>>>(m, s.u.B, s.gp, k, s.bU + size_t(k)*m.nC);
         }
+        const int nBlocksC = blocks(m.nC);
         GS_CUDA(cudaMemsetAsync(s.accU, 0, s.accUHost.size()*sizeof(double)));
-        kGatherU<<<blocks(m.nC), TPB>>>(m.nC, s.U, s.xRing[0], s.accU);
+        kGatherU<<<nBlocksC, TPB>>>(m.nC, s.U, s.xRing[0], s.redScratch);
+        {
+            const ReduceIdx<3> gatherMap = {{2, 5, 8}};
+            kReduceN<3><<<1, TPB>>>(s.redScratch, nBlocksC, s.accU, gatherMap);
+        }
         {
             const int maxSweep = std::max(ctl.UMaxIter, 0);
             int launched = 0;
@@ -2901,11 +2932,20 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
                 for (int i = launched; i < launched + nb; i++)
                 {
-                    kJacobiRes3<<<blocks(m.nC), TPB>>>
+                    kJacobiRes3<<<nBlocksC, TPB>>>
                     (
                         m, s.offC, s.u.Dk, s.rowSum,
-                        s.xRing[i % R], s.xRing[(i + 1) % R], s.bU, s.accU, i
+                        s.xRing[i % R], s.xRing[(i + 1) % R], s.bU, s.accU,
+                        s.redScratch, i
                     );
+                    const int i0 = 9*i, i1 = 9*(i + 1);
+                    const ReduceIdx<9> sweepMap =
+                    {{
+                        i0, i0 + 1, i1 + 2,
+                        i0 + 3, i0 + 4, i1 + 5,
+                        i0 + 6, i0 + 7, i1 + 8
+                    }};
+                    kReduceN<9><<<1, TPB>>>(s.redScratch, nBlocksC, s.accU, sweepMap);
                 }
                 GS_CUDA(cudaMemcpy
                 (
@@ -3170,8 +3210,11 @@ int gsIterate(gsSolver sp, gsReport* rep)
         const auto t2 = clock::now();
 
         // continuity errors (OpenFOAM's, deltaT 1)
-        s.zeroAcc();
-        kContinuity<<<blocks(m.nC), TPB>>>(m, s.phi, s.phiB, s.acc);
+        kContinuity<<<nBlocksC, TPB>>>(m, s.phi, s.phiB, s.redScratch);
+        {
+            const ReduceIdx<2> contMap = {{0, 1}};
+            kReduceN<2><<<1, TPB>>>(s.redScratch, nBlocksC, s.acc, contMap);
+        }
         double cl, cg;
         s.readAcc(cl, cg);
         rep->contLocal = cl/m.totalV;
