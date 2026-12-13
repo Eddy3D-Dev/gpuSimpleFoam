@@ -459,9 +459,7 @@ __global__ void kUFaces
     u.lower[f] = lower;
     u.upper[f] = lower + ph;
 
-    // grad(U) at the face: the Laplacian correction and the deviatoric
-    // stress correction interpolate(nuEff)*(Sf & interpolate(dev2(T(grad(U)))))
-    // (linearViscousStress::DivDevTau)
+    // grad(U) at the face for the Laplacian non-orthogonal correction
     double Gf[9];
     for (int k = 0; k < 9; k++) Gf[k] = wf*G[9*o+k] + (1.0 - wf)*G[9*n+k];
 
@@ -507,9 +505,15 @@ __global__ void kUFaces
         }
         for (int j = 0; j < 3; j++) e[j] += gm*cj[j];
     }
-    double sd[3];
-    sDotDev2T(m.Sf + 3*f, Gf, sd);
-    for (int j = 0; j < 3; j++) e[j] += nuf*sd[j];
+    // Cell-product deviatoric stress correction:
+    // fvc::dotInterpolate(Sf, -(rho*nuEff)*dev2(T(grad(U)))) (OpenFOAM 12).
+    // Interpolating nuEff and dev2(T(grad(U))) separately (OpenFOAM 13/14,
+    // OpenFOAM-13#2) pairs one cell's large nuEff with the neighbour's large
+    // velocity gradient and blows up realizableKE at facade-ground corners.
+    double Gnu[9], sd[3];
+    for (int k = 0; k < 9; k++) Gnu[k] = wf*nuO*G[9*o+k] + (1.0 - wf)*nuN*G[9*n+k];
+    sDotDev2T(m.Sf + 3*f, Gnu, sd);
+    for (int j = 0; j < 3; j++) e[j] += sd[j];
 
     u.e[3*f] = e[0]; u.e[3*f+1] = e[1]; u.e[3*f+2] = e[2];
 }

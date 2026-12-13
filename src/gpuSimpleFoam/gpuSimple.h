@@ -16,7 +16,9 @@
   README.md): Gauss linear (or cellLimited) gradients with
   OpenFOAM's boundary correction, bounded Gauss upwind / linear /
   linearUpwind convection, the linear-viscous-stress correction
-  interpolate(nuEff) (Sf & interpolate(dev2(T(grad(U))))), Gauss linear
+  Sf & interpolate(nuEff * dev2(T(grad(U)))) (OpenFOAM 12's cell-product form;
+  OpenFOAM 13/14's separate face interpolations blow up realizableKE at sharp
+  building-ground corners, OpenFOAM-13#2), Gauss linear
   corrected (or uncorrected) Laplacians, fvMatrix::relax, H/A, Rhie-Chow by
   flux(HbyA), the pressure equation with OpenFOAM's reference cell, the
   explicit pressure relaxation, fixedValue / noSlip / zeroGradient / slip /
