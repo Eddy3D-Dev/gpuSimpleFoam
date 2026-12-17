@@ -2677,7 +2677,15 @@ void solveRegion
 
         // as coupledSimpleFoam and foamRun do: started before the first
         // step, the function objects name their output after the start time
+        //
+        // This loop counts nOuterIterations, not endTime, so a stop has to be
+        // told from an endTime that is merely smaller: Time::stopAt(), which
+        // stopAtFile calls, changes endTime (to great), and the runTime++
+        // after it sets endTime to the iteration the run is to end on.
+        scalar endTimeBefore = runTime.endTime().value();
         runTime.functionObjects().start();
+        bool stopRequested = runTime.endTime().value() != endTimeBefore;
+        bool stopped = false;
         while (iter < nOuterIterations)
         {
             iter++;
@@ -2875,7 +2883,10 @@ void solveRegion
 
             // the fields come back only when something reads them: a write,
             // or a function object in the execute() below
-            const bool last = iter == nOuterIterations;
+            // (a foamMultiRun fluid's flow is not stopped: the temperature
+            // solve that follows needs it complete)
+            stopped = stopRequested && !flowOnly && !runTime.running();
+            const bool last = iter == nOuterIterations || stopped;
             if (last || runTime.writeTime() || functionObjectsReadFields(runTime))
             {
                 unpack();
@@ -2893,13 +2904,24 @@ void solveRegion
             {
                 runTime.write();
             }
+            endTimeBefore = runTime.endTime().value();
             runTime.functionObjects().execute();
+            if (runTime.endTime().value() != endTimeBefore)
+            {
+                stopRequested = true;
+            }
             Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
                 << "  ClockTime = " << runTime.elapsedClockTime() << " s"
                 << nl << endl;
+            if (stopped) break;
         }
 
-        if (!converged)
+        if (stopped)
+        {
+            Info<< nl << "COUPLED stopped by a function object after " << iter
+                << " iterations" << nl << endl;
+        }
+        else if (!converged)
         {
             Info<< nl << "COUPLED did NOT converge within " << nOuterIterations
                 << " outer iterations" << nl << endl;
