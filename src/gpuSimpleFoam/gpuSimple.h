@@ -426,6 +426,20 @@ GS_API int gsaSolveLdu
     double tolL1, int maxIter, int* iters, double* rL1, double keepWarmSeconds
 );
 
+/* The same solve from one pinned host buffer, which the caller fills: diag,
+   upper, extra (the sizes given to gsaSetLduMaps), then b and x (nCells
+   each), end to end. A parallel run receives every rank's arrays straight
+   into it, with no copy in between. The solution replaces x in the buffer.
+   gsaPackedBuffer returns the buffer (null on an error), which stays valid
+   and in place until gsaDestroy. */
+GS_API double* gsaPackedBuffer(gsaMatrix a);
+
+GS_API int gsaSolvePacked
+(
+    gsaMatrix a, double tolL1, int maxIter, int* iters, double* rL1,
+    double keepWarmSeconds
+);
+
 GS_API void gsaDestroy(gsaMatrix a);
 
 GS_API const char* gsaLastError(void);

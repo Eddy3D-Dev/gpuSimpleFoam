@@ -36,11 +36,13 @@ namespace Foam
 //  Every rank keeps the CSR pattern of its own rows, with columns in the
 //  global cell numbering (processor order), and the position each of its ldu
 //  and interface coefficients lands at.  Coupled interfaces (processor faces,
-//  and cyclics) are ordinary off-diagonal entries of that matrix.  The master
-//  rank of the matrix's communicator gathers the rows of all ranks, which
-//  concatenate to the global CSR matrix, and is the only rank that uses the
-//  GPU: it solves the whole system and scatters the solution back.  In a
-//  serial run nothing is gathered.
+//  and cyclics) are ordinary off-diagonal entries of that matrix.  The ranks'
+//  rows concatenate to the global CSR matrix.  The master rank of the matrix's
+//  communicator is the only one that uses the GPU.  For each solve it receives
+//  every rank's ldu arrays, source and psi as they are, straight into one
+//  pinned buffer; the GPU sums the coefficients into the CSR values, at
+//  positions gathered once with the pattern.  It solves the whole system and
+//  sends each rank its part of the solution.  In a serial run nothing is sent.
 //
 //  It is a regIOobject held by the mesh's registry, so it is destroyed with
 //  the mesh at the end of the run and releases its GPU memory then.
@@ -66,7 +68,7 @@ public:
         std::vector<int> upperPos;   // entry (l[f], u[f])
         std::vector<int> lowerPos;   // entry (u[f], l[f])
         std::vector<std::vector<int>> interfacePos;  // per interface, per face
-        scalarList values;
+        int nExtra = 0;              // interface coefficients in total
 
     // Communication
 
@@ -75,16 +77,17 @@ public:
         bool master = true;
         labelList procIDs;
         labelList cellOffsets;
-        labelList nnzOffsets;
+        labelList faceOffsets;
+        labelList extraOffsets;
 
     // The global system, on the master only
 
         int nGlobal = 0;
         int nnzGlobal = 0;
-        scalarList gValues;
-        scalarList gB;
-        scalarList gX;
         gsaMatrix A = nullptr;
+        //- Pinned: every rank's diag, then every upper, interface
+        //  coefficients, source and psi, each in processor order
+        scalar* packed = nullptr;
 
     // Optional timing (gpuAMGTiming yes): seconds per phase, all solves
 
@@ -106,6 +109,19 @@ public:
             gsaDestroy(A);
         }
     }
+
+    //- Bring every rank's arrays into the master's pinned buffer
+    void gatherSystem
+    (
+        const scalarField& diag,
+        const scalarField& upper,
+        const scalarField& extra,
+        const scalarField& source,
+        const scalarField& psi
+    ) const;
+
+    //- Send every rank its part of the solution
+    void scatterSolution(scalarField& psi) const;
 
     virtual bool writeData(Ostream&) const
     {
@@ -316,11 +332,10 @@ Foam::gpuAMGFieldState::gpuAMGFieldState
         }
         rowPtr[i + 1] = static_cast<int>(colIdx.size());
     }
-    values.setSize(colIdx.size(), 0.0);
 
     // The global pattern on the master: the ranks' rows, concatenated
-    globalIndex nnz(values.size(), Pstream::msgType(), comm, parallel);
-    nnzOffsets = nnz.offsets();
+    globalIndex nnz(colIdx.size(), Pstream::msgType(), comm, parallel);
+    const labelList nnzOffsets(nnz.offsets());
     nnzGlobal = static_cast<int>(nnz.size());
 
     labelList rowLen(n);
@@ -346,6 +361,48 @@ Foam::gpuAMGFieldState::gpuAMGFieldState
         allCols.transfer(cols);
     }
 
+    // Where every rank's coefficients land in the global matrix
+    const label nnz0 = nnzOffsets[myProc];
+    auto globalPos = [&](const std::vector<int>& pos, labelList& g)
+    {
+        g.setSize(pos.size());
+        forAll(g, k)
+        {
+            g[k] = nnz0 + pos[k];
+        }
+    };
+    std::vector<int> extraPos;
+    for (const std::vector<int>& ip : interfacePos)
+    {
+        extraPos.insert(extraPos.end(), ip.begin(), ip.end());
+    }
+    nExtra = static_cast<int>(extraPos.size());
+    faceOffsets = globalIndex(nFaces, Pstream::msgType(), comm, parallel).offsets();
+    extraOffsets = globalIndex(nExtra, Pstream::msgType(), comm, parallel).offsets();
+    auto gatherPos = [&]
+    (
+        const labelList& offsets, const std::vector<int>& pos, std::vector<int>& all
+    )
+    {
+        labelList mine;
+        globalPos(pos, mine);
+        labelList g;
+        if (parallel)
+        {
+            globalIndex::gather(offsets, comm, procIDs, mine, g);
+        }
+        else
+        {
+            g.transfer(mine);
+        }
+        all.assign(g.begin(), g.end());
+    };
+    std::vector<int> allDiagPos, allUpperPos, allLowerPos, allExtraPos;
+    gatherPos(cellOffsets, diagPos, allDiagPos);
+    gatherPos(faceOffsets, upperPos, allUpperPos);
+    gatherPos(faceOffsets, lowerPos, allLowerPos);
+    gatherPos(extraOffsets, extraPos, allExtraPos);
+
     if (master)
     {
         std::vector<int> gRowPtr(nGlobal + 1, 0);
@@ -361,30 +418,140 @@ Foam::gpuAMGFieldState::gpuAMGFieldState
                 << "gpuAMG: could not set up the matrix of " << io.name()
                 << " on the GPU: " << gsaLastError() << exit(FatalError);
         }
-        if (!parallel)
+        // The solves send OpenFOAM's own ldu arrays, which the GPU sums into
+        // the CSR values: less to copy, and no host assembly.
+        bool failed = gsaSetLduMaps
+        (
+            A, nGlobal, allDiagPos.data(),
+            static_cast<int>(allUpperPos.size()), allUpperPos.data(), allLowerPos.data(),
+            static_cast<int>(allExtraPos.size()), allExtraPos.data()
+        );
+        if (!failed && parallel)
         {
-            // A serial run sends OpenFOAM's own ldu arrays, which the GPU
-            // sums into the CSR values: less to copy, and no host assembly.
-            std::vector<int> extraPos;
-            for (const std::vector<int>& ip : interfacePos)
+            packed = gsaPackedBuffer(A);
+            failed = !packed;
+        }
+        if (failed)
+        {
+            FatalErrorInFunction
+                << "gpuAMG: could not set up the matrix of " << io.name()
+                << " on the GPU: " << gsaLastError() << exit(FatalError);
+        }
+    }
+}
+
+
+void Foam::gpuAMGFieldState::gatherSystem
+(
+    const scalarField& diag,
+    const scalarField& upper,
+    const scalarField& extra,
+    const scalarField& source,
+    const scalarField& psi
+) const
+{
+    const UList<scalar>* const parts[5] = {&diag, &upper, &extra, &source, &psi};
+    const label req = Pstream::nRequests();
+    if (!master)
+    {
+        // One message per non-empty array; the master posts its receives in
+        // the same order, and messages between two ranks keep their order
+        for (const UList<scalar>* part : parts)
+        {
+            if (part->size())
             {
-                extraPos.insert(extraPos.end(), ip.begin(), ip.end());
-            }
-            if
-            (
-                gsaSetLduMaps
+                UOPstream::write
                 (
-                    A, n, diagPos.data(), nFaces, upperPos.data(), lowerPos.data(),
-                    static_cast<int>(extraPos.size()), extraPos.data()
-                )
-            )
-            {
-                FatalErrorInFunction
-                    << "gpuAMG: could not set up the matrix of " << io.name()
-                    << " on the GPU: " << gsaLastError() << exit(FatalError);
+                    Pstream::commsTypes::nonBlocking,
+                    Pstream::masterNo(),
+                    reinterpret_cast<const char*>(part->begin()),
+                    part->size()*sizeof(scalar),
+                    Pstream::msgType(),
+                    comm
+                );
             }
         }
     }
+    else
+    {
+        const labelList* const offsets[5] =
+            {&cellOffsets, &faceOffsets, &extraOffsets, &cellOffsets, &cellOffsets};
+        scalar* start = packed;
+        for (int k = 0; k < 5; k++)
+        {
+            const labelList& o = *offsets[k];
+            forAll(procIDs, p)
+            {
+                const label size = o[p + 1] - o[p];
+                if (p != Pstream::masterNo() && size)
+                {
+                    UIPstream::read
+                    (
+                        Pstream::commsTypes::nonBlocking,
+                        p,
+                        reinterpret_cast<char*>(start + o[p]),
+                        size*sizeof(scalar),
+                        Pstream::msgType(),
+                        comm
+                    );
+                }
+            }
+            start += o.last();
+        }
+        start = packed;
+        for (int k = 0; k < 5; k++)
+        {
+            const labelList& o = *offsets[k];
+            std::copy(parts[k]->begin(), parts[k]->end(), start + o[Pstream::masterNo()]);
+            start += o.last();
+        }
+    }
+    Pstream::waitRequests(req);
+}
+
+
+void Foam::gpuAMGFieldState::scatterSolution(scalarField& psi) const
+{
+    const label req = Pstream::nRequests();
+    if (!master)
+    {
+        if (psi.size())
+        {
+            UIPstream::read
+            (
+                Pstream::commsTypes::nonBlocking,
+                Pstream::masterNo(),
+                reinterpret_cast<char*>(psi.begin()),
+                psi.size()*sizeof(scalar),
+                Pstream::msgType(),
+                comm
+            );
+        }
+    }
+    else
+    {
+        const scalar* x =
+            packed + 2*size_t(nGlobal) + faceOffsets.last() + extraOffsets.last();
+        forAll(procIDs, p)
+        {
+            const label size = cellOffsets[p + 1] - cellOffsets[p];
+            if (p != Pstream::masterNo() && size)
+            {
+                UOPstream::write
+                (
+                    Pstream::commsTypes::nonBlocking,
+                    p,
+                    reinterpret_cast<const char*>(x + cellOffsets[p]),
+                    size*sizeof(scalar),
+                    Pstream::msgType(),
+                    comm
+                );
+            }
+        }
+        const scalar* mine = x + cellOffsets[Pstream::masterNo()];
+        std::copy(mine, mine + psi.size(), psi.begin());
+    }
+    Pstream::waitRequests(req);
 }
 
 
@@ -554,22 +721,14 @@ Foam::solverPerformance Foam::gpuAMGSolver::solve
     const scalar keepWarm =
         controlDict_.lookupOrDefault<scalar>("gpuAMGKeepWarm", 10);
 
-    // Serial: the ldu arrays go to the GPU as they are (the interface
-    // coefficients concatenated).  Parallel: the coefficients into the
-    // cached CSR positions, gathered to the master.  An interface
-    // coefficient c couples its face cell to the cell across: OpenFOAM's
-    // Amul subtracts c*psi[across], so the matrix entry is -c.
-    scalarField extra;
-    scalarField zeroUpper;
-    if (!s.parallel)
+    // OpenFOAM's own arrays go to the GPU as they are (the interface
+    // coefficients concatenated), in a parallel run through the master's
+    // pinned buffer.  An interface coefficient c couples its face cell to the
+    // cell across: OpenFOAM's Amul subtracts c*psi[across], so the matrix
+    // entry is -c.
+    scalarField extra(s.nExtra);
     {
         label nE = 0;
-        forAll(interfaces_, i)
-        {
-            if (interfaces_.set(i)) nE += interfaceBouCoeffs_[i].size();
-        }
-        extra.setSize(nE);
-        nE = 0;
         forAll(interfaces_, i)
         {
             if (interfaces_.set(i))
@@ -577,54 +736,16 @@ Foam::solverPerformance Foam::gpuAMGSolver::solve
                 for (const scalar c : interfaceBouCoeffs_[i]) extra[nE++] = c;
             }
         }
-        if (!matrix_.hasUpper())
-        {
-            zeroUpper.setSize(s.nFaces, 0.0);
-        }
     }
-    else
+    scalarField zeroUpper;
+    if (!matrix_.hasUpper())
     {
-        s.values = 0.0;
-        const scalarField& diag = matrix_.diag();
-        for (int i = 0; i < s.n; i++)
-        {
-            s.values[s.diagPos[i]] += diag[i];
-        }
-        if (matrix_.hasUpper())
-        {
-            const scalarField& upper = matrix_.upper();
-            forAll(upper, f)
-            {
-                s.values[s.upperPos[f]] += upper[f];
-                s.values[s.lowerPos[f]] += upper[f];
-            }
-        }
-        forAll(interfaces_, i)
-        {
-            if (interfaces_.set(i))
-            {
-                const scalarField& c = interfaceBouCoeffs_[i];
-                const std::vector<int>& pos = s.interfacePos[i];
-                forAll(c, f)
-                {
-                    s.values[pos[f]] -= c[f];
-                }
-            }
-        }
+        zeroUpper.setSize(s.nFaces, 0.0);
     }
-
-    // The master's view of the whole system
-    const scalar* vals = s.values.cdata();
-    const scalar* rhs = source.cdata();
-    scalar* sol = psi.data();
+    const scalarField& upper = matrix_.hasUpper() ? matrix_.upper() : zeroUpper;
     if (s.parallel)
     {
-        globalIndex::gather(s.nnzOffsets, s.comm, s.procIDs, s.values, s.gValues);
-        globalIndex::gather(s.cellOffsets, s.comm, s.procIDs, source, s.gB);
-        globalIndex::gather(s.cellOffsets, s.comm, s.procIDs, psi, s.gX);
-        vals = s.gValues.cdata();
-        rhs = s.gB.cdata();
-        sol = s.gX.data();
+        s.gatherSystem(matrix_.diag(), upper, extra, source, psi);
     }
     lap(s.tGather);
 
@@ -646,12 +767,11 @@ Foam::solverPerformance Foam::gpuAMGSolver::solve
             const int left = static_cast<int>(maxIter - totalIts);
             const int rc =
                 s.parallel
-              ? gsaSolve(s.A, vals, rhs, sol, tolL1, left, &n, &r, keepWarm)
+              ? gsaSolvePacked(s.A, tolL1, left, &n, &r, keepWarm)
               : gsaSolveLdu
                 (
-                    s.A, matrix_.diag().cdata(),
-                    matrix_.hasUpper() ? matrix_.upper().cdata() : zeroUpper.cdata(),
-                    extra.cdata(), rhs, sol, tolL1, left, &n, &r, keepWarm
+                    s.A, matrix_.diag().cdata(), upper.cdata(), extra.cdata(),
+                    source.cdata(), psi.data(), tolL1, left, &n, &r, keepWarm
                 );
             if (rc == 1)
             {
@@ -673,7 +793,7 @@ Foam::solverPerformance Foam::gpuAMGSolver::solve
         if (s.parallel)
         {
             Pstream::scatter(its, Pstream::msgType(), s.comm);
-            globalIndex::scatter(s.cellOffsets, s.comm, s.procIDs, s.gX, psi);
+            s.scatterSolution(psi);
         }
         lap(s.tScatter);
         totalIts += its;
