@@ -501,12 +501,12 @@ pFinal
   `relTol` and `residualControl` mean what they do with `PCG` or `GAMG`. A GPU solve that stops
   short of OpenFOAM's criterion is continued from where it stopped.
 - **Between solves:** each field keeps its sparsity pattern and AMG hierarchy on the GPU. Later
-  solves send only the new coefficients and recompute the coarse values. In a serial run the
-  coefficients go as OpenFOAM's own `diag`/`upper` arrays and are summed into the matrix on the
-  GPU.
+  solves send only the new coefficients and recompute the coarse values. The coefficients go as
+  OpenFOAM's own `diag`/`upper` arrays and are summed into the matrix on the GPU.
 - **Parallel runs (`-parallel`) and cyclic patches:** processor and cyclic interfaces become
-  ordinary entries of one global matrix. The master rank gathers it, solves it on its GPU and
-  scatters the solution, so all ranks share one GPU and the answer does not depend on the
+  ordinary entries of one global matrix. Every rank sends its arrays as they are, straight into
+  a pinned buffer on the master rank, whose GPU assembles and solves the whole system; the
+  solution goes back the same way. All ranks share one GPU and the answer does not depend on the
   decomposition. `cyclicAMI`, non-conformal and other coupled interfaces stop the run and name
   the field.
 - **Symmetric matrices only:** for an asymmetric one (U, k, epsilon) OpenFOAM stops with
@@ -532,7 +532,9 @@ OpenFOAM 14's own tutorials and FoamWin's GPU check case:
 
 In `channel395`, p is fixed only by a reference cell, so its level within the solve tolerance is
 arbitrary: GAMG and gpuAMG differ by a constant, and by 3e-7 of the range once the mean is
-removed. Over more iterations both steady and parallel runs of `pitzDailySteady` drift apart,
+removed. Compare parallel runs on one fixed decomposition (`method simple`, say): `scotch` can cut
+the mesh differently each time, and wall functions and LES models depend slightly on the cuts.
+Over more iterations both steady and parallel runs of `pitzDailySteady` drift apart,
 but no more than GAMG and `PCG` drift from each other on the same case.
 
 Benchmark: `foamRun` on two public-tutorial-style meshes, seconds per time step
@@ -551,6 +553,11 @@ GAMG on 10 ranks above all, are slower than on an idle machine. Both GPU solvers
 ran under the same load, so the AmgX/gpuAMG comparison holds. With 1 rank most
 of the step is OpenFOAM's own assembly on the CPU, which is why 4 ranks help
 both GPU solvers.
+
+Those runs predate the GPU-side assembly of parallel runs. On the transient cavity at 1M cells it
+took the pressure solve on 4 ranks from 52 to 39 ms (gathering from 16 to 7 ms) and on 8 ranks from
+52 to 42 ms. A time step there takes about 1 s, nearly all of it OpenFOAM's work on the CPU, so the
+step as a whole gains about 3%.
 
 ## Performance
 
