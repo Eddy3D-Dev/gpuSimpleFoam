@@ -56,6 +56,7 @@ Description
 #include "mixedFvPatchFields.H"
 #include "coordinateSystem.H"
 #include "viscosityModel.H"
+#include "timeControlFunctionObject.H"
 #include "multiRegionCase.H"
 #include "conjugateEnergy.H"
 #include "uniformDimensionedFields.H"
@@ -121,6 +122,128 @@ void refuse(const string& what)
 void notice(const char* tag, const string& what)
 {
     Info<< "[" << tag << "] " << what.c_str() << endl;
+}
+
+//- What a function object reads of the fields the GPU holds
+enum class hostReads
+{
+    never,    //!< nothing
+    write,    //!< in write() only; its execute() does nothing
+    always    //!< in execute() or write(), or the type is not listed below
+};
+
+//- From the OpenFOAM 14 sources.  A type goes in here only after reading its
+//  execute() and write(), and only if it does not use old-time fields (those
+//  would need the copy of the iteration before as well).
+hostReads functionObjectReads(const word& type)
+{
+    for (const char* t : {"stopAtFile", "stopAtClockTime", "stopAtTimeStep",
+        "residuals", "time", "timeStep", "userTimeStep"})
+    {
+        if (type == t) return hostReads::never;
+    }
+    for (const char* t : {"volFieldValue", "surfaceFieldValue", "probes",
+        "patchProbes", "sets", "surfaces", "forces", "forceCoeffs"})
+    {
+        if (type == t) return hostReads::write;
+    }
+    return hostReads::always;
+}
+
+//- May this control fire at the current time?  Asked without calling
+//  timeControl::execute(), which advances its state.  True for every control
+//  whose answer is not certain.
+bool controlMayFire
+(
+    const Foam::timeControl& control,
+    const dictionary& dict,
+    const word& prefix,
+    const Time& runTime
+)
+{
+    if (!control.active())
+    {
+        return false;
+    }
+    switch (control.control())
+    {
+        case Foam::timeControl::timeControls::timeStep:
+        {
+            if (prefix == "write" && dict.found("outputControl"))
+            {
+                return true;    // the deprecated names
+            }
+            const label n = dict.lookupOrDefault<label>(prefix + "Interval", 0);
+            return n <= 1 || runTime.timeIndex() % n == 0;
+        }
+        case Foam::timeControl::timeControls::writeTime:
+        case Foam::timeControl::timeControls::outputTime:
+        {
+            return
+                runTime.writeTime()
+             || runTime.timeIndex() == runTime.startTimeIndex();
+        }
+        case Foam::timeControl::timeControls::none:
+        {
+            return false;
+        }
+        default:
+        {
+            return true;
+        }
+    }
+}
+
+//- Does any function object read the fields when the list executes at the
+//  current time?
+bool functionObjectsReadFields(const Time& runTime)
+{
+    const functionObjectList& fos = runTime.functionObjects();
+    for (label i = 0; i < fos.size(); i++)
+    {
+        const functionObject& fo = fos[i];
+        if (!isA<functionObjects::timeControl>(fo))
+        {
+            // no control: execute() and write() run every iteration
+            if (functionObjectReads(fo.type()) != hostReads::never) return true;
+            continue;
+        }
+        const functionObjects::timeControl& tc =
+            refCast<const functionObjects::timeControl>(fo);
+        const hostReads reads = functionObjectReads(tc.filter().type());
+        if (reads == hostReads::never) continue;
+        if
+        (
+            reads == hostReads::always
+         || functionObject::postProcess
+         || !fos.isDict(fo.name())
+         || controlMayFire(tc.writeControl(), fos.subDict(fo.name()), "write", runTime)
+        )
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+//- Has a dictionary changed on disk?  Time::run() re-reads it just before it
+//  executes the function objects, which can add one or change its controls.
+//  Only looks: the re-read stays where it was.
+bool caseFilesModified(const Time& runTime)
+{
+    if (!runTime.runTimeModifiable())
+    {
+        return false;
+    }
+    fileHandler().updateStates
+    (
+        (
+            regIOobject::fileModificationChecking == regIOobject::inotifyMaster
+         || regIOobject::fileModificationChecking == regIOobject::timeStampMaster
+        ),
+        Pstream::parRun()
+    );
+    return static_cast<const objectRegistry&>(runTime).modified();
 }
 
 //- The solver (and smoother or preconditioner) a solver dictionary names
@@ -2750,8 +2873,10 @@ void solveRegion
                 Info<< endl;
             }
 
+            // the fields come back only when something reads them: a write,
+            // or a function object in the execute() below
             const bool last = iter == nOuterIterations;
-            if (last || runTime.writeTime() || !runTime.functionObjects().empty())
+            if (last || runTime.writeTime() || functionObjectsReadFields(runTime))
             {
                 unpack();
                 unpackEnergy();
@@ -2939,11 +3064,20 @@ void solveRegion
             << "  LoopTime = " << wall << " s" << nl << endl;
 
         // Time::run() executes the function objects at the top of the next
-        // pass, on the host fields: bring them back whenever there are any.
+        // pass, on the host fields: bring them back when one of them will read
+        // them, or may after a dictionary is re-read there.  stopAtFile reads
+        // none: its writeNow only marks the next iteration as the last one,
+        // which is then copied and written here like any other last iteration.
         // The last iteration is written before that final execute, so
         // `writeControl writeTime` objects see it as a write time.
         const bool last = converged || !runTime.running();
-        if (last || runTime.writeTime() || !runTime.functionObjects().empty())
+        if
+        (
+            last
+         || runTime.writeTime()
+         || functionObjectsReadFields(runTime)
+         || (!runTime.functionObjects().empty() && caseFilesModified(runTime))
+        )
         {
             unpack();
         }
