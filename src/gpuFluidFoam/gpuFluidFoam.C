@@ -206,6 +206,7 @@ int main(int argc, char *argv[])
         }
     }
     bool boundedU = false, boundedH = false, boundedK = false;
+    int convectionU = GS_UPWIND;
     {
         const dictionary& d = schemes.subDict("divSchemes");
         auto div = [&](const word& k, const string& scheme, bool& bounded)
@@ -215,7 +216,29 @@ int main(int argc, char *argv[])
             else if (s == scheme) bounded = false;
             else refuse("divSchemes " + k + " " + s + " (" + scheme + ", bounded or not)");
         };
-        div("div(phi,U)", "Gauss upwind", boundedU);
+        {
+            // upwind, or linearUpwind with the gradient scheme of grad(U)
+            // (Gauss linear, checked above)
+            const string s = entryText(d, "div(phi,U)");
+            const string lu = "Gauss linearUpwind grad(U)";
+            if (s == lu || s == "bounded " + lu)
+            {
+                convectionU = GS_LINEAR_UPWIND;
+                boundedU = s != lu;
+            }
+            else if (s == "Gauss upwind" || s == "bounded Gauss upwind")
+            {
+                boundedU = s != "Gauss upwind";
+            }
+            else
+            {
+                refuse
+                (
+                    "divSchemes div(phi,U) " + s
+                  + " (Gauss upwind or Gauss linearUpwind grad(U), bounded or not)"
+                );
+            }
+        }
         div("div(phi," + heName + ")", "Gauss upwind", boundedH);
         if (internalE)
         {
@@ -639,7 +662,7 @@ int main(int argc, char *argv[])
     gsControls ctl;
     std::memset(&ctl, 0, sizeof(ctl));
     ctl.nu = 0;
-    ctl.convection = GS_UPWIND;
+    ctl.convection = convectionU;
     ctl.bounded = boundedU ? 1 : 0;
     ctl.laplacianCorrected = laplacianCorrected;
     ctl.nNonOrthCorr = pimpleDict.lookupOrDefault<label>("nNonOrthogonalCorrectors", 0);
@@ -786,6 +809,7 @@ int main(int argc, char *argv[])
         << ", relaxation U " << ctl.alphaU << " " << heName << " " << fc.alphaH
         << " p_rgh " << fc.alphaNetForce << ", pRefCell " << ctl.pRefCell
         << ", Laplacian " << (laplacianCorrected ? "corrected" : "uncorrected")
+        << ", div(phi,U) " << (convectionU == GS_LINEAR_UPWIND ? "linearUpwind" : "upwind")
         << nl << endl;
 
     // ------------------------------------------------------------- upload

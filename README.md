@@ -562,7 +562,7 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
 | Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy`, or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
-| Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
+| Schemes | `Gauss linear` gradients; `Gauss upwind` or `Gauss linearUpwind grad(U)` for U, `Gauss upwind` for h (or e), `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
 | Boundaries | walls and patches: U `noSlip`, `slip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
 | Pressure solver | gpuAMG (the default for `Euler`) or AmgX (`gpuAMG no;` in `p_rgh`; the default for steady runs) |
 
@@ -697,6 +697,20 @@ relative to their range; the control is `Pr 0.71`:
 On the sheared box the walls' normals have two or three components, so the coefficients
 differ by component in value, not only in which are zero; k and epsilon in the RAS rows
 agree within 1.6e-11. The initial residuals of Ux, Uy and p_rgh agree to 11-14 digits.
+
+`div(phi,U) Gauss linearUpwind grad(U)`, bounded or not: the upwind matrix with the
+explicit correction `phi (Cf - C_upwind) & grad(U)_upwind` in the source
+(`linearUpwind::correction`, the gradient being `grad(U)`'s `Gauss linear`), which the
+core already had for gpuSimpleFoam. Fields at the last write relative to their range;
+the control is `Gauss upwind` in its place:
+
+| Case | U | p_rgh | T | k | epsilon | Control |
+|---|---|---|---|---|---|---|
+| steady, laminar, bounded, 50 iterations | 8.3e-14 | 4.9e-13 | 2.0e-13 | | | 4e-2 to 2e-1 |
+| steady, `kEpsilon`, bounded, 50 iterations | 2.4e-12 | 6.7e-12 | 2.8e-12 | 8.4e-12 | 6.6e-12 | 5e-2 to 4e-1 |
+| transient `Euler`, `kEpsilon`, from the flow at t = 40 s, 20 steps | 3.4e-13 | 7.5e-13 | 6.4e-13 | 1.3e-12 | 1.6e-12 | 7e-2 to 3e-1 |
+| transient `Euler`, laminar, the sheared box, 20 steps | 5.1e-13 | 1.3e-12 | 1.0e-13 | | | 3e-2 to 2e-1 |
+| transient `backward`, laminar, the sheared box, `slip` on every wall, 20 steps | 3.4e-12 | 3.6e-12 | 2.4e-12 | | | 1e-1 to 5e-1 |
 
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
