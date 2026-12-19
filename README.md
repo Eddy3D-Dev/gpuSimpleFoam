@@ -721,6 +721,27 @@ of their range, as foamRun's own differ with GAMG in place of PCG for p_rgh
 foamRun's 0.6 s on one core): each step's many small kernels and convergence
 checks cost more than the mesh's arithmetic.
 
+Scaling: `damBreakLaminar` with its blocks refined k times in x and y, 20 fixed
+steps from rest (dt = 1 ms / k), the tutorial's own solver settings except
+p_rgh on the CPU with GAMG (the faster CPU choice here; the tutorial's PCG is
+1.3 to 2 times slower). Seconds per step after the first, the last step's
+field write left out; one RTX 4000 Ada against an i9-13900 (8 cores: scotch,
+`mpirun -np 8`):
+
+| Cells | GPU | CPU, 1 core | CPU, 8 cores | GPU against 8 cores |
+|---|---|---|---|---|
+| 2,268 | 0.068 | 0.007 | - | 0.1x |
+| 36,288 | 0.014 | 0.077 (PCG) | - | - |
+| 145,152 | 0.037 | 0.385 | 0.103 | 2.8x |
+| 580,608 | 0.092 | 2.29 | 0.714 | 7.8x |
+
+The fields after 20 steps differ from the one-core run's by 2e-4 to 4e-2 of
+their range (the 8-core run's by 1e-5 to 1e-2): at these tolerances, early in
+the transient, U is small and the solver tolerances show. On small meshes the
+GPU's fixed cost per step (about 1,400 kernel launches and a few hundred
+host synchronisations, most of them in the p_rgh solves' convergence checks)
+dominates.
+
 Next: sub-cycles, `momentumPredictor yes`, turbulence, and the small-mesh
 overheads.
 
