@@ -2176,6 +2176,27 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             cT00 = dt*dt/(dt0*(dt + dt0));
             cT0 = cT + cT00;
         }
+        // ddtCorr's coefficients. backwardDdtScheme::deltaT0_(U) is great
+        // only until U has two old levels, and fvm::ddt(U) above makes the
+        // second (a copy of the first). So in a run's first step ddtCorr,
+        // taken after it, already has backward's coefficients, with U_00 =
+        // U_0 and phi_00 = phi_0: coefft (phi_0 - Sf.interpolate(U_0)), 1.5
+        // times Euler's at a constant step. It is zero when phi_0 is U_0's
+        // flux (a start without a phi file), and not on a restart from one.
+        double cC0 = cT0, cC00 = cT00;
+        const double *U00c = s.U00, *phi00c = s.phi00;
+        if (s.tc.backward && s.nOld == 1)
+        {
+            if (!(dt0 > 0))
+            {
+                throw std::string("backward needs the previous time step");
+            }
+            const double c = 1 + dt/(dt + dt0);
+            cC00 = dt*dt/(dt0*(dt + dt0));
+            cC0 = c + cC00;
+            U00c = s.U0;
+            phi00c = s.phi0;
+        }
 
         // ------------------------------------------------ momentum matrix
         // fvm::ddt(U) + fvm::div(phi, U) - laplacian(nu, U), with phi the
@@ -2215,7 +2236,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             const bool finalCorr = corr == s.tc.nCorr;
             kHbyA<<<blocks(m.nC), TPB>>>(m, s.u, s.U, s.HbyA);
             kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
-            kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA, cT0, cT00, s.U00, s.phi00);
+            kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA, cC0, cC00, U00c, phi00c);
             kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
             kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 

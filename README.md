@@ -533,6 +533,25 @@ Checked against `foamRun` on the same meshes, fields written at 15 digits (RTX 4
 A `backward` run restarted from its own written time matches the uninterrupted run to 1.3e-13;
 without `U_0` the first step falls back to Euler and the result moves by 1e-4 of range.
 
+That first step is OpenFOAM's, in which only the matrix is Euler's:
+`backwardDdtScheme::deltaT0_(U)` is `great` until U has two old levels, and `fvm::ddt(U)`
+makes the second (a copy of the first), so the `ddtCorr` taken after it has backward's
+coefficients with both old levels equal, `coefft (phi_0 - Sf & interpolate(U_0))`, 1.5
+times Euler's at a constant step. It is zero when phi is U's flux (a start without a phi
+file) and not on a restart from a written time that has `phi` but no `U_0` (an `Euler`
+run continued with `backward`, say). Check: the `cavity` tutorial (`kEpsilon`, `linear`),
+run by `foamRun` with `Euler` to 0.5 s, then 20 steps of `backward` from there, every
+tolerance 1e-13 (U, p, phi relative to their range; raising `nu` by 1% moves them by
+2e-3, 1e-2, 2e-3):
+
+| Restart at 0.5 s | With Euler's `ddtCorr` in the first step | As OpenFOAM |
+|---|---|---|
+| with `phi`, `nCorrectors 2` | 1.8e-3, 2.9e-3, 9.8e-4 | 2.0e-11, 5.9e-11, 1.6e-11 |
+| with `phi`, `nCorrectors 3` | 1.8e-3, 2.9e-3, 9.9e-4 | 2.0e-11, 5.9e-11, 1.6e-11 |
+| with `phi`, `adjustTimeStep yes`, `maxCo 0.1` (35 steps; the first step's deltaT is not deltaT0) | | 1.7e-11, 3.6e-11, 6.8e-12 |
+| without `phi` | 2.0e-11, 7.0e-11, 9.7e-12 | the same |
+| with `phi`, `Euler` | 2.2e-11, 5.9e-11, 9.2e-12 | the same |
+
 The GPU's U, k and epsilon solves are Jacobi sweeps, which need more sweeps than foamRun's
 Gauss-Seidel when the Courant number is high: on the `backward` run above, the step that overshot
 to Co 9 took up to 4493 sweeps to reach 1e-13, and with the default `maxIter` (1000) the run moved
