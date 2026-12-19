@@ -115,6 +115,11 @@ struct gsSolverImpl
     gsTransientControls tc;
     double* U0 = nullptr;
     double* phi0 = nullptr;
+    //- backward: the time level before (allocated when asked for) and how
+    //  many old levels hold data (0, 1, 2)
+    double* U00 = nullptr;
+    double* phi00 = nullptr;
+    int nOld = 0;
 
     std::vector<void*> allocs;
 
@@ -1864,6 +1869,11 @@ int gsTransientInit(gsSolver sp, const gsTransientControls* c)
             s.U0 = s.track(dalloc<double>(3*size_t(s.m.nC)));
             s.phi0 = s.track(dalloc<double>(size_t(s.m.nF) + 1));
         }
+        if (c->backward && !s.U00)
+        {
+            s.U00 = s.track(dalloc<double>(3*size_t(s.m.nC)));
+            s.phi00 = s.track(dalloc<double>(size_t(s.m.nF) + 1));
+        }
         s.transient = true;
         return 0;
     }
@@ -1875,7 +1885,77 @@ int gsTransientInit(gsSolver sp, const gsTransientControls* c)
 }
 
 
-int gsStep(gsSolver sp, double dt, gsReport* rep)
+int gsSetOldFields(gsSolver sp, const double* U0, const double* phi0)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (!s.transient)
+        {
+            throw std::string("gsSetOldFields needs gsTransientInit first");
+        }
+        GS_CUDA(cudaMemcpy(s.U0, U0, 3*size_t(s.m.nC)*sizeof(double), cudaMemcpyHostToDevice));
+        if (s.m.nF > 0)
+        {
+            GS_CUDA(cudaMemcpy(s.phi0, phi0, size_t(s.m.nF)*sizeof(double), cudaMemcpyHostToDevice));
+        }
+        s.nOld = 1;
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsGetOldFields(gsSolver sp, double* U0, double* phi0)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (!s.transient || s.nOld < 1)
+        {
+            throw std::string("no old time level yet");
+        }
+        GS_CUDA(cudaMemcpy(U0, s.U0, 3*size_t(s.m.nC)*sizeof(double), cudaMemcpyDeviceToHost));
+        if (s.m.nF > 0)
+        {
+            GS_CUDA(cudaMemcpy(phi0, s.phi0, size_t(s.m.nF)*sizeof(double), cudaMemcpyDeviceToHost));
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsCourant(gsSolver sp, double dt, double* maxCo, double* meanCo)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        s.zeroAcc();
+        kCourant<<<blocks(s.m.nC), TPB>>>(s.m, s.phi, s.phiB, s.acc);
+        double sum, mx;
+        s.readAcc(sum, mx);
+        *maxCo = 0.5*mx*dt;
+        *meanCo = 0.5*sum/s.m.totalV*dt;
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
 {
     gsSolverImpl& s = *sp;
     const DMesh& m = s.m;
@@ -1900,11 +1980,29 @@ int gsStep(gsSolver sp, double dt, gsReport* rep)
         const double rDeltaT = 1.0/dt;
         const auto t0 = clock::now();
 
-        // the old time level
-        GS_CUDA(cudaMemcpyAsync(s.U0, s.U, 3*size_t(m.nC)*sizeof(double), cudaMemcpyDeviceToDevice));
-        if (m.nF > 0)
+        // the old time levels: backward keeps the one before as well
+        const size_t nU = 3*size_t(m.nC)*sizeof(double), nPhi = size_t(m.nF)*sizeof(double);
+        if (s.tc.backward && s.nOld >= 1)
         {
-            GS_CUDA(cudaMemcpyAsync(s.phi0, s.phi, size_t(m.nF)*sizeof(double), cudaMemcpyDeviceToDevice));
+            GS_CUDA(cudaMemcpyAsync(s.U00, s.U0, nU, cudaMemcpyDeviceToDevice));
+            if (m.nF > 0) GS_CUDA(cudaMemcpyAsync(s.phi00, s.phi0, nPhi, cudaMemcpyDeviceToDevice));
+        }
+        GS_CUDA(cudaMemcpyAsync(s.U0, s.U, nU, cudaMemcpyDeviceToDevice));
+        if (m.nF > 0) GS_CUDA(cudaMemcpyAsync(s.phi0, s.phi, nPhi, cudaMemcpyDeviceToDevice));
+        s.nOld = std::min(s.nOld + 1, 2);
+
+        // backward's coefficients; with one old level OpenFOAM takes deltaT0
+        // as great, which is Euler's (coefft 1, coefft00 0)
+        double cT = 1, cT0 = 1, cT00 = 0;
+        if (s.tc.backward && s.nOld == 2)
+        {
+            if (!(dt0 > 0))
+            {
+                throw std::string("backward needs the previous time step");
+            }
+            cT = 1 + dt/(dt + dt0);
+            cT00 = dt*dt/(dt0*(dt + dt0));
+            cT0 = cT + cT00;
         }
 
         // ------------------------------------------------ momentum matrix
@@ -1918,7 +2016,7 @@ int gsStep(gsSolver sp, double dt, gsReport* rep)
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
-        kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u, rDeltaT, s.U0);
+        kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u, rDeltaT, s.U0, cT, cT0, cT00, s.U00);
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
 
@@ -1939,7 +2037,7 @@ int gsStep(gsSolver sp, double dt, gsReport* rep)
             const bool finalCorr = corr == s.tc.nCorr;
             kHbyA<<<blocks(m.nC), TPB>>>(m, s.u, s.U, s.HbyA);
             kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
-            kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA);
+            kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA, cT0, cT00, s.U00, s.phi00);
             kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
             kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 

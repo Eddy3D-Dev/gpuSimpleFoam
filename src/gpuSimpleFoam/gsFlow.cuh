@@ -417,7 +417,8 @@ __global__ void kUBFaces
 __global__ void kUCells
 (
     const DMesh m, const gsControls ctl, const double* phi, const double* phiB,
-    const double* U, UCoeffs u, const double rDeltaT = 0, const double* U0 = nullptr
+    const double* U, UCoeffs u, const double rDeltaT = 0, const double* U0 = nullptr,
+    const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -488,12 +489,16 @@ __global__ void kUCells
         }
     }
 
-    // fvm::ddt(U), Euler: diag rDeltaT V, source rDeltaT V U.oldTime()
+    // fvm::ddt(U): Euler, diag rDeltaT V, source rDeltaT V U0; backward,
+    // diag coefft rDeltaT V, source rDeltaT V (coefft0 U0 - coefft00 U00)
     if (rDeltaT > 0)
     {
         const double a = rDeltaT*m.V[c];
-        D0 += a;
-        for (int j = 0; j < 3; j++) S[j] += a*U0[3*c+j];
+        D0 += cT*a;
+        for (int j = 0; j < 3; j++)
+        {
+            S[j] += a*(cT0*U0[3*c+j] - (cT00 != 0 ? cT00*U00[3*c+j] : 0.0));
+        }
     }
 
     double D = D0;
@@ -755,25 +760,76 @@ __global__ void kPFaces
 //  phiCorr = phi0 - Sf.interpolate(U0), coeff = 1 - min(|phiCorr|/(|phi0| +
 //  small), 1); OpenFOAM 14's ddtScheme::fvcDdtPhiCoeff, flux-normalised.  On
 //  every non-coupled patch the coefficient is zero, so boundaries get nothing.
+//  Backward: the same coefficient (from U0, phi0), times rDeltaT ((coefft0
+//  phi0 - coefft00 phi00) - Sf.interpolate(coefft0 U0 - coefft00 U00)).
 __global__ void kDdtCorr
 (
     const DMesh m, const double rDeltaT, const double* rAU, const double* U0,
-    const double* phi0, double* phiHbyA
+    const double* phi0, double* phiHbyA,
+    const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr,
+    const double* phi00 = nullptr
 )
 {
     const int f = blockIdx.x*blockDim.x + threadIdx.x;
     if (f >= m.nF) return;
     const int o = m.own[f], n = m.nei[f];
     const double wf = m.w[f];
-    double sU = 0;
+    double sU = 0, sU00 = 0;
     for (int j = 0; j < 3; j++)
     {
         sU += m.Sf[3*f+j]*(wf*U0[3*o+j] + (1.0 - wf)*U0[3*n+j]);
+        if (cT00 != 0)
+        {
+            sU00 += m.Sf[3*f+j]*(wf*U00[3*o+j] + (1.0 - wf)*U00[3*n+j]);
+        }
     }
     const double phiCorr = phi0[f] - sU;
     const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    const double corr =
+        cT00 != 0
+      ? (cT0*phi0[f] - cT00*phi00[f]) - (cT0*sU - cT00*sU00)
+      : cT0*phiCorr;
     const double rAUf = wf*rAU[o] + (1.0 - wf)*rAU[n];
-    phiHbyA[f] += rAUf*coeff*rDeltaT*phiCorr;
+    phiHbyA[f] += rAUf*coeff*rDeltaT*corr;
+}
+
+//- The Courant number's parts: acc[0] += sum over cells of sum|phi| (the
+//  faces of each cell), acc[1] = max of sum|phi|/V (as the bits of a
+//  non-negative double, which order as unsigned integers)
+__global__ void kCourant(const DMesh m, const double* phi, const double* phiB, double* acc)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double s = 0, r = 0;
+    if (c < m.nC)
+    {
+        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+        {
+            const int e = m.cfFace[q];
+            s += fabs(e >= 0 ? phi[e] : phi[~e]);
+        }
+        for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+        {
+            s += fabs(phiB[m.cbFace[q]]);
+        }
+        r = s/m.V[c];
+    }
+    __shared__ double smax[TPB];
+    smax[threadIdx.x] = r;
+    __syncthreads();
+    for (int w = TPB/2; w > 0; w >>= 1)
+    {
+        if (threadIdx.x < w) smax[threadIdx.x] = fmax(smax[threadIdx.x], smax[threadIdx.x + w]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        atomicMax
+        (
+            reinterpret_cast<unsigned long long*>(acc + 1),
+            static_cast<unsigned long long>(__double_as_longlong(smax[0]))
+        );
+    }
+    blockAdd2(s, 0.0, acc);
 }
 
 //- Boundary: phiHbyA (HbyA = U on fixed-value U patches, else the cell's),
