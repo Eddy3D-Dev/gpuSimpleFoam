@@ -123,6 +123,11 @@ struct gsSolverImpl
     //- staging for time-varying boundary values (nB faces, 3 values each)
     int* bStageFaces = nullptr;
     double* bStageVals = nullptr;
+    //- transient turbulence: the ddt of k and epsilon/omega (tRDeltaT 0 in
+    //  the steady solves), their old levels, and the scheme's bounded term
+    double tRDeltaT = 0, tcT = 1, tcT0 = 1, tcT00 = 0;
+    int tBounded = 1;
+    double *k0 = nullptr, *eps0 = nullptr, *k00 = nullptr, *eps00 = nullptr;
     //- p values held for the next step (gsSetPBoundary)
     int* pStageFaces = nullptr;
     double* pStageVals = nullptr;
@@ -209,7 +214,12 @@ struct gsSolverImpl
         kSFaces<<<blocks(m.nF), TPB>>>(m, ctl.limitedLinearK, ctl.turbConvection, ctl.laplacianCorrected, ctl.laplacianLimit, phi, x, tgS, tGam, sc);
         kSBFaces<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, xb, tGamB, mode == 0 || mode == 2, sc);
         const SSTFields sst{sGbyNu, sS2, sF1, sF23, sCD};
-        kSCells<<<blocks(m.nC), TPB>>>(m, ctl, mode, alpha, phi, phiB, x, tk, teps, tGk, tC1, tMagS, sc, sst);
+        const bool kField = mode == 1 || mode == 3;
+        kSCells<<<blocks(m.nC), TPB>>>
+        (
+            m, ctl, mode, alpha, phi, phiB, x, tk, teps, tGk, tC1, tMagS, sc, sst,
+            tBounded, tRDeltaT, kField ? k0 : eps0, tcT, tcT0, tcT00, kField ? k00 : eps00
+        );
         kSFix<<<blocks(m.nC), TPB>>>(m, sc, fix, x, offC, tDiag, tRowSum, tB);
 
         // Jacobi sweeps to OpenFOAM's criterion, in batches (as for U)
@@ -1876,6 +1886,16 @@ int gsTransientInit(gsSolver sp, const gsTransientControls* c)
             s.U0 = s.track(dalloc<double>(3*size_t(s.m.nC)));
             s.phi0 = s.track(dalloc<double>(size_t(s.m.nF) + 1));
         }
+        if (s.ctl.turbulence && !s.k0)
+        {
+            s.k0 = s.track(dalloc<double>(size_t(s.m.nC)));
+            s.eps0 = s.track(dalloc<double>(size_t(s.m.nC)));
+        }
+        if (s.ctl.turbulence && c->backward && !s.k00)
+        {
+            s.k00 = s.track(dalloc<double>(size_t(s.m.nC)));
+            s.eps00 = s.track(dalloc<double>(size_t(s.m.nC)));
+        }
         if (c->backward && !s.U00)
         {
             s.U00 = s.track(dalloc<double>(3*size_t(s.m.nC)));
@@ -2002,6 +2022,50 @@ int gsGetOldFields(gsSolver sp, double* U0, double* phi0)
 }
 
 
+static int gsOldTurbulence(gsSolver sp, double* k0, double* eps0, const bool set)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (!s.transient || !s.k0)
+        {
+            throw std::string("no transient turbulence");
+        }
+        if (!set && s.nOld < 1)
+        {
+            throw std::string("no old time level yet");
+        }
+        const size_t n = size_t(s.m.nC)*sizeof(double);
+        if (set)
+        {
+            GS_CUDA(cudaMemcpy(s.k0, k0, n, cudaMemcpyHostToDevice));
+            GS_CUDA(cudaMemcpy(s.eps0, eps0, n, cudaMemcpyHostToDevice));
+        }
+        else
+        {
+            GS_CUDA(cudaMemcpy(k0, s.k0, n, cudaMemcpyDeviceToHost));
+            GS_CUDA(cudaMemcpy(eps0, s.eps0, n, cudaMemcpyDeviceToHost));
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+int gsSetOldTurbulence(gsSolver s, const double* k0, const double* eps0)
+{
+    return gsOldTurbulence(s, const_cast<double*>(k0), const_cast<double*>(eps0), true);
+}
+
+int gsGetOldTurbulence(gsSolver s, double* k0, double* eps0)
+{
+    return gsOldTurbulence(s, k0, eps0, false);
+}
+
+
 int gsCourant(gsSolver sp, double dt, double* maxCo, double* meanCo)
 {
     try
@@ -2057,6 +2121,17 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
         }
         GS_CUDA(cudaMemcpyAsync(s.U0, s.U, nU, cudaMemcpyDeviceToDevice));
         if (m.nF > 0) GS_CUDA(cudaMemcpyAsync(s.phi0, s.phi, nPhi, cudaMemcpyDeviceToDevice));
+        if (ctl.turbulence)
+        {
+            const size_t nS = size_t(m.nC)*sizeof(double);
+            if (s.tc.backward && s.nOld >= 1)
+            {
+                GS_CUDA(cudaMemcpyAsync(s.k00, s.k0, nS, cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemcpyAsync(s.eps00, s.eps0, nS, cudaMemcpyDeviceToDevice));
+            }
+            GS_CUDA(cudaMemcpyAsync(s.k0, s.tk, nS, cudaMemcpyDeviceToDevice));
+            GS_CUDA(cudaMemcpyAsync(s.eps0, s.teps, nS, cudaMemcpyDeviceToDevice));
+        }
         s.nOld = std::min(s.nOld + 1, 2);
 
         // backward's coefficients; with one old level OpenFOAM takes deltaT0
@@ -2165,6 +2240,25 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
         }
         s.sync();
         const auto t2 = clock::now();
+
+        // the turbulence, once per step after the correctors (OpenFOAM's
+        // momentumTransportCorrector on the final outer iteration), with
+        // the ddt of k and epsilon/omega and the Final solver settings
+        if (ctl.turbulence)
+        {
+            s.tRDeltaT = rDeltaT;
+            s.tcT = cT;
+            s.tcT0 = cT0;
+            s.tcT00 = cT00;
+            s.tBounded = s.tc.turbBounded;
+            s.correctTurbulence(rep);
+            s.tRDeltaT = 0;
+            s.tcT = s.tcT0 = 1;
+            s.tcT00 = 0;
+            s.tBounded = 1;
+            s.sync();
+        }
+        rep->tTurbulence = sec(t2, clock::now());
 
         // continuity errors, OpenFOAM's: deltaT times the volume-weighted
         // mean of |div(phi)|, and of div(phi)

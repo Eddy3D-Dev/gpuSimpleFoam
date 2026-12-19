@@ -530,6 +530,9 @@ void solveRegion
 #else
     const bool transient = false;
 #endif
+    gsTransientControls tcs;
+    std::memset(&tcs, 0, sizeof(tcs));
+    tcs.turbBounded = 1;
 
     // The momentum transport model constructs OpenFOAM's fvConstraints from
     // system/fvConstraints. foamRun gets the constraint types from the solver
@@ -790,9 +793,25 @@ void solveRegion
             const dictionary& gd = schemes.subDict("gradSchemes");
             double llK = -1;
             int turbConv = -1;
+            int turbBounded = -1;
             for (const word& f : {word("k"), eName})
             {
-                const string sc = entryText(d, "div(phi," + f + ")");
+                string sc = entryText(d, "div(phi," + f + ")");
+                // gpuPimpleFoam: bounded or not, as the case says (transient
+                // cases are usually not); the steady solver needs bounded
+                int bnd = 1;
+                if (transient)
+                {
+                    if (sc.size() > 8 && sc.substr(0, 8) == "bounded ") sc = sc.substr(8);
+                    else bnd = 0;
+                    if (turbBounded >= 0 && bnd != turbBounded)
+                    {
+                        refuse("bounded for one of div(phi,k) and div(phi," + eName + ") and not the other");
+                    }
+                    turbBounded = bnd;
+                    tcs.turbBounded = bnd;
+                    sc = "bounded " + sc;
+                }
                 int conv;
                 if (sc == "bounded Gauss upwind" || (mr.active && sc == "Gauss upwind"))
                 {
@@ -1181,8 +1200,6 @@ void solveRegion
         transient ? mesh.solution().subDict("PIMPLE")
       : !coupledMode || mesh.solution().found("SIMPLE")
       ? mesh.solution().subDict("SIMPLE") : emptyDict;
-    gsTransientControls tcs;
-    std::memset(&tcs, 0, sizeof(tcs));
     if (transient)
     {
         const label nOuter = simple.lookupOrDefault<label>("nOuterCorrectors", 1);
@@ -1282,10 +1299,6 @@ void solveRegion
         }
         ctl.alphaU = 0;
         ctl.alphaP = 0;
-        if (ctl.turbulence)
-        {
-            refuse("a turbulence model (gpuPimpleFoam is laminar, so far)");
-        }
     }
     ctl.pRefCell = -1;
     ctl.pRefValue = 0;
@@ -1374,20 +1387,33 @@ void solveRegion
     {
         if (ctl.turbulence)
         {
-            const dictionary& sk = mesh.solution().solverDict("k");
+            // transient: one outer corrector, so the final iteration's
+            // solver settings (kFinal, epsilonFinal) and relaxation
+            const word kName(transient ? "kFinal" : "k");
+            const word eSolve(transient ? word(eName + "Final") : eName);
+            const dictionary& sk = mesh.solution().solverDict(kName);
             ctl.kTolerance = sk.lookupOrDefault<scalar>("tolerance", 1e-6);
             ctl.kRelTol = sk.lookupOrDefault<scalar>("relTol", 0);
             ctl.kMaxIter = sk.lookupOrDefault<label>("maxIter", 1000);
-            const dictionary& se = mesh.solution().solverDict(eName);
+            const dictionary& se = mesh.solution().solverDict(eSolve);
             ctl.epsTolerance = se.lookupOrDefault<scalar>("tolerance", 1e-6);
             ctl.epsRelTol = se.lookupOrDefault<scalar>("relTol", 0);
             ctl.epsMaxIter = se.lookupOrDefault<label>("maxIter", 1000);
             ctl.alphaK =
-                mesh.solution().relaxEquation("k")
-              ? mesh.solution().equationRelaxationFactor("k") : 0;
+                mesh.solution().relaxEquation(kName)
+              ? mesh.solution().equationRelaxationFactor(kName) : 0;
             ctl.alphaEps =
-                mesh.solution().relaxEquation(eName)
-              ? mesh.solution().equationRelaxationFactor(eName) : 0;
+                mesh.solution().relaxEquation(eSolve)
+              ? mesh.solution().equationRelaxationFactor(eSolve) : 0;
+            if (transient)
+            {
+                if ((ctl.alphaK != 0 && ctl.alphaK != 1) || (ctl.alphaEps != 0 && ctl.alphaEps != 1))
+                {
+                    refuse("relaxation of the final iteration (" + kName + " and " + eSolve + " must be 1 or absent)");
+                }
+                ctl.alphaK = 0;
+                ctl.alphaEps = 0;
+            }
         }
     }
     string pConfig;
@@ -3110,11 +3136,19 @@ void solveRegion
 
         // A restart with the old time level on disk (U_0, phi_0, which
         // foamRun reads too): the first step is then a full backward step
+        const word eOld(ctl.sst ? "omega" : "epsilon");
         if
         (
             tcs.backward
          && IOobject("U_0", runTime.name(), mesh).headerOk()
          && IOobject("phi_0", runTime.name(), mesh).headerOk()
+         && (
+                !ctl.turbulence
+             || (
+                    IOobject("k_0", runTime.name(), mesh).headerOk()
+                 && IOobject(eOld + "_0", runTime.name(), mesh).headerOk()
+                )
+            )
         )
         {
             const volVectorField& U0 = U.oldTime();
@@ -3136,12 +3170,32 @@ void solveRegion
             {
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
             }
-            Info<< "Read the old time level (U_0, phi_0)" << endl;
+            if (ctl.turbulence)
+            {
+                const volScalarField& k0 =
+                    mesh.lookupObject<volScalarField>("k").oldTime();
+                const volScalarField& e0 =
+                    mesh.lookupObject<volScalarField>(eOld).oldTime();
+                std::vector<double> hk0(k0.begin(), k0.end()), he0(e0.begin(), e0.end());
+                if (gsSetOldTurbulence(gs, hk0.data(), he0.data()))
+                {
+                    FatalErrorInFunction << gsLastError() << exit(FatalError);
+                }
+            }
+            Info<< "Read the old time level (U_0, phi_0"
+                << (ctl.turbulence ? word(", k_0, " + eOld + "_0") : word()) << ")" << endl;
         }
         label oldAtStart =
             tcs.backward
          && IOobject("U_0", runTime.name(), mesh).headerOk()
-         && IOobject("phi_0", runTime.name(), mesh).headerOk() ? 1 : 0;
+         && IOobject("phi_0", runTime.name(), mesh).headerOk()
+         && (
+                !ctl.turbulence
+             || (
+                    IOobject("k_0", runTime.name(), mesh).headerOk()
+                 && IOobject(eOld + "_0", runTime.name(), mesh).headerOk()
+                )
+            ) ? 1 : 0;
 
         // foamRun's time-step control: maxCo, maxDeltaT and deltaTFactor
         // from controlDict, the Courant number of the current flux
@@ -3213,6 +3267,33 @@ void solveRegion
             }
             U0.write();
             phi0.write();
+            if (ctl.turbulence)
+            {
+                const volScalarField& k = mesh.lookupObject<volScalarField>("k");
+                const volScalarField& e = mesh.lookupObject<volScalarField>(eOld);
+                std::vector<double> hk0(k.size()), he0(e.size());
+                if (gsGetOldTurbulence(gs, hk0.data(), he0.data()))
+                {
+                    FatalErrorInFunction << gsLastError() << exit(FatalError);
+                }
+                volScalarField k0
+                (
+                    IOobject("k_0", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                    k
+                );
+                volScalarField e0
+                (
+                    IOobject(eOld + "_0", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                    e
+                );
+                forAll(k0, c)
+                {
+                    k0[c] = hk0[c];
+                    e0[c] = he0[c];
+                }
+                k0.write();
+                e0.write();
+            }
         };
 
         correctCoNum();
@@ -3337,6 +3418,22 @@ void solveRegion
                 mesh,
                 SolverPerformance<scalar>(pName, "p", rep.pInitial, rep.pFinal, rep.pIters)
             );
+            if (ctl.turbulence)
+            {
+                const word en(ctl.sst ? "omega" : "epsilon");
+                Residuals<scalar>::append
+                (
+                    mesh, SolverPerformance<scalar>("GPUJacobi", en, rep.epsInitial, rep.epsFinal, rep.epsIters)
+                );
+                Residuals<scalar>::append
+                (
+                    mesh, SolverPerformance<scalar>("GPUJacobi", "k", rep.kInitial, rep.kFinal, rep.kIters)
+                );
+                Info<< "GPUJacobi:  Solving for " << en << ", Initial residual = " << rep.epsInitial
+                    << ", Final residual = " << rep.epsFinal << ", No Iterations " << rep.epsIters << endl;
+                Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
+                    << ", Final residual = " << rep.kFinal << ", No Iterations " << rep.kIters << endl;
+            }
             Info<< pName << ":  Solving for p (" << tcs.nCorr << " correctors), Initial residual = "
                 << rep.pInitial << ", Final residual = " << rep.pFinal
                 << ", No Iterations " << rep.pIters << endl;

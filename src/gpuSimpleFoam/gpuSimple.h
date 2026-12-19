@@ -243,6 +243,8 @@ GS_API int gsIterate(gsSolver s, gsReport* report);
 typedef struct
 {
     int backward;              /* ddt backward (else Euler) */
+    int turbBounded;           /* div(phi,k) and div(phi,epsilon|omega) are
+                                  bounded Gauss (else plain Gauss) */
     int nCorr;                 /* PIMPLE.nCorrectors */
     int momentumPredictor;     /* PIMPLE.momentumPredictor */
     double pTolFinal, pRelTolFinal;
@@ -271,6 +273,11 @@ GS_API int gsSetPBoundary(gsSolver s, int n, const int* faces, const double* p);
 
 /* The old time level (for writing U_0, phi_0); 1 if there is none yet. */
 GS_API int gsGetOldFields(gsSolver s, double* U0, double* phi0);
+
+/* The same for k and epsilon (or omega), after gsSetOldFields / before
+   gsGetOldFields; nCells values each. */
+GS_API int gsSetOldTurbulence(gsSolver s, const double* k0, const double* eps0);
+GS_API int gsGetOldTurbulence(gsSolver s, double* k0, double* eps0);
 
 /* OpenFOAM's Courant number of the current flux for a step dt:
    0.5 max(sum|phi|/V) dt, and 0.5 sum(sum|phi|)/sum(V) dt. */
