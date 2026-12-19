@@ -71,6 +71,8 @@ struct gsSolverImpl
     // pressure
     double *HbyA, *phiHbyA, *phiHbyAB, *gP, *fcP, *pic, *pbc;
     double *pDiag, *pDiagFull, *pB;
+    //- SIMPLEC's rAtU (ctl.consistent; else null)
+    double *rAtU = nullptr;
     // CSR for AmgX
     int nnz;
     int *rowPtr, *colIdx, *diagPos, *upPos, *loPos;
@@ -1367,6 +1369,10 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
         s->prevUIters[0] = s->prevUIters[1] = s->prevUIters[2] = 1;
 
         s->HbyA = s->track(dalloc<double>(3*nC));
+        if (s->ctl.consistent)
+        {
+            s->rAtU = s->track(dalloc<double>(nC));
+        }
         s->phiHbyA = s->track(dalloc<double>(nF));
         s->phiHbyAB = s->track(dalloc<double>(nB));
         s->gP = s->track(dalloc<double>(nF));
@@ -1781,9 +1787,27 @@ int gsIterate(gsSolver sp, gsReport* rep)
         const auto t1 = clock::now();
 
         // ------------------------------------------------ pressure corrector
+        // SIMPLEC (consistent yes), OpenFOAM 14 correctPressure.C: rAtU takes
+        // rAU's place in the Laplacian and in U's correction, after
+        //     phiHbyA += interpolate(rAtU - rAU)*snGrad(p)*magSf
+        //     HbyA -= (rAU - rAtU)*grad(p)
+        // with p and grad(p) (s.gp, from the predictor) as they stand before
+        // the pressure solve.  The fluxes of HbyA are taken before it changes.
+        const double* rA = s.u.rAU;
         kHbyA<<<blocks(m.nC), TPB>>>(m, s.u, s.U, s.HbyA);
-        kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
-        kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
+        if (ctl.consistent)
+        {
+            kRAtU<<<blocks(m.nC), TPB>>>(m, s.u, s.rAtU);
+            rA = s.rAtU;
+        }
+        kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, rA, s.phiHbyA, s.gP);
+        kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, rA, s.pb, s.phiHbyAB, s.pic, s.pbc);
+        if (ctl.consistent)
+        {
+            kConsistentFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.u.rAU, s.rAtU, s.gp, s.p, s.phiHbyA);
+            kConsistentBFaces<<<blocks(m.nB), TPB>>>(m, s.u.rAU, s.rAtU, s.p, s.pb, s.phiHbyAB);
+            kConsistentHbyA<<<blocks(m.nC), TPB>>>(m.nC, s.u.rAU, s.rAtU, s.gp, s.HbyA);
+        }
         kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 
         double tSolve = 0, tSetup = 0;
@@ -1793,7 +1817,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
             if (useCorr)
             {
                 kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
-                kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, s.u.rAU, s.gp, s.p, s.fcP);
+                kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, rA, s.gp, s.p, s.fcP);
             }
             kPCells<<<blocks(m.nC), TPB>>>
             (
@@ -1841,7 +1865,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
         }
         kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
-        kUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, s.gp, s.U);
+        kUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, rA, s.gp, s.U);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
         if (ctl.limitMag)
         {
