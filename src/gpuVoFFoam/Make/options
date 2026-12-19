@@ -1,0 +1,20 @@
+# gpuVoFFoam: the OpenFOAM front end of the volume-of-fluid solver, linked against
+# libgpuSimple (built by ../../Allwmake with nvcc into FOAM_USER_LIBBIN). The
+# incompressibleVoF module itself is loaded at run time, as foamRun loads it.
+#   GS_LIBDIR, GS_RPATH, AMGX_DIR, AMGX_RPATH as for gpuSimpleFoam
+GS_LIBDIR ?= $(FOAM_USER_LIBBIN)
+GS_RPATH ?= -Wl,-rpath,$(GS_LIBDIR)
+AMGX_RPATH ?= -Wl,-rpath,$(AMGX_DIR)/lib
+
+EXE_INC = \
+    -I../gpuSimpleFoam \
+    -I$(LIB_SRC)/MomentumTransportModels/momentumTransportModels/lnInclude \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude
+
+EXE_LIBS = \
+    -lmomentumTransportModels \
+    -lfiniteVolume \
+    -lmeshTools \
+    -L$(GS_LIBDIR) -lgpuSimple $(GS_RPATH) \
+    -L$(AMGX_DIR)/lib -lamgxsh $(AMGX_RPATH)

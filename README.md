@@ -620,6 +620,51 @@ far `foamRun` moves itself when its `p_rgh` solver is GAMG instead of PCG: at Co
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
 
+## gpuVoFFoam: volume of fluid (experimental)
+
+`gpuVoFFoam` is `foamRun -solver incompressibleVoF` (two-phase volume of fluid,
+interFoam's algorithm) with the time step on the GPU. OpenFOAM's own solver
+object reads and sets up the case (alpha, phi, the interface normal flux `nHatf`,
+the mixture), then each time step's work runs in libgpuSimple, and OpenFOAM
+writes the fields. Anything outside the list below is refused at start-up, by
+name.
+
+This first milestone moves the phase fraction through a given flow
+(`PIMPLE { flow no; }`): the flux of `Gauss interfaceCompression vanLeer cAlpha`,
+the explicit MULES limiter and update, and after each alpha corrector the
+interface normal flux, all in OpenFOAM's order. Every sum over a cell's faces
+runs in OpenFOAM's face order.
+
+| | Supported |
+|---|---|
+| Solver | `incompressibleVoF`, `PIMPLE { flow no; }` |
+| Time | `Euler`, a fixed `deltaT` |
+| alpha | `div(phi,alpha) Gauss interfaceCompression vanLeer <cAlpha>`; `MULESCorr no`; `nCorrectors` (nAlphaCorr) any; `nSubCycles 1`; MULES `nIter` and `tolerance` (or `nLimiterIter`, `MULEStolerance`); `gradSchemes` `Gauss linear` |
+| alpha boundaries | `zeroGradient`, `inletOutlet`, `fixedValue`; `empty` patches; no coupled or wedge patches; no contact angle |
+
+```sh
+gpuVoFFoam          # in the case directory, instead of foamRun
+```
+
+Validation: OpenFOAM's `damBreakLaminar`, run by `foamRun` to t = 0.2 s, then
+restarted with the flow frozen for 20 steps of the time step foamRun had reached.
+Max |gpu - foamRun| relative to each field's range at the last step:
+
+| nAlphaCorr | MULES nIter, tolerance | alpha.water | alphaPhi.water |
+|---|---|---|---|
+| 1 | 3, 0 | 1.8e-15 | 1.3e-15 |
+| 2 | 3, 0 | 6.6e-15 | 6.8e-15 |
+| 1 | 10, 1e-2 (the tutorial's) | 3.7e-15 | 3.3e-15 |
+| 2 | 10, 1e-2 | 4.1e-15 | 4.2e-15 |
+
+With the tolerance, the limiter stops after the same number of iterations as
+`foamRun` (2 to 5 per step). As a control, `cAlpha` 0.9 in place of 1 moves the
+fields by 2e-2 to 5e-2.
+
+Next: semi-implicit MULES (`MULESCorr yes`), then the coupled flow (mixture
+density and viscosity, surface tension, `p_rgh` with the two-phase buoyancy
+flux), then adjustable time steps with `maxAlphaCo`, and sub-cycles.
+
 ## solver gpuAMG for any OpenFOAM solver
 
 `libgpuAMGSolvers` makes gpuAMG an OpenFOAM linear solver. Any solver can then solve its
