@@ -188,7 +188,8 @@ __global__ void kFTSCells
     const DMesh m, const gsControls ctl, const int mode, const double alpha,
     const int bounded, const double* phi, const double* phiB, const double* x,
     const double* k, const double* eps, const double* Gk,
-    const double* rho, const double* rhob, SCoeffs sc
+    const double* rho, const double* rhob, SCoeffs sc,
+    const double rDeltaT = 0, const double* rho0 = nullptr, const double* x0 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -230,6 +231,12 @@ __global__ void kFTSCells
     if (bounded) D0 -= netPhi;
 
     const double V = m.V[c];
+    // fvm::ddt(alpha, rho, x), Euler
+    if (rDeltaT > 0)
+    {
+        D0 += rDeltaT*rho[c]*V;
+        S += rDeltaT*rho0[c]*x0[c]*V;
+    }
     const double divU = volPhi/V;
     const double kc = k[c], ec = eps[c], r = rho[c];
     if (mode == 0)
