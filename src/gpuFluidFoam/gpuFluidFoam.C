@@ -150,10 +150,14 @@ int main(int argc, char *argv[])
         refuse("ddtSchemes " + ddtScheme + " (steadyState or Euler)");
     }
     const bool transient = ddtScheme == "Euler";
-    if (transient && runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false))
-    {
-        refuse("adjustTimeStep yes (a fixed deltaT only, for now)");
-    }
+    // foamRun's setDeltaT/adjustDeltaT with basicFluidSolver::maxDeltaT
+    const bool adjustTimeStep =
+        transient && runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false);
+    const scalar maxCo = runTime.controlDict().lookupOrDefault<scalar>("maxCo", vGreat);
+    const scalar maxDeltaTUser =
+        runTime.controlDict().found("maxDeltaT")
+      ? runTime.controlDict().lookup<scalar>("maxDeltaT", runTime.userUnits())
+      : vGreat;
     // the energy variable: h (sensibleEnthalpy) or e (sensibleInternalEnergy)
     IOdictionary phys0
     (
@@ -904,9 +908,47 @@ int main(int argc, char *argv[])
         }
     };
 
+    // foamRun's setDeltaT: the solver's own maxDeltaT before the first step
+    if (runTime.timeIndex() == 0 && adjustTimeStep && solverPtr->transient())
+    {
+        const scalar deltaT = min(solverPtr->maxDeltaT(), runTime.functionObjects().maxDeltaT());
+        if (deltaT < rootVGreat)
+        {
+            runTime.setDeltaT(min(runTime.deltaTValue(), deltaT));
+        }
+    }
+    const scalar sumV = gSum(mesh.V().primitiveField());
+
     const auto tStart = std::chrono::steady_clock::now();
     while (runTime.run())
     {
+        if (transient)
+        {
+            // isothermalFluid::preSolve: basicFluidSolver::correctCoNum(rho, phi)
+            double co[2];
+            if (gsFluidCourant(gs, co))
+            {
+                FatalErrorInFunction << "GPU Courant number failed: " << gsLastError() << exit(FatalError);
+            }
+            const scalar dt = runTime.deltaTValue();
+            const scalar CoNum = 0.5*co[0]*dt;
+            Info<< "Courant Number mean: " << 0.5*(co[1]/sumV)*dt << " max: " << CoNum << endl;
+            if (adjustTimeStep)
+            {
+                // adjustDeltaT with basicFluidSolver::maxDeltaT (no fvModels)
+                scalar deltaT = min(vGreat, maxDeltaTUser);
+                if (maxCo < vGreat && CoNum > small)
+                {
+                    deltaT = min(deltaT, maxCo/CoNum*dt);
+                }
+                deltaT = min(deltaT, runTime.functionObjects().maxDeltaT());
+                if (deltaT < rootVGreat)
+                {
+                    runTime.setDeltaT(min(solver::deltaTFactor*dt, deltaT));
+                    Info<< "deltaT = " << runTime.deltaTValue() << endl;
+                }
+            }
+        }
         runTime++;
         Info<< "Time = " << runTime.userTimeName() << nl << endl;
         gsReport rep;

@@ -667,6 +667,27 @@ int gsFluidStep(gsSolver sp, const double dt, gsReport* rep, gsFluidReport* frep
     return gsFluidAdvance(sp, 1.0/dt, rep, frep);
 }
 
+int gsFluidCourant(gsSolver sp, double* out)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (!s.fluid)
+        {
+            throw std::string("gsFluidCourant before gsFluidInit");
+        }
+        s.zeroAcc();
+        kFluidCourant<<<blocks(s.m.nC), TPB>>>(s.m, s.phi, s.phiB, s.fluid->rho, s.acc);
+        s.readAcc(out[1], out[0]);
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
 int gsFluidGetFields
 (
     gsSolver sp, double* U, double* Ub, double* prgh, double* prghB, double* phi,

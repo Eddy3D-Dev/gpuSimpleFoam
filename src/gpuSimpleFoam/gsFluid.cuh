@@ -675,6 +675,50 @@ __global__ void kFluidNeg(const int n, const double* a, double* b)
     b[i] = -a[i];
 }
 
+//- basicFluidSolver::correctCoNum(rho, phi): sumPhi =
+//  surfaceSum(|phi|)/rho in OpenFOAM's face order; acc[0] += sumPhi,
+//  acc[1] = max(sumPhi/V) (as the bits of a non-negative double, which
+//  order as unsigned integers)
+__global__ void kFluidCourant
+(
+    const DMesh m, const double* phi, const double* phiB, const double* rho, double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double s = 0, r = 0;
+    if (c < m.nC)
+    {
+        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+        {
+            const int e = m.cfFace[q];
+            s += fabs(e >= 0 ? phi[e] : phi[~e]);
+        }
+        for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+        {
+            s += fabs(phiB[m.cbFace[q]]);
+        }
+        s /= rho[c];
+        r = s/m.V[c];
+    }
+    __shared__ double smax[TPB];
+    smax[threadIdx.x] = r;
+    __syncthreads();
+    for (int w = TPB/2; w > 0; w >>= 1)
+    {
+        if (threadIdx.x < w) smax[threadIdx.x] = fmax(smax[threadIdx.x], smax[threadIdx.x + w]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        atomicMax
+        (
+            reinterpret_cast<unsigned long long*>(acc + 1),
+            static_cast<unsigned long long>(__double_as_longlong(smax[0]))
+        );
+    }
+    blockAdd2(s, 0.0, acc);
+}
+
 //- The compressible continuity errors' sums: acc[0] += V |rho - rhoThermo|,
 //  acc[1] += V (rho - rhoThermo); acc[2] (separately) the total mass
 __global__ void kFluidContinuity

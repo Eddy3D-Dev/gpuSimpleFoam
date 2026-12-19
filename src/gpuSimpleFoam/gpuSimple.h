@@ -568,6 +568,11 @@ GS_API int gsFluidIterate(gsSolver s, gsReport* report, gsFluidReport* fluid);
    thermo.rho(); the fields at the start are the old time's. */
 GS_API int gsFluidStep(gsSolver s, double dt, gsReport* report, gsFluidReport* fluid);
 
+/* The compressible Courant number's parts from the current phi and rho
+   (basicFluidSolver::correctCoNum(rho, phi)), sumPhi being
+   surfaceSum(|phi|)/rho: out[0] = max(sumPhi/V), out[1] = sum(sumPhi). */
+GS_API int gsFluidCourant(gsSolver s, double* out);
+
 /* phi: nInternalFaces + nBoundaryFaces (mass flux) */
 GS_API int gsFluidGetFields
 (

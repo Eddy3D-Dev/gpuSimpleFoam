@@ -558,7 +558,7 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 
 | | |
 |---|---|
-| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler` with a fixed `deltaT`, one outer corrector and `nCorrectors` PISO correctors (Boussinesq), no relaxation |
+| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler`, one outer corrector and `nCorrectors` PISO correctors (Boussinesq), no relaxation; a fixed `deltaT`, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT` and `deltaTFactor` (the Courant number from the GPU's phi and rho each step, as `basicFluidSolver::correctCoNum(rho, phi)` prints it) |
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
 | Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy`, or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
@@ -623,6 +623,25 @@ tutorial's own tolerances its 1,000 steps take 9.9 s on the GPU and 6.5 s in `fo
 4,000 cells is too few for a GPU. The two end 0.1 to 0.3 of range apart, which is how
 far `foamRun` moves itself when its `p_rgh` solver is GAMG instead of PCG: at Courant
 11 this flow follows its linear solvers' round-off.
+
+`adjustTimeStep yes`: the same case (tolerances 1e-13) restarted from its developed flow
+at t = 40 s with `deltaT 0.05`, `maxCo 0.05` and `maxDeltaT 0.3`. The time step is
+foamRun's: `setDeltaT` before the first step, then every step
+`min(deltaTFactor*deltaT, maxCo/Co*deltaT, maxDeltaT)` with
+`Co = 0.5 max(surfaceSum(|phi|)/rho/V) deltaT` (`basicFluidSolver::correctCoNum` and
+`maxDeltaT`, `adjustDeltaT` in foamRun's `setDeltaT.C`), handed to OpenFOAM's own
+`Time::setDeltaT`, which also fits it to the write times.
+
+| Write control | Steps | deltaT against foamRun's | U | p_rgh | T | k | epsilon | Control |
+|---|---|---|---|---|---|---|---|---|
+| `adjustableRunTime` | 25 | the same 15 digits in every step | 5.5e-14 | 1.6e-11 | 1.1e-12 | 5.3e-12 | 4.8e-12 | `maxCo 0.045`: 2e-4 to 1e-2 |
+| `timeStep` | 21 | within 1 in the 15th digit | 2.8e-14 | 7.0e-12 | 1.1e-12 | 5.0e-12 | 3.7e-12 | `maxCo 0.0505`: 2e-5 to 1e-3 |
+
+(Fields at the last write, relative to their range. With `adjustableRunTime` the write
+times quantise the step, which is why the two runs print the same digits; with
+`timeStep` it follows the Courant number, which the two runs know to 15 digits.) The
+Courant numbers printed agree to 14-15 digits and the pressure correctors' initial
+residuals to 11-12.
 
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
