@@ -2967,18 +2967,18 @@ void solveRegion
                     mesh,
                     SolverPerformance<scalar>
                     (
-                        "GPUJacobi", eName, trep.epsInitial, trep.epsFinal, trep.epsIters
+                        gsScalarSolverName(trep.epsSolver), eName, trep.epsInitial, trep.epsFinal, trep.epsIters
                     )
                 );
                 Residuals<scalar>::append
                 (
                     mesh,
-                    SolverPerformance<scalar>("GPUJacobi", "k", trep.kInitial, trep.kFinal, trep.kIters)
+                    SolverPerformance<scalar>(gsScalarSolverName(trep.kSolver), "k", trep.kInitial, trep.kFinal, trep.kIters)
                 );
-                Info<< "GPUJacobi:  Solving for " << eName << ", Initial residual = " << trep.epsInitial
+                Info<< gsScalarSolverName(trep.epsSolver) << ":  Solving for " << eName << ", Initial residual = " << trep.epsInitial
                     << ", Final residual = " << trep.epsFinal
                     << ", No Iterations " << trep.epsIters << endl;
-                Info<< "GPUJacobi:  Solving for k, Initial residual = " << trep.kInitial
+                Info<< gsScalarSolverName(trep.kSolver) << ":  Solving for k, Initial residual = " << trep.kInitial
                     << ", Final residual = " << trep.kFinal
                     << ", No Iterations " << trep.kIters << endl;
                 kPrev = trep.kInitial;
@@ -3425,15 +3425,15 @@ void solveRegion
                 const word en(ctl.sst ? "omega" : "epsilon");
                 Residuals<scalar>::append
                 (
-                    mesh, SolverPerformance<scalar>("GPUJacobi", en, rep.epsInitial, rep.epsFinal, rep.epsIters)
+                    mesh, SolverPerformance<scalar>(gsScalarSolverName(rep.epsSolver), en, rep.epsInitial, rep.epsFinal, rep.epsIters)
                 );
                 Residuals<scalar>::append
                 (
-                    mesh, SolverPerformance<scalar>("GPUJacobi", "k", rep.kInitial, rep.kFinal, rep.kIters)
+                    mesh, SolverPerformance<scalar>(gsScalarSolverName(rep.kSolver), "k", rep.kInitial, rep.kFinal, rep.kIters)
                 );
-                Info<< "GPUJacobi:  Solving for " << en << ", Initial residual = " << rep.epsInitial
+                Info<< gsScalarSolverName(rep.epsSolver) << ":  Solving for " << en << ", Initial residual = " << rep.epsInitial
                     << ", Final residual = " << rep.epsFinal << ", No Iterations " << rep.epsIters << endl;
-                Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
+                Info<< gsScalarSolverName(rep.kSolver) << ":  Solving for k, Initial residual = " << rep.kInitial
                     << ", Final residual = " << rep.kFinal << ", No Iterations " << rep.kIters << endl;
             }
             Info<< pName << ":  Solving for p (" << tcs.nCorr << " correctors), Initial residual = "
@@ -3524,13 +3524,13 @@ void solveRegion
                 mesh,
                 SolverPerformance<scalar>
                 (
-                    "GPUJacobi", word(ctl.sst ? "omega" : "epsilon"), rep.epsInitial, rep.epsFinal, rep.epsIters
+                    gsScalarSolverName(rep.epsSolver), word(ctl.sst ? "omega" : "epsilon"), rep.epsInitial, rep.epsFinal, rep.epsIters
                 )
             );
             Residuals<scalar>::append
             (
                 mesh,
-                SolverPerformance<scalar>("GPUJacobi", "k", rep.kInitial, rep.kFinal, rep.kIters)
+                SolverPerformance<scalar>(gsScalarSolverName(rep.kSolver), "k", rep.kInitial, rep.kFinal, rep.kIters)
             );
         }
 
@@ -3546,10 +3546,10 @@ void solveRegion
             << ", No Iterations " << rep.pIters << endl;
         if (ctl.turbulence)
         {
-            Info<< "GPUJacobi:  Solving for " << word(ctl.sst ? "omega" : "epsilon") << ", Initial residual = " << rep.epsInitial
+            Info<< gsScalarSolverName(rep.epsSolver) << ":  Solving for " << word(ctl.sst ? "omega" : "epsilon") << ", Initial residual = " << rep.epsInitial
                 << ", Final residual = " << rep.epsFinal
                 << ", No Iterations " << rep.epsIters << endl;
-            Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
+            Info<< gsScalarSolverName(rep.kSolver) << ":  Solving for k, Initial residual = " << rep.kInitial
                 << ", Final residual = " << rep.kFinal
                 << ", No Iterations " << rep.kIters << endl;
         }
