@@ -59,6 +59,23 @@ A wall-function patch needs the k, epsilon (or omega) and nut wall functions tog
 `nutkWallFunction`-type patch the same `Cmu`, `kappa` and `E`. `Gauss linear limited` applies the
 limiter to the internal-face non-orthogonal correction; boundary faces keep the corrected treatment.
 
+`slip` for U has the coefficients of a symmetry patch (both are `basicSymmetryFvPatchField`), but
+not its `grad(U)`: on a `symmetry` or `symmetryPlane` patch the gradient field has the constraint's
+patch field, so its boundary value starts from the reflection average of the cell's gradient, while
+under `slip` on a wall or a plain patch it has the calculated one and starts from the cell's
+gradient itself. That value enters the `dev2(T(grad(U)))` stress term. `pitzDaily` with its
+`upperWall` (which has a sloped part) as `slip`, or made a `symmetry` patch, every tolerance 1e-13,
+against `foamRun` (U, p, phi relative to their range; raising `nu` by 1% moves them by 2e-4 to 6e-3):
+
+| Case | `slip`, with the reflection | `slip`, as OpenFOAM | `symmetry` patch |
+|---|---|---|---|
+| `pitzDailySteady`, laminar (`nu 1e-3`), SIMPLE, 30 iterations | 1.2e-3, 3.0e-4, 2.3e-4 | 8.8e-13, 3.9e-12, 5.9e-13 | 8.8e-13, 3.8e-12, 5.9e-13 |
+| the same with SIMPLEC, as shipped | | 1.1e-12, 2.4e-12, 6.8e-13 | |
+| `pitzDailySteady`, `kEpsilon` (k and epsilon `upwind`), 30 iterations | 1.3e-4, 1.1e-5, 2.1e-5 | 1.4e-11, 2.0e-11, 9.8e-12 | 5.4e-12, 1.1e-11, 3.8e-12 |
+| `pitzDaily` (gpuPimpleFoam, `kEpsilon`, Euler, `maxCo 5`), 21 steps | 8.0e-5, 5.5e-6, 1.4e-5 | 9.4e-12, 1.0e-11, 6.0e-12 | 4.6e-11, 1.6e-11, 1.8e-11 |
+
+(k and epsilon agree to 4e-11 in the fixed columns.)
+
 ### Where a run differs from `foamRun`
 
 Where gpuSimpleFoam does something other than what the case asks, it prints one line at start-up:

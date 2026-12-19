@@ -135,6 +135,13 @@ typedef struct
                                      (NULL otherwise) */
     const double* yBound;         /* kOmegaSST: wall distance per boundary
                                      face (NULL otherwise) */
+    const int* bUSlip;            /* nBoundaryFaces: 1 where a GS_SYMMETRY
+                                     face of U is a slip condition on a
+                                     patch that is not a symmetry
+                                     constraint (a wall, a plain patch):
+                                     grad(U)'s patch field is then the
+                                     calculated one, without the symmetry
+                                     reflection. NULL: none */
 } gsMesh;
 
 typedef struct

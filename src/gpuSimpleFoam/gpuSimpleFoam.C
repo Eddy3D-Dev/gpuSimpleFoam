@@ -1901,7 +1901,7 @@ void solveRegion
         wallCell.assign(nC, 0);
     }
 
-    std::vector<int> bCell(nB), bUType(nB), bPType(nB);
+    std::vector<int> bCell(nB), bUType(nB), bPType(nB), bUSlip(nB, 0);
     // patches whose fixed value changes with time (gpuPimpleFoam)
     DynamicList<label> uVarying, pVarying;
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
@@ -2136,6 +2136,9 @@ void solveRegion
             const label b = b0 + i;
             bCell[b] = fvp.faceCells()[i];
             bUType[b] = uType;
+            // slip on a wall or a plain patch: basicSymmetry's coefficients
+            // without the symmetry constraint's patch field on grad(U)
+            bUSlip[b] = U.boundaryField()[patchi].type() == "slip" ? 1 : 0;
             bPType[b] = pType;
             bMagSf[b] = fvp.magSf()[i];
             bDelta[b] = deltas[i];
@@ -2170,6 +2173,7 @@ void solveRegion
     gm.bMagSf = bMagSf.data();
     gm.bDeltaCoeffs = bDelta.data();
     gm.bUType = bUType.data();
+    gm.bUSlip = bUSlip.data();
     gm.bPType = bPType.data();
     gm.bD = bD.data();
     gm.bURef = bURef.data();

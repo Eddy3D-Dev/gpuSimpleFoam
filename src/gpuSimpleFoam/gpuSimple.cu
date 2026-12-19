@@ -418,6 +418,7 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
     m.bDelta = s.track(dcopy(h.bDeltaCoeffs, m.nB));
     m.bUType = s.track(dcopy(h.bUType, m.nB));
     m.bPType = s.track(dcopy(h.bPType, m.nB));
+    m.bUSlip = h.bUSlip ? s.track(dcopy(h.bUSlip, m.nB)) : nullptr;
     m.bD = s.track(dcopy(h.bD, 3*size_t(m.nB)));
     m.bURef = s.track(dcopy(h.bURef, 3*size_t(m.nB)));
     m.porCell = h.porCell ? s.track(dcopy(h.porCell, m.nC)) : nullptr;
