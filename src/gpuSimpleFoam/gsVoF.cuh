@@ -578,6 +578,8 @@ __global__ void kVStats(const DMesh m, const double* a, double* acc)
     atomicMaxD(acc + 2, a[c]);
 }
 
+struct Flow;
+
 struct Impl
 {
     gsSolverImpl* s = nullptr;
@@ -590,6 +592,8 @@ struct Impl
     double *psiMaxn, *psiMinn, *sumPhip, *mSumPhim, *lamM, *lamP, *acc;
     // semi-implicit predictor
     double *lower = nullptr, *upper, *ic, *bc, *diag, *src, *sumA, *xn, *a10, *ab10;
+    // the coupled flow (gsVoFFlow.cuh)
+    Flow* flow = nullptr;
 };
 
 } // namespace gsv
@@ -598,6 +602,8 @@ struct gsVoFImpl : gsv::Impl {};
 
 namespace
 {
+
+void gsVoFFlowFree(gsv::Flow* f);
 
 //- alpha's boundary values, its gradient and the interface normal flux
 //  (alpha2 = 1 - alpha1 is implied; correctInterface)
@@ -886,6 +892,7 @@ int gsVoFGet(gsVoF v, double* alpha, double* alphab, double* alphaPhi, double* n
 void gsVoFDestroy(gsVoF v)
 {
     // the device arrays belong to the solver's allocation list
+    if (v) gsVoFFlowFree(v->flow);
     delete v;
 }
 

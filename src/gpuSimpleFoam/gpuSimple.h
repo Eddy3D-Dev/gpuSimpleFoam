@@ -641,6 +641,45 @@ GS_API int gsVoFGet(gsVoF v, double* alpha, double* alphab, double* alphaPhi, do
 
 GS_API void gsVoFDestroy(gsVoF v);
 
+/* The coupled flow (PIMPLE flow yes): constant phase densities and
+   viscosities, constant surface tension; PISO with nCorr correctors,
+   momentumPredictor no, one outer corrector */
+typedef struct
+{
+    double rho1, rho2, nu1, nu2, sigma;
+    int nCorr;
+    double pRefValue;                  /* p's value at gsControls.pRefCell */
+    double pTolFinal, pRelTolFinal;    /* p_rghFinal */
+    int pMaxIterFinal;
+} gsVoFFlowControls;
+
+typedef struct
+{
+    double pInitial[8], pFinal[8];     /* p_rgh, per corrector */
+    int pIters[8];
+    double tPSolve;
+} gsVoFFlowReport;
+
+/* After gsSetFields (U, p_rgh, phi): gh and its boundary values, ghf
+   (nInternalFaces + nBoundaryFaces), p_rgh's boundary values */
+GS_API int gsVoFFlowInit
+(
+    gsVoF v, const gsVoFFlowControls* c, const double* gh, const double* ghB,
+    const double* ghf, const double* prghB
+);
+
+/* One time step: the phase fraction (gsVoFAlphaStep), the mixture, the
+   momentum matrix and the pressure correctors */
+GS_API int gsVoFStep(gsVoF v, double dt, gsVoFReport* report, gsVoFFlowReport* flow);
+
+/* U (3 nCells), Ub, p_rgh and its boundary, phi (nInternalFaces +
+   nBoundaryFaces), p and its boundary, rho and its boundary */
+GS_API int gsVoFGetFlow
+(
+    gsVoF v, double* U, double* Ub, double* prgh, double* prghB, double* phi,
+    double* p, double* pb, double* rho, double* rhob
+);
+
 #ifdef __cplusplus
 }
 #endif
