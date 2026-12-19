@@ -619,6 +619,12 @@ int gsFluidAdvance
             );
             (piso == 0 ? rep->pIters : frep->pIters2) += its;
             (piso == 0 ? rep->pFinal : frep->pFinal2) = r;
+            if (piso < GS_FLUID_MAX_CORR)
+            {
+                if (corr == 0) frep->pInitialC[piso] = r0;
+                frep->pFinalC[piso] = r;
+                frep->pItersC[piso] += its;
+            }
             kFluidPEval<<<blocks(m.nB), TPB>>>(m, s.p, f.pGradB, s.pb);
         }
         if (f.c.adjustMass)

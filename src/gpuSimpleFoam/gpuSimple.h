@@ -544,9 +544,15 @@ typedef struct
     double hInitial, hFinal;
     int hIters;
     double tEnergy;
-    double pInitial2, pFinal2;    /* transient: the second pressure corrector */
+    double pInitial2, pFinal2;    /* transient: the last pressure corrector
+                                     after the first */
     int pIters2;
+    /* transient: every pressure corrector (the first GS_FLUID_MAX_CORR) */
+    double pInitialC[8], pFinalC[8];
+    int pItersC[8];
 } gsFluidReport;
+
+#define GS_FLUID_MAX_CORR 8
 
 /* Cells (nCells), boundary faces (nBoundaryFaces), ghf on every face
    (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: 1 where T

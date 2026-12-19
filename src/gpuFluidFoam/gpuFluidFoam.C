@@ -389,6 +389,7 @@ int main(int argc, char *argv[])
     const label nCorr = pimpleDict.lookupOrDefault<label>("nCorrectors", 1);
     if (!transient && nCorr != 1) refuse("nCorrectors > 1 in a steady run");
     if (nCorr < 1) refuse("nCorrectors < 1");
+    if (nCorr > GS_FLUID_MAX_CORR) refuse("nCorrectors > " + Foam::name(label(GS_FLUID_MAX_CORR)));
     if (pimpleDict.lookupOrDefault<Switch>("transonic", false)) refuse("transonic");
     if (pimpleDict.lookupOrDefault<Switch>("consistent", false)) refuse("consistent");
     if (!pimpleDict.lookupOrDefault<Switch>("momentumPredictor", true)) refuse("momentumPredictor no");
@@ -1023,10 +1024,12 @@ int main(int argc, char *argv[])
             << ", Final residual = " << frep.hFinal << ", No Iterations " << frep.hIters << nl
             << "GPU " << (ctl.pGpuAmg ? "gpuAMG" : "AmgX") << ":  Solving for p_rgh, Initial residual = "
             << rep.pInitial << ", Final residual = " << rep.pFinal << ", No Iterations " << rep.pIters << nl;
-        if (transient && nCorr > 1)
+        // the PISO correctors after the first, one line each as foamRun
+        for (label corr = 1; transient && corr < nCorr; corr++)
         {
             Info<< "GPU " << (ctl.pGpuAmg ? "gpuAMG" : "AmgX") << ":  Solving for p_rgh, Initial residual = "
-                << frep.pInitial2 << ", Final residual = " << frep.pFinal2 << ", No Iterations " << frep.pIters2 << nl;
+                << frep.pInitialC[corr] << ", Final residual = " << frep.pFinalC[corr]
+                << ", No Iterations " << frep.pItersC[corr] << nl;
         }
         Info
             << "time step continuity errors : sum local = " << rep.contLocal

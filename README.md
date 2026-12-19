@@ -558,7 +558,7 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 
 | | |
 |---|---|
-| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler` or `backward`, one outer corrector and `nCorrectors` PISO correctors (Boussinesq), no relaxation; a fixed `deltaT`, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT` and `deltaTFactor` (the Courant number from the GPU's phi and rho each step, as `basicFluidSolver::correctCoNum(rho, phi)` prints it) |
+| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler` or `backward`, one outer corrector and `nCorrectors` (1 to 8) PISO correctors (Boussinesq), no relaxation; a fixed `deltaT`, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT` and `deltaTFactor` (the Courant number from the GPU's phi and rho each step, as `basicFluidSolver::correctCoNum(rho, phi)` prints it) |
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
 | Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy`, or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
@@ -711,6 +711,25 @@ the control is `Gauss upwind` in its place:
 | transient `Euler`, `kEpsilon`, from the flow at t = 40 s, 20 steps | 3.4e-13 | 7.5e-13 | 6.4e-13 | 1.3e-12 | 1.6e-12 | 7e-2 to 3e-1 |
 | transient `Euler`, laminar, the sheared box, 20 steps | 5.1e-13 | 1.3e-12 | 1.0e-13 | | | 3e-2 to 2e-1 |
 | transient `backward`, laminar, the sheared box, `slip` on every wall, 20 steps | 3.4e-12 | 3.6e-12 | 2.4e-12 | | | 1e-1 to 5e-1 |
+
+`nCorrectors` other than the tutorial's 2, with the density varying with T (Boussinesq):
+each corrector starts from `rho = thermo.rho()`, rebuilds `phiHbyA` (with `ddtCorr`),
+`ghGradRhof` and the `fvc::ddt(rho)` source from the current U and rho, the last one
+solving to `p_rghFinal`'s tolerances, and the log has one p_rgh line per corrector as
+`foamRun`'s. The transient tutorial (tolerances 1e-13), 20 steps of 2 s, at the last write:
+
+| nCorrectors | Scheme, start | U | p_rgh | T | k | epsilon | Control (`Pr 0.71`) |
+|---|---|---|---|---|---|---|---|
+| 1 | `Euler`, the flow at t = 40 s | 3.3e-13 | 9.3e-12 | 1.2e-12 | 2.2e-12 | 1.7e-12 | 4e-4 to 7e-3 |
+| 3 | `Euler`, the flow at t = 40 s | 9.3e-14 | 3.3e-13 | 5.9e-13 | 2.2e-12 | 1.9e-12 | 4e-4 to 6e-3 |
+| 4 | `Euler`, t = 0 | 3.2e-12 | 4.1e-12 | 5.0e-12 | 1.9e-12 | 1.9e-12 | 4e-4 to 1e-3 |
+| 3 | `backward`, the flow at t = 40 s | 1.4e-13 | 6.6e-13 | 6.1e-13 | 2.8e-12 | 3.4e-12 | 4e-4 to 6e-3 |
+| 8 | `backward`, t = 0 | 1.9e-12 | 1.3e-12 | 2.6e-12 | 4.4e-12 | 5.9e-12 | 4e-4 to 1e-3 |
+
+Every corrector's initial residual agrees with `foamRun`'s to 11-14 digits (9 where it
+has fallen to 1e-6). A density that also depends on pressure (transient `perfectGas`:
+`psi*correction(fvm::ddt(p_rgh))`, `thermo.correctRho`, and `dpdt` in the enthalpy
+equation) is still refused.
 
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
