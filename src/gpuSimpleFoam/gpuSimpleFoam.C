@@ -106,12 +106,20 @@ string entryText(const dictionary& d, const word& key)
     return os.str();
 }
 
+#ifdef GS_PIMPLE
+const char* const gsName = "gpuPimpleFoam";
+const char* const gsMatrix = "https://github.com/dhanninacs/gpuSimpleFoam#gpupimplefoam-transient-experimental";
+#else
+const char* const gsName = "gpuSimpleFoam";
+const char* const gsMatrix = "https://github.com/dhanninacs/gpuSimpleFoam#support-matrix";
+#endif
+
 void refuse(const string& what)
 {
     FatalErrorInFunction
-        << "gpuSimpleFoam does not support " << what.c_str() << nl
+        << gsName << " does not support " << what.c_str() << nl
         << "The support matrix in its README lists what it covers:" << nl
-        << "    https://github.com/dhanninacs/gpuSimpleFoam#support-matrix" << nl
+        << "    " << gsMatrix << nl
         << "Use foamRun -solver incompressibleFluid for this case."
         << exit(FatalError);
 }
@@ -668,9 +676,9 @@ void solveRegion
             );
         }
 #ifdef GS_PIMPLE
-        else if (s != "Euler")
+        else if (s != "Euler" && s != "backward")
         {
-            refuse("ddt scheme '" + s + "' (gpuPimpleFoam: Euler only, so far)");
+            refuse("ddt scheme '" + s + "' (gpuPimpleFoam: Euler or backward)");
         }
 #else
         else if (s != "steadyState")
@@ -1170,10 +1178,8 @@ void solveRegion
         {
             refuse("PIMPLE consistent yes");
         }
-        if (runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false))
-        {
-            refuse("adjustTimeStep yes (gpuPimpleFoam runs fixed time steps, so far)");
-        }
+        tcs.backward =
+            entryText(schemes.subDict("ddtSchemes"), "ddt(U)") == "backward" ? 1 : 0;
         tcs.nCorr = simple.lookupOrDefault<label>("nCorrectors", 1);
         tcs.momentumPredictor = simple.lookupOrDefault<Switch>("momentumPredictor", true) ? 1 : 0;
         static const char* known[] =
@@ -3075,6 +3081,123 @@ void solveRegion
         {
             FatalErrorInFunction << gsLastError() << exit(FatalError);
         }
+
+        // A restart with the old time level on disk (U_0, phi_0, which
+        // foamRun reads too): the first step is then a full backward step
+        if
+        (
+            tcs.backward
+         && IOobject("U_0", runTime.name(), mesh).headerOk()
+         && IOobject("phi_0", runTime.name(), mesh).headerOk()
+        )
+        {
+            const volVectorField& U0 = U.oldTime();
+            const surfaceScalarField& phi0 = phi.oldTime();
+            std::vector<double> hU0(3*size_t(U.size())), hphi0(static_cast<size_t>(nFd));
+            forAll(U0, c)
+            {
+                for (direction j = 0; j < 3; j++) hU0[3*c+j] = U0[c][j];
+            }
+            for (label f = 0; f < nF; f++) hphi0[f] = phi0[f];
+            for (const cycPair& cy : cycs)
+            {
+                forAll(phi0.boundaryField()[cy.patch], i)
+                {
+                    hphi0[cy.start + i] = phi0.boundaryField()[cy.patch][i];
+                }
+            }
+            if (gsSetOldFields(gs, hU0.data(), hphi0.data()))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            Info<< "Read the old time level (U_0, phi_0)" << endl;
+        }
+        label oldAtStart =
+            tcs.backward
+         && IOobject("U_0", runTime.name(), mesh).headerOk()
+         && IOobject("phi_0", runTime.name(), mesh).headerOk() ? 1 : 0;
+
+        // foamRun's time-step control: maxCo, maxDeltaT and deltaTFactor
+        // from controlDict, the Courant number of the current flux
+        const bool adjustTimeStep =
+            runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false);
+        const scalar maxCo = runTime.controlDict().lookupOrDefault<scalar>("maxCo", vGreat);
+        const scalar maxDeltaTUser =
+            runTime.controlDict().found("maxDeltaT")
+          ? runTime.controlDict().lookup<scalar>("maxDeltaT", runTime.userUnits())
+          : vGreat;
+        const scalar deltaTFactor =
+            runTime.controlDict().lookupOrDefault<scalar>("deltaTFactor", 1.2);
+        scalar CoNum = 0;
+        auto correctCoNum = [&]()
+        {
+            double mx, mean;
+            if (gsCourant(gs, runTime.deltaTValue(), &mx, &mean))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            CoNum = mx;
+            Info<< "Courant Number mean: " << mean << " max: " << CoNum << endl;
+        };
+        auto maxDeltaT = [&]()
+        {
+            scalar deltaT = maxDeltaTUser;
+            if (maxCo < vGreat && CoNum > small)
+            {
+                deltaT = min(deltaT, maxCo/CoNum*runTime.deltaTValue());
+            }
+            return min(deltaT, runTime.functionObjects().maxDeltaT());
+        };
+        // backward: U_0 and phi_0 beside every write once two old levels
+        // exist, as foamRun writes them, so a restart continues exactly.
+        // phi_0's boundary values are the current ones (ddtCorr reads only
+        // its internal and cyclic faces).
+        label oldLevels = 0;
+        auto writeOld = [&]()
+        {
+            if (!tcs.backward || oldLevels < 2) return;
+            std::vector<double> hU0(3*size_t(U.size())), hphi0(static_cast<size_t>(nFd));
+            if (gsGetOldFields(gs, hU0.data(), hphi0.data()))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            volVectorField U0
+            (
+                IOobject("U_0", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                U
+            );
+            forAll(U0, c)
+            {
+                U0[c] = vector(hU0[3*c], hU0[3*c+1], hU0[3*c+2]);
+            }
+            U0.correctBoundaryConditions();
+            surfaceScalarField phi0
+            (
+                IOobject("phi_0", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                phi
+            );
+            for (label f = 0; f < nF; f++) phi0[f] = hphi0[f];
+            for (const cycPair& cy : cycs)
+            {
+                forAll(phi0.boundaryField()[cy.patch], i)
+                {
+                    phi0.boundaryFieldRef()[cy.patch][i] = hphi0[cy.start + i];
+                    phi0.boundaryFieldRef()[cy.nbr][i] = -hphi0[cy.start + i];
+                }
+            }
+            U0.write();
+            phi0.write();
+        };
+
+        correctCoNum();
+        if (adjustTimeStep && runTime.timeIndex() == 0)
+        {
+            const scalar deltaT = maxDeltaT();
+            if (deltaT < rootVGreat)
+            {
+                runTime.setDeltaT(min(runTime.deltaTValue(), deltaT));
+            }
+        }
         Info<< "\nStarting time loop\n" << endl;
         const char* cmptT[3] = {"Ux", "Uy", "Uz"};
         const word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
@@ -3083,12 +3206,23 @@ void solveRegion
         runTime.functionObjects().start();
         while (runTime.run())
         {
+            correctCoNum();
+            if (adjustTimeStep)
+            {
+                const scalar deltaT = maxDeltaT();
+                if (deltaT < rootVGreat)
+                {
+                    runTime.setDeltaT(min(deltaTFactor*runTime.deltaTValue(), deltaT));
+                    Info<< "deltaT = " << runTime.deltaTValue() << endl;
+                }
+            }
             runTime++;
             steps++;
+            oldLevels = min(oldAtStart + steps, label(2));
             Info<< "Time = " << runTime.userTimeName() << nl << endl;
 
             gsReport rep;
-            if (gsStep(gs, runTime.deltaTValue(), &rep))
+            if (gsStep(gs, runTime.deltaTValue(), runTime.deltaT0Value(), &rep))
             {
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
             }
@@ -3143,10 +3277,12 @@ void solveRegion
             if (last)
             {
                 runTime.writeNow();
+                writeOld();
             }
             else if (runTime.writeTime())
             {
                 runTime.write();
+                writeOld();
             }
         }
         if (steps == 0)

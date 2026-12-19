@@ -242,6 +242,7 @@ GS_API int gsIterate(gsSolver s, gsReport* report);
    the predictor with UFinal's.  Laminar only for now. */
 typedef struct
 {
+    int backward;              /* ddt backward (else Euler) */
     int nCorr;                 /* PIMPLE.nCorrectors */
     int momentumPredictor;     /* PIMPLE.momentumPredictor */
     double pTolFinal, pRelTolFinal;
@@ -250,8 +251,21 @@ typedef struct
 
 GS_API int gsTransientInit(gsSolver s, const gsTransientControls* ctrl);
 
-/* One time step of length dt; the fields at the start are the old time's. */
-GS_API int gsStep(gsSolver s, double dt, gsReport* report);
+/* One time step of length dt; the fields at the start are the old time's.
+   dt0 is the previous step's length (backward); until two old time levels
+   exist backward takes OpenFOAM's first-step form (Euler). */
+GS_API int gsStep(gsSolver s, double dt, double dt0, gsReport* report);
+
+/* The old time level read at a restart (U_0, and phi_0 on the internal
+   faces): the first step is then a full backward step. */
+GS_API int gsSetOldFields(gsSolver s, const double* U0, const double* phi0);
+
+/* The old time level (for writing U_0, phi_0); 1 if there is none yet. */
+GS_API int gsGetOldFields(gsSolver s, double* U0, double* phi0);
+
+/* OpenFOAM's Courant number of the current flux for a step dt:
+   0.5 max(sum|phi|/V) dt, and 0.5 sum(sum|phi|)/sum(V) dt. */
+GS_API int gsCourant(gsSolver s, double dt, double* maxCo, double* meanCo);
 
 GS_API int gsGetFields(gsSolver s, double* U, double* p, double* phi);
 

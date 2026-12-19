@@ -485,9 +485,10 @@ these limits (the run stops and says which, otherwise):
 
 | | Supported so far |
 | --- | --- |
-| `ddt(U)` | `Euler` |
+| `ddt(U)` | `Euler`, `backward` |
 | `PIMPLE` | `nOuterCorrectors 1`, `nCorrectors`, `momentumPredictor`, `nNonOrthogonalCorrectors`, `pRefCell`/`pRefPoint`/`pRefValue` |
-| Time step | fixed (`adjustTimeStep no`) |
+| Time step | fixed, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT`, `deltaTFactor` |
+| Restart | from any written time; with `backward`, `U_0` and `phi_0` are written and read as foamRun does |
 | Turbulence | laminar |
 | Relaxation | none on the final iteration (`UFinal`, `pFinal` absent or 1) |
 | Everything else | as gpuSimpleFoam's support matrix |
@@ -496,7 +497,10 @@ The step is OpenFOAM's: the momentum matrix with `fvm::ddt(U)` (diagonal V/dt, s
 the predictor when asked (with `UFinal`'s tolerances), then `nCorrectors` pressure correctors, each
 from the current U, with `phiHbyA += interpolate(rAU) ddtCorr(U, phi)` (the flux-normalised
 coupling coefficient of `ddtScheme::fvcDdtPhiCoeff`, zero on non-coupled patches). The last
-corrector solves with `pFinal`'s tolerances.
+corrector solves with `pFinal`'s tolerances. With `backward` the matrix and `ddtCorr` take
+OpenFOAM's variable-step coefficients from the last two step lengths, and the first step (one
+old time level) is Euler's, as in OpenFOAM. The Courant number is computed on the GPU from the
+current flux each step, and the time step is set from it exactly as foamRun sets it.
 
 Checked against `foamRun` on the same meshes, fields written at 15 digits (RTX 4000 Ada, Linux):
 
@@ -505,10 +509,15 @@ Checked against `foamRun` on the same meshes, fields written at 15 digits (RTX 4
 | `incompressibleFluid/cavity`, laminar, linear, 64x64, dt 1 ms | 200 | 1e-10 | 4.1e-10, 2.7e-10, 2.0e-10 |
 | `incompressibleFluid/pitzDaily`, laminar (nu 1e-3), linearUpwind, dt 20 us | 200 | 1e-10 | 1.8e-8, 2.6e-8, 7.7e-9 |
 | the same | 200 | 1e-13 | 2.3e-11, 4.8e-11, 1.1e-11 |
+| the same, `backward` | 200 | 1e-13 | 1.9e-11, 7.8e-11, 1.2e-11 |
+| the same, `backward`, `adjustTimeStep yes`, `maxCo 0.5`, to 0.02 s | 1098 (the same steps as foamRun) | 1e-13 | 1.6e-11, 6.1e-11, 9.6e-12 |
+| restart at 0.002 s from foamRun's files (`U_0`, `phi_0`), `backward` | 100 | 1e-13 | 1.4e-11, 7.9e-11, 1.1e-11 |
+
+A `backward` run restarted from its own written time matches the uninterrupted run to 1.3e-13;
+without `U_0` the first step falls back to Euler and the result moves by 1e-4 of range.
 
 The differences fall with the solver tolerances: what is left is the linear solves, not the
-discretisation. Next: `backward`, an adjustable time step, time-varying boundary values and the
-RAS models.
+discretisation. Next: time-varying boundary values and the RAS models.
 
 ## solver gpuAMG for any OpenFOAM solver
 
