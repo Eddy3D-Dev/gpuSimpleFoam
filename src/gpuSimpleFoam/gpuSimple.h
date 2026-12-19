@@ -592,6 +592,9 @@ enum
     GS_VOF_FIXED_VALUE = 2     /* the value in bRef */
 };
 
+/* U's pressureInletOutletVelocity in gsMesh.bUType (gpuVoFFoam only) */
+#define GS_VOF_PIOV 10
+
 typedef struct
 {
     double cAlpha;        /* interfaceCompression coefficient */
@@ -651,6 +654,7 @@ typedef struct
     double pRefValue;                  /* p's value at gsControls.pRefCell */
     double pTolFinal, pRelTolFinal;    /* p_rghFinal */
     int pMaxIterFinal;
+    double UEqnRelax;                  /* UEqn.relax()'s factor; 0: none */
 } gsVoFFlowControls;
 
 typedef struct
@@ -661,11 +665,13 @@ typedef struct
 } gsVoFFlowReport;
 
 /* After gsSetFields (U, p_rgh, phi): gh and its boundary values, ghf
-   (nInternalFaces + nBoundaryFaces), p_rgh's boundary values */
+   (nInternalFaces + nBoundaryFaces), p_rgh's boundary values; on
+   prghTotalPressure faces (gsMesh.bPType GS_FIXED_VALUE; fixedFluxPressure
+   GS_ZERO_GRADIENT) p0 and (g & Cf) - ghRef, per boundary face */
 GS_API int gsVoFFlowInit
 (
     gsVoF v, const gsVoFFlowControls* c, const double* gh, const double* ghB,
-    const double* ghf, const double* prghB
+    const double* ghf, const double* prghB, const double* p0B, const double* ghPB
 );
 
 /* One time step: the phase fraction (gsVoFAlphaStep), the mixture, the
