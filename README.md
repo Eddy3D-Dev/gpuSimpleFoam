@@ -853,6 +853,21 @@ The first iterations are slower than the steady 0.017 s while AmgX rebuilds its 
 
 Most of an iteration is the pressure solve (about 0.006 s); momentum and turbulence take about 0.003 s each.
 
+### Benchmark harness
+
+`tests/bench/bench.py` times the GPU solvers against `foamRun` on refined
+tutorial meshes: `pitzDailySteady` (gpuSimpleFoam; plain SIMPLE for both, as
+gpuSimpleFoam has no SIMPLEC yet), `hotRoomBoussinesq` (gpuFluidFoam) and
+`damBreakLaminar` (gpuVoFFoam). Each tutorial's blocks are refined k times in
+each meshed direction, transient cases keep their Courant number (dt / k),
+and each run takes a fixed number of steps on the GPU and with `foamRun` on 1
+and N cores (GAMG for the CPU pressure). It writes the seconds per step after
+the first to a CSV file with the GPU and CPU model names; nothing else about
+the machine. Run it with OpenFOAM 14 sourced and the solvers on PATH, on an
+otherwise idle machine (the GPU solvers' host side is sensitive to CPU load):
+
+    python3 tests/bench/bench.py --cases damBreak,hotRoom --refine 1,4,8 --cores 8 --out bench.csv
+
 ## Validation
 
 The GPU path is checked against `foamRun` with every linear system solved tightly:
