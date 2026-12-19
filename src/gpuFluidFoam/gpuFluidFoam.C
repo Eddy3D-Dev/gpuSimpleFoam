@@ -5,7 +5,8 @@
   cases, laminar or RAS kEpsilon with wall functions, with heRhoThermo, pureMixture, constTransport, hConstThermo,
   the Boussinesq or perfectGas equation of state and sensibleEnthalpy (or,
   Boussinesq, eConst with sensibleInternalEnergy); steady, or transient with
-  Euler time steps and PISO correctors.  The case is read and
+  Euler or backward time steps, fixed or adjustable, and PISO correctors.
+  The case is read and
   set up by OpenFOAM's own `fluid` solver object (thermo, p, p_rgh, rho, phi,
   netForce, gh, ghf exactly as foamRun makes them), then every SIMPLE
   iteration (momentum, energy, buoyant pressure corrector) runs on the GPU in
@@ -145,11 +146,33 @@ int main(int argc, char *argv[])
         IOobject("fvSchemes", runTime.system(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
     );
     const string ddtScheme = entryText(schemes.subDict("ddtSchemes"), "default");
-    if (ddtScheme != "steadyState" && ddtScheme != "Euler")
+    if (ddtScheme != "steadyState" && ddtScheme != "Euler" && ddtScheme != "backward")
     {
-        refuse("ddtSchemes " + ddtScheme + " (steadyState or Euler)");
+        refuse("ddtSchemes " + ddtScheme + " (steadyState, Euler or backward)");
     }
-    const bool transient = ddtScheme == "Euler";
+    const bool backward = ddtScheme == "backward";
+    const bool transient = ddtScheme != "steadyState";
+    {
+        const dictionary& d = schemes.subDict("ddtSchemes");
+        forAllConstIter(dictionary, d, iter)
+        {
+            if (iter().keyword() != "default")
+            {
+                refuse("ddtSchemes " + iter().keyword() + " (the default only)");
+            }
+        }
+    }
+    if (backward && isFile(runTime.timePath()/"U_0"))
+    {
+        // foamRun would read the old-old levels it finds and take a full
+        // backward step at once; the GPU keeps none across a restart
+        refuse
+        (
+            "a backward restart from old time levels (U_0 in " + runTime.name()
+          + "); without the *_0 files foamRun and " + gsName + " both restart"
+            " with backward's first step"
+        );
+    }
     // foamRun's setDeltaT/adjustDeltaT with basicFluidSolver::maxDeltaT
     const bool adjustTimeStep =
         transient && runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false);
@@ -729,6 +752,7 @@ int main(int argc, char *argv[])
     fc.turbulence = ras ? 1 : 0;
     fc.turbBounded = ras ? turbBounded : 1;
     fc.transient = transient ? 1 : 0;
+    fc.backward = backward ? 1 : 0;
     fc.nCorr = nCorr;
     {
         const dictionary& sp = mesh.solution().solverDict(sel("p_rgh"));
@@ -755,7 +779,7 @@ int main(int argc, char *argv[])
     }
     Info<< ", Cp " << fc.Cp << ", mu " << fc.mu
         << (ras ? ", RAS kEpsilon" : ", laminar")
-        << (transient ? ", transient (Euler, nCorrectors " + Foam::name(nCorr) + ")" : string(", steady")).c_str()
+        << (transient ? ", transient (" + ddtScheme + ", nCorrectors " + Foam::name(nCorr) + ")" : string(", steady")).c_str()
         << ", relaxation U " << ctl.alphaU << " " << heName << " " << fc.alphaH
         << " p_rgh " << fc.alphaNetForce << ", pRefCell " << ctl.pRefCell
         << ", Laplacian " << (laplacianCorrected ? "corrected" : "uncorrected")
@@ -956,7 +980,7 @@ int main(int argc, char *argv[])
         if
         (
             transient
-          ? gsFluidStep(gs, runTime.deltaTValue(), &rep, &frep)
+          ? gsFluidStep(gs, runTime.deltaTValue(), runTime.deltaT0Value(), &rep, &frep)
           : gsFluidIterate(gs, &rep, &frep)
         )
         {

@@ -128,7 +128,7 @@ but staleness is measurable per solve.
 
 `gpuAMG yes;` in the `p` solver dictionary solves p with gpuSimpleFoam's own solver
 (`src/gpuSimpleFoam/gsAmg.cuh`) instead of AmgX. The `amgx*` keywords are then not used.
-It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler`, gpuVoFFoam):
+It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler` or `backward`, gpuVoFFoam):
 each AmgX solve there is a series of passes, and their kernel launches and host
 synchronisations cost more than the arithmetic below a few hundred thousand cells. On the
 refined `hotRoomBoussinesq` (32,000 cells) gpuAMG took 0.020 s per step against AmgX's
@@ -558,7 +558,7 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 
 | | |
 |---|---|
-| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler`, one outer corrector and `nCorrectors` PISO correctors (Boussinesq), no relaxation; a fixed `deltaT`, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT` and `deltaTFactor` (the Courant number from the GPU's phi and rho each step, as `basicFluidSolver::correctCoNum(rho, phi)` prints it) |
+| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler` or `backward`, one outer corrector and `nCorrectors` PISO correctors (Boussinesq), no relaxation; a fixed `deltaT`, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT` and `deltaTFactor` (the Courant number from the GPU's phi and rho each step, as `basicFluidSolver::correctCoNum(rho, phi)` prints it) |
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
 | Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy`, or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
@@ -567,7 +567,7 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 | Pressure solver | gpuAMG (the default for `Euler`) or AmgX (`gpuAMG no;` in `p_rgh`; the default for steady runs) |
 
 Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, other equations of
-state, transient runs, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
+state, other time schemes, a `backward` restart from `*_0` fields, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
 moving meshes among them. `residualControl` is read and ignored (the run goes to `endTime`).
 
 **Validation.** OpenFOAM's `hotRoomBoussinesqSteady` tutorial, made laminar with
@@ -642,6 +642,40 @@ times quantise the step, which is why the two runs print the same digits; with
 `timeStep` it follows the Courant number, which the two runs know to 15 digits.) The
 Courant numbers printed agree to 14-15 digits and the pressure correctors' initial
 residuals to 11-12.
+
+`backward`: every time derivative of `backwardDdtScheme` with two old levels on the
+GPU and `Time::deltaT0Value()` for the previous step: `fvm::ddt(rho, U)`,
+`fvm::ddt(rho, he)`, `fvc::ddt(rho, K)`, `fvm::ddt(alpha, rho, k|epsilon)`, the
+density's `fvm::ddt(rho)`, the pressure equation's `fvc::ddt(rho)` and
+`ddtCorr(rho, U, phi)`. A run's first step is OpenFOAM's, which is not plain Euler:
+`backwardDdtScheme::deltaT0_(vf)` is `great` only until `vf` has two old levels, and the
+first `ddt` taken of a field makes the second (a copy of the first). So the first `ddt`
+of each field is Euler, and the later ones of the same field in that step (the pressure
+equation's `fvc::ddt(rho)`, `ddtCorr`, the density after each corrector) take backward's
+coefficients with both old levels equal, 1.5 times Euler's at a constant step.
+The GPU keeps no old levels across a restart and writes no `*_0` fields: it refuses to
+start from a time that has them (foamRun would read them), and without them both
+restart with that first step.
+
+The transient tutorial again (tolerances 1e-13), `ddtSchemes backward`, 20 steps; the
+fields at the last write relative to their range, and `Pr 0.71` as the control:
+
+| Start | deltaT | U | p_rgh | T | k | epsilon | Control |
+|---|---|---|---|---|---|---|---|
+| t = 0, at rest | 2 | 8.7e-13 | 7.9e-13 | 1.1e-12 | 1.5e-12 | 1.3e-12 | 8e-6 to 2e-3 |
+| the flow at t = 40 s, phi from U | 2 | 2.6e-13 | 6.1e-13 | 6.2e-13 | 2.8e-12 | 3.4e-12 | 4e-4 to 6e-3 |
+| the same with its phi (a non-zero first-step `ddtCorr`) | 2 | 2.8e-13 | 8.4e-13 | 6.1e-13 | 2.8e-12 | 3.4e-12 | 4e-4 to 7e-3 |
+| the same, `adjustTimeStep`, `maxCo 0.05`, `adjustableRunTime` (25 steps, the same deltaT digits) | 0.06 to 0.083 | 2.6e-13 | 1.2e-10 | 1.1e-12 | 5.5e-12 | 4.5e-12 | 6e-7 to 8e-4 |
+| the same, `writeControl timeStep` (21 steps, deltaT within 5e-13) | 0.06 to 0.086 | 1.9e-12 | 2.2e-9 | 1.1e-12 | 6.2e-12 | 4.9e-12 | 5e-7 to 7e-4 |
+
+The initial residuals of U, e, p_rgh (both correctors), k and epsilon agree to 11-14
+digits from the first step on. In the last row the step follows the Courant number, so
+a difference in the 13th digit of the fields returns as one in deltaT, to which p_rgh
+is the most sensitive field at steps this small: `foamRun` with GAMG in place of PCG
+for p_rgh (both to 1e-13) ends 1.2e-9 from itself in p_rgh and its deltaT differs in the
+same digit. With the write times fixing the step, that pair of `foamRun` runs is 1e-11
+apart in p_rgh, and at a fixed `deltaT 0.08` over 40 steps p_rgh stays within 6e-11
+(the GPU against `foamRun`) and 2e-11 (`foamRun` against itself), neither growing.
 
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
