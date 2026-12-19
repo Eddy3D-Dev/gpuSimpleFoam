@@ -745,6 +745,27 @@ range from `foamRun` after two iterations and up to 3e-3 after 50.
 
 (k and epsilon within 1.7e-11; the initial residuals of e and p_rgh to 11-14 digits.)
 
+Enthalpy on walls that are not vertical: where T is `zeroGradient`, the energy's
+`gradientEnergy` condition has the gradient
+`deltaCoeffs*(he(T_b, patch) - he(T_b, faceCells))`, and `BasicThermo::he(T, cells)`
+takes the cells' pressure. With the Boussinesq enthalpy (`h = Cp (T - Tref) + p/rho`)
+that is `deltaCoeffs*(p_b - p_c)/rho`, which the GPU had as zero. It is zero on the
+tutorial's box, whose adiabatic walls are vertical (`gh` and `p_rgh` are the same at the
+face and in the cell), so the validations above did not see it; on the sheared box a
+steady `hConst` run was 4e-6 of range from `foamRun` after two iterations and 1e-5 after
+50. With the gradient as OpenFOAM has it, `hotRoomBoussinesqSteady` on the sheared box
+(tolerances 1e-13, 50 iterations):
+
+| Case | U | p_rgh | T | Control (`Pr 0.71`) |
+|---|---|---|---|---|
+| `hConst`, laminar | 1.3e-13 | 6.9e-13 | 1.9e-13 | 3e-3 to 8e-3 |
+| `hConst`, laminar, `slip` on every wall | 1.7e-13 | 9.2e-13 | 2.6e-13 | 3e-3 to 9e-3 |
+| `hConst`, `kEpsilon` | 5.6e-13 | 4.4e-13 | 1.9e-12 | 8e-5 to 8e-4 |
+| `eConst`, laminar, `slip` on the ceiling and side walls | 1.6e-13 | 7.5e-13 | 2.1e-13 | 3e-3 to 8e-3 |
+
+(`alphat` in the `kEpsilon` row 4.5e-11, k and epsilon 1.8e-12.) Internal energy and
+`perfectGas` do not depend on p here, so their gradient stays zero.
+
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
 

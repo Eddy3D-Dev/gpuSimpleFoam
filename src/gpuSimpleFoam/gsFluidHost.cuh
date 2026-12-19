@@ -505,7 +505,7 @@ int gsFluidAdvance
         const auto t1 = clock::now();
 
         // ------------------------------------------------ energy
-        kFluidHBoundary<<<blocks(m.nB), TPB>>>(m, f.th, f.bTFixed, f.pAb, f.T, f.Tb, f.hb, f.hGradB);
+        kFluidHBoundary<<<blocks(m.nB), TPB>>>(m, f.th, f.bTFixed, f.pAb, f.T, f.Tb, f.hb, f.hGradB, f.pA);
         if (corrected)
         {
             kGradSca<<<blocks(m.nC), TPB>>>(m, f.h, f.hb, f.gradH);

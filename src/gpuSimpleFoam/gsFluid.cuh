@@ -148,11 +148,15 @@ __global__ void kFluidK(const int n, const double* U, double* K)
 
 //- The energy boundary conditions' updateCoeffs: fixedEnergy (T fixed):
 //  h = hs(p, T); gradientEnergy (T zeroGradient): T = T_c and the gradient
-//  Cp*snGrad(T) + deltaCoeffs*(hs(p_b, T_b) - hs(p_b, T_c)), here 0
+//  Cp*snGrad(T) + deltaCoeffs*(he(T_b, patch) - he(T_b, faceCells)), where
+//  the second takes the cells' pressure (BasicThermo::he(T, cells)):
+//  deltaCoeffs*(hs(p_b, T_b) - hs(p_c, T_b)). That is zero unless the energy
+//  depends on p (the Boussinesq enthalpy's p/rho) and p_b differs from p_c,
+//  as on a wall that is not vertical.
 __global__ void kFluidHBoundary
 (
     const DMesh m, const FluidThermo th, const int* bTFixed, const double* pb,
-    const double* T, double* Tb, double* hb, double* hGradB
+    const double* T, double* Tb, double* hb, double* hGradB, const double* p
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -168,7 +172,7 @@ __global__ void kFluidHBoundary
         Tb[b] = Tc;
         hGradB[b] =
             fCp(th)*0.0
-          + m.bDelta[b]*(fHs(th, pb[b], Tb[b]) - fHs(th, pb[b], Tc));
+          + m.bDelta[b]*(fHs(th, pb[b], Tb[b]) - fHs(th, p[m.bCell[b]], Tb[b]));
     }
 }
 
