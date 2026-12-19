@@ -190,9 +190,13 @@ __global__ void kGradSca(const DMesh m, const double* p, const double* pb, doubl
 //  Gb = G0 + n (snGrad(U) - n.G0), G0 the cell's gradient (on symmetry
 //  patches its reflection average (G + R G R)/2, R = I - 2nn).  Every
 //  supported condition has snGrad = deltaCoeffs (Ub - U_P) with Ub fresh.
+//  reflect 0: the GS_SYMMETRY faces are slip conditions on walls or plain
+//  patches, where grad(U)'s patch field is the calculated one, not the
+//  symmetry constraint's, so G0 is the cell's gradient there too.
 __global__ void kGradUBoundary
 (
-    const DMesh m, const double* U, const double* Ub, const double* G, double* Gb
+    const DMesh m, const double* U, const double* Ub, const double* G, double* Gb,
+    const int reflect = 1
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -202,7 +206,7 @@ __global__ void kGradUBoundary
     for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
     double g0[9];
     for (int k = 0; k < 9; k++) g0[k] = G[9*c+k];
-    if (m.bUType[b] == GS_SYMMETRY)
+    if (reflect && m.bUType[b] == GS_SYMMETRY)
     {
         double R[9], RG[9];
         for (int i = 0; i < 3; i++)

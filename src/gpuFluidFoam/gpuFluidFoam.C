@@ -460,10 +460,13 @@ int main(int argc, char *argv[])
             refuse("patch " + fvp.name() + " of type " + ptype);
         }
         const word ut = U.boundaryField()[patchi].type();
-        if (ut != "noSlip" && ut != "fixedValue")
+        if (ut != "noSlip" && ut != "fixedValue" && ut != "slip")
         {
-            refuse("U " + ut + " on " + fvp.name() + " (noSlip or a constant fixedValue)");
+            refuse("U " + ut + " on " + fvp.name() + " (noSlip, slip or a constant fixedValue)");
         }
+        // slip: basicSymmetry's coefficients, as the core has them for
+        // symmetry, on a wall or a plain patch
+        const int uType = ut == "slip" ? GS_SYMMETRY : GS_FIXED_VALUE;
         const word pt = p_rgh.boundaryField()[patchi].type();
         if (pt != "fixedFluxPressure")
         {
@@ -554,7 +557,7 @@ int main(int argc, char *argv[])
         {
             const label b = b0 + i;
             bCell[b] = fvp.faceCells()[i];
-            bUType[b] = GS_FIXED_VALUE;
+            bUType[b] = uType;
             bPType[b] = GS_ZERO_GRADIENT;
             bTFixed[b] = tFixed;
             bMagSf[b] = fvp.magSf()[i];

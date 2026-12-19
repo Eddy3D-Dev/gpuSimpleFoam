@@ -563,7 +563,7 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 | Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy`, or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
 | Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
-| Boundaries | walls and patches: U `noSlip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
+| Boundaries | walls and patches: U `noSlip`, `slip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
 | Pressure solver | gpuAMG (the default for `Euler`) or AmgX (`gpuAMG no;` in `p_rgh`; the default for steady runs) |
 
 Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, other equations of
@@ -676,6 +676,27 @@ for p_rgh (both to 1e-13) ends 1.2e-9 from itself in p_rgh and its deltaT differ
 same digit. With the write times fixing the step, that pair of `foamRun` runs is 1e-11
 apart in p_rgh, and at a fixed `deltaT 0.08` over 40 steps p_rgh stays within 6e-11
 (the GPU against `foamRun`) and 2e-11 (`foamRun` against itself), neither growing.
+
+`slip` for U on walls and plain patches: `basicSymmetryFvPatchField`'s coefficients
+(the value and gradient coefficients `1 - |n|` and `-deltaCoeffs |n|` by component, so
+the three components' diagonals differ, also in `fvMatrix::relax`, `A()` and `H()`),
+`constrainHbyA` taking U's boundary value there (`slip` is not assignable), and the
+cell's gradient in `grad(U)`'s boundary value: on a wall the gradient field has a
+calculated patch, not the symmetry constraint's reflection. Fields at the last write
+relative to their range; the control is `Pr 0.71`:
+
+| Case | Slip on | U | p_rgh | T | Control |
+|---|---|---|---|---|---|
+| steady, laminar (`mu 0.05`), 50 iterations | every wall | 1.1e-13 | 4.7e-13 | 2.0e-13 | 2e-3 to 6e-3 |
+| the same | ceiling and side walls | 1.0e-13 | 4.5e-13 | 1.9e-13 | 2e-3 to 5e-3 |
+| steady, `kEpsilon` with wall functions, 50 iterations | ceiling and side walls | 3.0e-12 | 7.0e-12 | 4.2e-12 | 2e-3 to 1e-2 |
+| transient `Euler`, `kEpsilon`, 20 steps | ceiling and side walls | 1.2e-12 | 1.5e-12 | 2.2e-12 | 2e-5 to 2e-3 |
+| transient `Euler`, laminar, the box sheared (top moved by (2, 0, 1), ceiling tilted 1 in 10), 20 steps | every wall | 2.2e-12 | 1.7e-12 | 9.4e-13 | 5e-3 to 8e-3 |
+| the same, `backward` | every wall | 1.5e-12 | 1.9e-12 | 5.2e-13 | 5e-3 to 9e-3 |
+
+On the sheared box the walls' normals have two or three components, so the coefficients
+differ by component in value, not only in which are zero; k and epsilon in the RAS rows
+agree within 1.6e-11. The initial residuals of Ux, Uy and p_rgh agree to 11-14 digits.
 
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.

@@ -372,7 +372,8 @@ __global__ void kFluidPFaces
     ghGradRhof[f] = gg;
 }
 
-//- Boundary faces: phiHbyA (constrainHbyA: U on fixed-value U patches),
+//- Boundary faces: phiHbyA (constrainHbyA: U where it is not assignable,
+//  which is on fixed-value and on slip faces),
 //  ghGradRhof, rhorAUf (rho_b*rAU_c), and constrainPressure's fixedFluxPressure
 //  gradient snGrad(p_rgh) = (phiHbyA - rho_b (Sf & U_b))/(|Sf| rhorAUf);
 //  the p_rgh Laplacian's boundary coefficients for that fixed gradient
@@ -387,7 +388,8 @@ __global__ void kFluidPBFaces
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
     const int c = m.bCell[b];
-    const double* hu = m.bUType[b] == GS_FIXED_VALUE ? Ub + 3*b : HbyA + 3*c;
+    const int ut = m.bUType[b];
+    const double* hu = (ut == GS_FIXED_VALUE || ut == GS_SYMMETRY) ? Ub + 3*b : HbyA + 3*c;
     const double* sf = m.bSf + 3*b;
     const double sH = sf[0]*hu[0] + sf[1]*hu[1] + sf[2]*hu[2];
     const double sn = m.bDelta[b]*(rhob[b] - rho[c]);
