@@ -8,9 +8,9 @@
   them), then every time step's phase-fraction transport runs on the GPU in
   libgpuSimple, and the fields come back to be written by OpenFOAM.
 
-  First milestone: the phase fraction alone in a given flow (PIMPLE flow
-  no): explicit MULES with Gauss interfaceCompression vanLeer, Euler, fixed
-  time steps.  Anything else is refused by name at start-up.
+  So far: the phase fraction alone in a given flow (PIMPLE flow no):
+  explicit or semi-implicit (MULESCorr) MULES with Gauss
+  interfaceCompression vanLeer, Euler, fixed time steps.  Anything else is refused by name at start-up.
 
   This file is part of gpuSimpleFoam, GPL-3.0-or-later, like OpenFOAM.
 \*---------------------------------------------------------------------------*/
@@ -223,10 +223,11 @@ int main(int argc, char *argv[])
         {
             refuse(sub + " " + entryText(ac, sub) + " (1, for now)");
         }
-        if (ac.lookupOrDefault<Switch>("MULESCorr", false))
-        {
-            refuse("MULESCorr yes (the semi-implicit MULES comes next; MULESCorr no, for now)");
-        }
+        vc.MULESCorr = ac.lookupOrDefault<Switch>("MULESCorr", false) ? 1 : 0;
+        vc.solveTol = ac.lookupOrDefault<scalar>("tolerance", 1e-6);
+        vc.solveRelTol = ac.lookupOrDefault<scalar>("relTol", 0);
+        vc.solveMaxIter = ac.lookupOrDefault<label>("maxIter", 1000);
+        vc.solveMinIter = ac.lookupOrDefault<label>("minIter", 0);
         if (ac.lookupOrDefault<Switch>("alphaApplyPrevCorr", false))
         {
             refuse("alphaApplyPrevCorr yes");
@@ -386,7 +387,7 @@ int main(int argc, char *argv[])
 
     Info<< gsName << ": " << nC << " cells, " << alpha1.name()
         << ", Gauss interfaceCompression vanLeer " << cAlpha
-        << ", explicit MULES (nAlphaCorr " << vc.nAlphaCorr << ", nIter " << vc.nIter
+        << (vc.MULESCorr ? ", semi-implicit MULES (MULESCorr, nAlphaCorr " : ", explicit MULES (nAlphaCorr ") << vc.nAlphaCorr << ", nIter " << vc.nIter
         << ", tolerance " << vc.tol << "), the flow fixed (PIMPLE flow no)" << nl << endl;
 
     gsSolver gs = gsCreate(&gm, &ctl);
@@ -446,6 +447,11 @@ int main(int argc, char *argv[])
         if (gsVoFAlphaStep(vof, runTime.deltaTValue(), &rep))
         {
             FatalErrorInFunction << "GPU time step failed: " << gsLastError() << exit(FatalError);
+        }
+        if (vc.MULESCorr)
+        {
+            Info<< "GPU Jacobi:  Solving for " << alpha1.name() << ", Initial residual = " << rep.solveInitial
+                << ", Final residual = " << rep.solveFinal << ", No Iterations " << rep.solveIters << nl;
         }
         Info<< "Phase-1 volume fraction = " << rep.volume/gSum(mesh.V())
             << "  Min(" << alpha1.name() << ") = " << rep.alphaMin

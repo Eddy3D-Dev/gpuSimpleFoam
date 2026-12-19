@@ -629,17 +629,19 @@ the mixture), then each time step's work runs in libgpuSimple, and OpenFOAM
 writes the fields. Anything outside the list below is refused at start-up, by
 name.
 
-This first milestone moves the phase fraction through a given flow
-(`PIMPLE { flow no; }`): the flux of `Gauss interfaceCompression vanLeer cAlpha`,
-the explicit MULES limiter and update, and after each alpha corrector the
-interface normal flux, all in OpenFOAM's order. Every sum over a cell's faces
+So far it moves the phase fraction through a given flow (`PIMPLE { flow no; }`):
+the flux of `Gauss interfaceCompression vanLeer cAlpha`, the MULES limiter,
+explicit or semi-implicit (`MULESCorr yes`: an implicit upwind predictor solved
+on the GPU, then `MULES::correct` of the high-order flux's difference, the
+second and later correctors under-relaxed by half), and after each alpha
+corrector the interface normal flux, all in OpenFOAM's order. Every sum over a cell's faces
 runs in OpenFOAM's face order.
 
 | | Supported |
 |---|---|
 | Solver | `incompressibleVoF`, `PIMPLE { flow no; }` |
 | Time | `Euler`, a fixed `deltaT` |
-| alpha | `div(phi,alpha) Gauss interfaceCompression vanLeer <cAlpha>`; `MULESCorr no`; `nCorrectors` (nAlphaCorr) any; `nSubCycles 1`; MULES `nIter` and `tolerance` (or `nLimiterIter`, `MULEStolerance`); `gradSchemes` `Gauss linear` |
+| alpha | `div(phi,alpha) Gauss interfaceCompression vanLeer <cAlpha>`; `MULESCorr` yes or no (the predictor's solve: Jacobi on the GPU to the solver entry's `tolerance`, `relTol`, `maxIter`, `minIter`, whatever its `solver`); no `alphaApplyPrevCorr`; `nCorrectors` (nAlphaCorr) any; `nSubCycles 1`; MULES `nIter` and `tolerance` (or `nLimiterIter`, `MULEStolerance`); `gradSchemes` `Gauss linear` |
 | alpha boundaries | `zeroGradient`, `inletOutlet`, `fixedValue`; `empty` patches; no coupled or wedge patches; no contact angle |
 
 ```sh
@@ -657,11 +659,25 @@ Max |gpu - foamRun| relative to each field's range at the last step:
 | 1 | 10, 1e-2 (the tutorial's) | 3.7e-15 | 3.3e-15 |
 | 2 | 10, 1e-2 | 4.1e-15 | 4.2e-15 |
 
-With the tolerance, the limiter stops after the same number of iterations as
-`foamRun` (2 to 5 per step). As a control, `cAlpha` 0.9 in place of 1 moves the
-fields by 2e-2 to 5e-2.
+With the tolerance the limiter stopped after 2 to 5 iterations per step; foamRun
+does not print its count, but a different stop would show far above 1e-15. As a
+control, `cAlpha` 0.9 in place of 1 moves the fields by 2e-2 to 5e-2.
 
-Next: semi-implicit MULES (`MULESCorr yes`), then the coupled flow (mixture
+Semi-implicit (`MULESCorr yes`), the alpha solve's `tolerance` 1e-14 in both:
+
+| nAlphaCorr | MULES nIter, tolerance | alpha.water | alphaPhi.water |
+|---|---|---|---|
+| 1 | 3, 0 | 8.7e-12 | 6.1e-12 |
+| 2 | 3, 0 | 8.6e-12 | 9.0e-12 |
+| 2 | 10, 1e-2 | 8.4e-12 | 8.8e-12 |
+
+The predictor's initial residuals agree to 12-13 digits; what is left comes from
+the two linear solvers (foamRun's symGaussSeidel, the GPU's Jacobi) stopping at
+different points below 1e-14. At the tutorial's own `tolerance` 1e-8 they stop
+further apart, and the fields end 7e-6 of range apart after 20 steps. The
+control (`cAlpha` 0.9) moves them by 2e-2 to 4e-2.
+
+Next: the coupled flow (mixture
 density and viscosity, surface tension, `p_rgh` with the two-phase buoyancy
 flux), then adjustable time steps with `maxAlphaCo`, and sub-cycles.
 

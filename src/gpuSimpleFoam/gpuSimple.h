@@ -599,7 +599,10 @@ typedef struct
     int nIter;            /* MULES limiter iterations */
     double tol;           /* MULES tolerance (0: all nIter) */
     int nAlphaCorr;       /* alpha correctors */
-    int MULESCorr;        /* semi-implicit MULES (not yet) */
+    int MULESCorr;        /* semi-implicit MULES: an implicit upwind
+                             predictor, then MULES::correct */
+    double solveTol, solveRelTol;   /* the predictor's linear solve */
+    int solveMaxIter, solveMinIter;
 } gsVoFControls;
 
 typedef struct
@@ -607,6 +610,8 @@ typedef struct
     double volume;        /* sum(alpha V) */
     double alphaMin, alphaMax;
     int limiterIters;     /* summed over the correctors */
+    double solveInitial, solveFinal;   /* MULESCorr: the predictor's solve */
+    int solveIters;
 } gsVoFReport;
 
 typedef struct gsVoFImpl* gsVoF;
@@ -626,7 +631,8 @@ GS_API gsVoF gsVoFCreate
 GS_API int gsVoFSetPhi(gsVoF v, const double* phi);
 
 /* twoPhaseSolver::alphaSolve for one Euler time step of length dt:
-   explicit MULES, nAlphaCorr correctors, each followed by the interface's
+   explicit MULES, or (MULESCorr) the implicit upwind predictor and
+   MULES::correct; nAlphaCorr correctors, each followed by the interface's
    nHatf */
 GS_API int gsVoFAlphaStep(gsVoF v, double dt, gsVoFReport* report);
 
