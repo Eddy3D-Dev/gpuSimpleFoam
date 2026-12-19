@@ -518,8 +518,9 @@ int gsFluidAdvance
             f.hLower, f.hUpper, f.hE, f.hIc, f.hBc, f.h, f.K, f.Kb, f.rho, s.U,
             f.c.g[0], f.c.g[1], f.c.g[2], s.offC, f.hDiag, f.hRowSum, f.hRhs
         );
-        if (tr)
+        if (tr || f.c.internalE)
         {
+            // steady, internal energy: the pressure work alone
             kFluidDdtH<<<blocks(m.nC), TPB>>>
             (
                 m, rDeltaT, f.rho, f.rho0, f.h0, f.K, f.K0, f.c.internalE,

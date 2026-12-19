@@ -731,6 +731,20 @@ has fallen to 1e-6). A density that also depends on pressure (transient `perfect
 `psi*correction(fvm::ddt(p_rgh))`, `thermo.correctRho`, and `dpdt` in the enthalpy
 equation) is still refused.
 
+Steady runs with internal energy (`eConst`, `sensibleInternalEnergy`): the pressure
+work `fvc::div(phi, p/rho)` of `fluid::thermophysicalPredictor` is in the steady
+equation too; it was only in the transient one, which left a steady `eConst` run 2e-5 of
+range from `foamRun` after two iterations and up to 3e-3 after 50.
+`hotRoomBoussinesqSteady` with `eConst` (`Cv 712`), tolerances 1e-13, 50 iterations:
+
+| Case | U | p_rgh | T | Control (`Pr 0.71`) |
+|---|---|---|---|---|
+| laminar (`mu 0.05`) | 8.9e-14 | 6.5e-13 | 2.4e-13 | 2e-3 to 5e-3 |
+| laminar, the sheared box | 1.3e-13 | 6.9e-13 | 1.9e-13 | 3e-3 to 8e-3 |
+| `kEpsilon` as shipped | 3.2e-12 | 7.6e-12 | 4.2e-12 | 3e-3 to 1e-2 |
+
+(k and epsilon within 1.7e-11; the initial residuals of e and p_rgh to 11-14 digits.)
+
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
 

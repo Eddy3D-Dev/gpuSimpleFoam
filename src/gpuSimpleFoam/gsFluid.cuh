@@ -587,7 +587,8 @@ __global__ void kFluidDdtU
 
 //- The energy equation's time terms, added to the assembled matrix:
 //  fvm::ddt(rho, he), fvc::ddt(rho, K), and for internal energy the
-//  pressure work fvc::div(phi, p/rho) (Gauss linear)
+//  pressure work fvc::div(phi, p/rho) (Gauss linear). rDeltaT 0 (a steady
+//  run): the pressure work alone, which the steady equation has too.
 __global__ void kFluidDdtH
 (
     const DMesh m, const double rDeltaT, const double* rho, const double* rho0,
@@ -602,10 +603,16 @@ __global__ void kFluidDdtH
     if (c >= m.nC) return;
     const double V = m.V[c];
     const bool bdf = dc.cT00 != 0;
+    double S;
+    if (!(rDeltaT > 0))
+    {
+        S = 0;
+    }
+    else
+    {
     const double a = bdf ? (dc.cT*rDeltaT)*rho[c]*V : rDeltaT*rho[c]*V;
     diag[c] += a;
     rowSum[c] += a;
-    double S;
     if (bdf)
     {
         // backward: fvm::ddt(rho, he)'s source, then fvc::ddt(rho, K)
@@ -616,6 +623,7 @@ __global__ void kFluidDdtH
     {
         S = rDeltaT*rho0[c]*h0[c]*V;
         S -= V*(rDeltaT*(rho[c]*K[c] - rho0[c]*K0[c]));
+    }
     }
     if (work)
     {
