@@ -644,7 +644,8 @@ int main(int argc, char *argv[])
         ctl.pResetup = sp.lookupOrDefault<Switch>("amgxResetup", false);
         ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
         ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
-        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", false);
+        // gpuAMG by default for transient runs, AmgX for steady ones
+        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", transient);
         ctl.pAmgxConfig = nullptr;
     }
     if (ras)
