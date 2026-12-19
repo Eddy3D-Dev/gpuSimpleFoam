@@ -194,8 +194,11 @@ string solverText(const dictionary& d)
     return s;
 }
 
-//- div(phi,U) or div(-phi,Ua): [bounded] Gauss upwind | linear |
-//  linearUpwind grad(<field>)
+//- div(phi,U) or div(-phi,Ua): bounded Gauss upwind | linear |
+//  linearUpwind grad(<field>).  Without `bounded` the first iterations agree
+//  with adjointShapeOptimisationFoam like the others, then the two drift
+//  apart (1e-6 of range by iteration 27 on the laminar pitzDaily), so it is
+//  refused until that is understood.
 void convectionScheme
 (
     const dictionary& divSchemes, const word& key, const word& field, int& convection, int& bounded
@@ -213,14 +216,14 @@ void convectionScheme
         bounded = 1;
         text = text.substr(8);
     }
-    if (text == "Gauss upwind") convection = GS_UPWIND;
-    else if (text == "Gauss linear") convection = GS_LINEAR;
-    else if (text == "Gauss linearUpwind grad(" + field + ")") convection = GS_LINEAR_UPWIND;
+    if (bounded && text == "Gauss upwind") convection = GS_UPWIND;
+    else if (bounded && text == "Gauss linear") convection = GS_LINEAR;
+    else if (bounded && text == "Gauss linearUpwind grad(" + field + ")") convection = GS_LINEAR_UPWIND;
     else
     {
         refuse
         (
-            key + " " + all + " ([bounded] Gauss upwind, linear or linearUpwind grad("
+            key + " " + all + " (bounded Gauss upwind, linear or linearUpwind grad("
           + field + "))"
         );
     }
