@@ -489,16 +489,18 @@ these limits (the run stops and says which, otherwise):
 | `PIMPLE` | `nOuterCorrectors 1`, `nCorrectors`, `momentumPredictor`, `nNonOrthogonalCorrectors`, `pRefCell`/`pRefPoint`/`pRefValue` |
 | Time step | fixed, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT`, `deltaTFactor` |
 | Boundary values that change with time | `uniformFixedValue`, `timeVaryingMappedFixedValue`, `codedFixedValue` on U and p: evaluated on the host at each step's time and uploaded |
-| Restart | from any written time; with `backward`, `U_0` and `phi_0` are written and read as foamRun does |
-| Turbulence | laminar |
-| Relaxation | none on the final iteration (`UFinal`, `pFinal` absent or 1) |
+| Restart | from any written time; with `backward`, `U_0`, `phi_0` (and `k_0`, `epsilon_0`/`omega_0`) are written and read as foamRun does |
+| Turbulence | laminar; RAS `kEpsilon`, `realizableKE`, `kOmegaSST` with gpuSimpleFoam's wall functions; `div(phi,k)` and `div(phi,epsilon\|omega)` `Gauss upwind` or `Gauss limitedLinear`, bounded or not |
+| Relaxation | none on the final iteration (`UFinal`, `pFinal`, `kFinal`, `epsilonFinal`/`omegaFinal` absent or 1) |
 | Everything else | as gpuSimpleFoam's support matrix |
 
 The step is OpenFOAM's: the momentum matrix with `fvm::ddt(U)` (diagonal V/dt, source V/dt U old),
 the predictor when asked (with `UFinal`'s tolerances), then `nCorrectors` pressure correctors, each
 from the current U, with `phiHbyA += interpolate(rAU) ddtCorr(U, phi)` (the flux-normalised
 coupling coefficient of `ddtScheme::fvcDdtPhiCoeff`, zero on non-coupled patches). The last
-corrector solves with `pFinal`'s tolerances. With `backward` the matrix and `ddtCorr` take
+corrector solves with `pFinal`'s tolerances. The turbulence model is corrected once per step after
+the correctors (OpenFOAM's momentum-transport corrector on the final outer iteration), with the
+same ddt in the k and epsilon/omega equations and the `kFinal`, `epsilonFinal` settings. With `backward` the matrix and `ddtCorr` take
 OpenFOAM's variable-step coefficients from the last two step lengths, and the first step (one
 old time level) is Euler's, as in OpenFOAM. The Courant number is computed on the GPU from the
 current flux each step, and the time step is set from it exactly as foamRun sets it.
@@ -514,17 +516,27 @@ Checked against `foamRun` on the same meshes, fields written at 15 digits (RTX 4
 | the same, `backward`, `adjustTimeStep yes`, `maxCo 0.5`, to 0.02 s | 1098 (the same steps as foamRun) | 1e-13 | 1.6e-11, 6.1e-11, 9.6e-12 |
 | `pitzDailyPulse` as shipped (coded `uniformFixedValue` inlet pulse, Euler, `maxCo 5`), to 0.1 s | 33 (the same as foamRun) | 1e-13 | 1.7e-10, 3.4e-11, 1.4e-10 |
 | the same, with outlet p `uniformFixedValue` table 0 to 0.05 | 33 | 1e-13 | 1.7e-10, 3.4e-11, 1.4e-10 |
+| `incompressibleFluid/pitzDaily` as shipped (`kEpsilon`, Euler, `maxCo 5`), to 0.01 s | 68 (the same as foamRun) | 1e-13 | U 1.6e-11, p 1.6e-11, phi 4.2e-12; k 7.0e-11, epsilon 8.4e-11, nut 3.8e-10 |
+| the same with `kOmegaSST` | 68 | 1e-13 | U 8.1e-10, p 2.9e-10, phi 7.8e-11; k 5.8e-11, omega 1.6e-10, nut 3.7e-10 |
+| the same with `kEpsilon` and `backward`, `maxIter 20000` | 68 | 1e-13 | U 2.5e-10, p 1.2e-10, phi 5.1e-11; k 5.6e-10, epsilon 8.8e-10, nut 2.3e-9 |
+| that run restarted at 0.005 s from foamRun's files (`U_0`, `phi_0`, `k_0`, `epsilon_0`) | 28 | 1e-13 | U 1.5e-11, p 2.3e-11, phi 3.1e-12; k 3.9e-11, epsilon 4.9e-11, nut 5.2e-10 |
 | restart at 0.002 s from foamRun's files (`U_0`, `phi_0`), `backward` | 100 | 1e-13 | 1.4e-11, 7.9e-11, 1.1e-11 |
 
 A `backward` run restarted from its own written time matches the uninterrupted run to 1.3e-13;
 without `U_0` the first step falls back to Euler and the result moves by 1e-4 of range.
+
+The GPU's U, k and epsilon solves are Jacobi sweeps, which need more sweeps than foamRun's
+Gauss-Seidel when the Courant number is high: on the `backward` run above, the step that overshot
+to Co 9 took up to 4493 sweeps to reach 1e-13, and with the default `maxIter` (1000) the run moved
+by 1e-3 of range. At ordinary tolerances this does not arise; with tight ones, raise `maxIter`.
+`realizableKE` is accepted with the same code path but was not run transient.
 
 A time-varying p value is applied where OpenFOAM applies it: after the momentum predictor (when the
 pressure equation is built), so the predictor's grad(p) sees the previous step's boundary value, as
 in foamRun. Applying it a step early moved the result by 5e-3 of range.
 
 The differences fall with the solver tolerances: what is left is the linear solves, not the
-discretisation. Next: the RAS models.
+discretisation.
 
 ## solver gpuAMG for any OpenFOAM solver
 

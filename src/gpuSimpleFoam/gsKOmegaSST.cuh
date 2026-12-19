@@ -356,7 +356,9 @@ __global__ void kSCells
     const DMesh m, const gsControls ctl, const int mode, const double alpha,
     const double* phi, const double* phiB, const double* x,
     const double* k, const double* eps, const double* Gk,
-    const double* rC1, const double* rMagS, SCoeffs sc, const SSTFields sst
+    const double* rC1, const double* rMagS, SCoeffs sc, const SSTFields sst,
+    const int bounded = 1, const double rDeltaT = 0, const double* x0 = nullptr,
+    const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* x00 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -390,9 +392,16 @@ __global__ void kSCells
         bcS += sc.bc[b];
         netPhi += phiB[b];
     }
-    D0 -= netPhi;   // bounded Gauss
+    if (bounded) D0 -= netPhi;   // bounded Gauss
 
     const double V = m.V[c];
+    // fvm::ddt (Euler or backward), as for U
+    if (rDeltaT > 0)
+    {
+        const double a = rDeltaT*V;
+        D0 += cT*a;
+        S += a*(cT0*x0[c] - (cT00 != 0 ? cT00*x00[c] : 0.0));
+    }
     const double divU = netPhi/V;
     const double kc = k[c], ec = eps[c];
     if (mode == 2)
