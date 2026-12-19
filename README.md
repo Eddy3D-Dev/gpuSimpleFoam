@@ -476,6 +476,40 @@ coupledSimpleFoam (current `main` plus this change) on 8 CPU ranks and its AmgX 
 - All three runs shared the machine with an unrelated 8-rank job, so the times compare with
   each other only roughly.
 
+## gpuPimpleFoam: transient (experimental)
+
+`gpuPimpleFoam` is the same front end and library, built for transient cases: OpenFOAM 14's
+`incompressibleFluid` with one outer corrector (PISO), every step on the GPU. A case that runs
+with `foamRun -solver incompressibleFluid` runs unchanged with `gpuPimpleFoam` in its place, within
+these limits (the run stops and says which, otherwise):
+
+| | Supported so far |
+| --- | --- |
+| `ddt(U)` | `Euler` |
+| `PIMPLE` | `nOuterCorrectors 1`, `nCorrectors`, `momentumPredictor`, `nNonOrthogonalCorrectors`, `pRefCell`/`pRefPoint`/`pRefValue` |
+| Time step | fixed (`adjustTimeStep no`) |
+| Turbulence | laminar |
+| Relaxation | none on the final iteration (`UFinal`, `pFinal` absent or 1) |
+| Everything else | as gpuSimpleFoam's support matrix |
+
+The step is OpenFOAM's: the momentum matrix with `fvm::ddt(U)` (diagonal V/dt, source V/dt U old),
+the predictor when asked (with `UFinal`'s tolerances), then `nCorrectors` pressure correctors, each
+from the current U, with `phiHbyA += interpolate(rAU) ddtCorr(U, phi)` (the flux-normalised
+coupling coefficient of `ddtScheme::fvcDdtPhiCoeff`, zero on non-coupled patches). The last
+corrector solves with `pFinal`'s tolerances.
+
+Checked against `foamRun` on the same meshes, fields written at 15 digits (RTX 4000 Ada, Linux):
+
+| Case | Steps | Solver tolerances | Largest difference / range (U, p, phi) |
+| --- | --- | --- | --- |
+| `incompressibleFluid/cavity`, laminar, linear, 64x64, dt 1 ms | 200 | 1e-10 | 4.1e-10, 2.7e-10, 2.0e-10 |
+| `incompressibleFluid/pitzDaily`, laminar (nu 1e-3), linearUpwind, dt 20 us | 200 | 1e-10 | 1.8e-8, 2.6e-8, 7.7e-9 |
+| the same | 200 | 1e-13 | 2.3e-11, 4.8e-11, 1.1e-11 |
+
+The differences fall with the solver tolerances: what is left is the linear solves, not the
+discretisation. Next: `backward`, an adjustable time step, time-varying boundary values and the
+RAS models.
+
 ## solver gpuAMG for any OpenFOAM solver
 
 `libgpuAMGSolvers` makes gpuAMG an OpenFOAM linear solver. Any solver can then solve its
