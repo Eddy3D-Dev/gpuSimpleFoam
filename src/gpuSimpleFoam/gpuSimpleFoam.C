@@ -496,6 +496,16 @@ void solveRegion
     fluidFlowResult* flowOnly
 )
 {
+#ifdef GS_PIMPLE
+    // gpuPimpleFoam: the same front end, transient (Euler, PISO)
+    const bool transient = true;
+    if (mr.active)
+    {
+        refuse("a foamMultiRun case (gpuPimpleFoam solves one fluid region)");
+    }
+#else
+    const bool transient = false;
+#endif
 
     // The momentum transport model constructs OpenFOAM's fvConstraints from
     // system/fvConstraints. foamRun gets the constraint types from the solver
@@ -657,10 +667,17 @@ void solveRegion
                 "ddt(U) " + s + ": a foamMultiRun case is solved for its steady state"
             );
         }
+#ifdef GS_PIMPLE
+        else if (s != "Euler")
+        {
+            refuse("ddt scheme '" + s + "' (gpuPimpleFoam: Euler only, so far)");
+        }
+#else
         else if (s != "steadyState")
         {
-            refuse("ddt scheme '" + s + "' (steady only)");
+            refuse("ddt scheme '" + s + "' (steady only; gpuPimpleFoam solves transient cases)");
         }
+#endif
     }
     double gradULimit = 0;
     {
@@ -1132,14 +1149,53 @@ void solveRegion
     const dictionary emptyDict;
     const dictionary& coupledDict =
         mesh.solution().found("COUPLED") ? mesh.solution().subDict("COUPLED") : emptyDict;
+    if (transient && coupledMode)
+    {
+        refuse("a COUPLED dictionary (gpuPimpleFoam solves segregated PISO)");
+    }
     const dictionary& simple =
-        !coupledMode || mesh.solution().found("SIMPLE")
+        transient ? mesh.solution().subDict("PIMPLE")
+      : !coupledMode || mesh.solution().found("SIMPLE")
       ? mesh.solution().subDict("SIMPLE") : emptyDict;
+    gsTransientControls tcs;
+    std::memset(&tcs, 0, sizeof(tcs));
+    if (transient)
+    {
+        const label nOuter = simple.lookupOrDefault<label>("nOuterCorrectors", 1);
+        if (nOuter != 1)
+        {
+            refuse("PIMPLE nOuterCorrectors " + Foam::name(nOuter) + " (one outer corrector, PISO)");
+        }
+        if (simple.lookupOrDefault<Switch>("consistent", false))
+        {
+            refuse("PIMPLE consistent yes");
+        }
+        if (runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false))
+        {
+            refuse("adjustTimeStep yes (gpuPimpleFoam runs fixed time steps, so far)");
+        }
+        tcs.nCorr = simple.lookupOrDefault<label>("nCorrectors", 1);
+        tcs.momentumPredictor = simple.lookupOrDefault<Switch>("momentumPredictor", true) ? 1 : 0;
+        static const char* known[] =
+        {
+            "nOuterCorrectors", "nCorrectors", "nNonOrthogonalCorrectors", "momentumPredictor",
+            "consistent", "pRefCell", "pRefPoint", "pRefValue"
+        };
+        forAllConstIter(dictionary, simple, iter)
+        {
+            bool found = false;
+            for (const char* k : known) found = found || iter().keyword() == k;
+            if (!found)
+            {
+                notice("unread", "PIMPLE." + iter().keyword());
+            }
+        }
+    }
     if (!coupledMode && simple.lookupOrDefault<Switch>("consistent", false))
     {
         refuse("SIMPLE consistent yes (SIMPLEC)");
     }
-    if (!coupledMode)
+    if (!coupledMode && !transient)
     {
         const label nCorr = simple.lookupOrDefault<label>("nCorrectors", 1);
         if (nCorr != 1)
@@ -1153,7 +1209,7 @@ void solveRegion
             );
         }
     }
-    if (!coupledMode && !simple.lookupOrDefault<Switch>("momentumPredictor", true))
+    if (!coupledMode && !transient && !simple.lookupOrDefault<Switch>("momentumPredictor", true))
     {
         notice
         (
@@ -1162,7 +1218,7 @@ void solveRegion
             " predictor. The converged solution is the same; the iterations to it differ."
         );
     }
-    if (!coupledMode)
+    if (!coupledMode && !transient)
     {
         // Every SIMPLE entry gpuSimpleFoam reads; anything else is unread
         // (a typo, or a control foamRun has and this solver doesn't)
@@ -1188,6 +1244,27 @@ void solveRegion
     ctl.alphaP =
         !coupledMode && mesh.solution().relaxField("p")
       ? mesh.solution().fieldRelaxationFactor("p") : 0;
+    if (transient)
+    {
+        // One outer corrector: every solve is the final iteration's, which
+        // OpenFOAM relaxes with the UFinal and pFinal factors
+        const scalar aU =
+            mesh.solution().relaxEquation("UFinal")
+          ? mesh.solution().equationRelaxationFactor("UFinal") : 1;
+        const scalar aP =
+            mesh.solution().relaxField("pFinal")
+          ? mesh.solution().fieldRelaxationFactor("pFinal") : 1;
+        if (aU != 1 || aP != 1)
+        {
+            refuse("relaxation of the final iteration (UFinal and pFinal must be 1 or absent)");
+        }
+        ctl.alphaU = 0;
+        ctl.alphaP = 0;
+        if (ctl.turbulence)
+        {
+            refuse("a turbulence model (gpuPimpleFoam is laminar, so far)");
+        }
+    }
     ctl.pRefCell = -1;
     ctl.pRefValue = 0;
     if (!coupledMode)
@@ -1251,7 +1328,7 @@ void solveRegion
 
     if (!coupledMode)
     {
-        const dictionary& sU = mesh.solution().solverDict("U");
+        const dictionary& sU = mesh.solution().solverDict(transient ? "UFinal" : "U");
         ctl.UTolerance = sU.lookupOrDefault<scalar>("tolerance", 1e-6);
         ctl.URelTol = sU.lookupOrDefault<scalar>("relTol", 0);
         ctl.UMaxIter = sU.lookupOrDefault<label>("maxIter", 1000);
@@ -1264,6 +1341,13 @@ void solveRegion
         ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
         ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
         ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", false);
+        if (transient)
+        {
+            const dictionary& spf = mesh.solution().solverDict("pFinal");
+            tcs.pTolFinal = spf.lookupOrDefault<scalar>("tolerance", ctl.pTolerance);
+            tcs.pRelTolFinal = spf.lookupOrDefault<scalar>("relTol", 0);
+            tcs.pMaxIterFinal = spf.lookupOrDefault<label>("maxIter", ctl.pMaxIter);
+        }
     }
     {
         if (ctl.turbulence)
@@ -2980,6 +3064,96 @@ void solveRegion
             flowOnly->alphaEff.reset(new volScalarField(alpha));
         }
         runTime.functionObjects().end();
+        gsDestroy(gs);
+        return;
+    }
+
+    // ----------------------------------------------------- transient loop
+    if (transient)
+    {
+        if (gsTransientInit(gs, &tcs))
+        {
+            FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+        Info<< "\nStarting time loop\n" << endl;
+        const char* cmptT[3] = {"Ux", "Uy", "Uz"};
+        const word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
+        const auto tStartT = std::chrono::steady_clock::now();
+        label steps = 0;
+        runTime.functionObjects().start();
+        while (runTime.run())
+        {
+            runTime++;
+            steps++;
+            Info<< "Time = " << runTime.userTimeName() << nl << endl;
+
+            gsReport rep;
+            if (gsStep(gs, runTime.deltaTValue(), &rep))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            if (tcs.momentumPredictor)
+            {
+                Residuals<vector>::append
+                (
+                    mesh,
+                    SolverPerformance<vector>
+                    (
+                        "GPUJacobi", "U",
+                        vector(rep.UInitial[0], rep.UInitial[1], rep.UInitial[2]),
+                        vector(rep.UFinal[0], rep.UFinal[1], rep.UFinal[2]),
+                        Vector<label>(rep.UIters[0], rep.UIters[1], rep.UIters[2])
+                    )
+                );
+                for (int k = 0; k < 3; k++)
+                {
+                    Info<< "GPUJacobi:  Solving for " << cmptT[k]
+                        << ", Initial residual = " << rep.UInitial[k]
+                        << ", Final residual = " << rep.UFinal[k]
+                        << ", No Iterations " << rep.UIters[k] << endl;
+                }
+            }
+            Residuals<scalar>::append
+            (
+                mesh,
+                SolverPerformance<scalar>(pName, "p", rep.pInitial, rep.pFinal, rep.pIters)
+            );
+            Info<< pName << ":  Solving for p (" << tcs.nCorr << " correctors), Initial residual = "
+                << rep.pInitial << ", Final residual = " << rep.pFinal
+                << ", No Iterations " << rep.pIters << endl;
+            Info<< "time step continuity errors : sum local = " << rep.contLocal
+                << ", global = " << rep.contGlobal << endl;
+            const double wall =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - tStartT).count();
+            Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
+                << "  ClockTime = " << runTime.elapsedClockTime() << " s"
+                << "  LoopTime = " << wall << " s" << nl << endl;
+
+            const bool last = !runTime.running();
+            if
+            (
+                last
+             || runTime.writeTime()
+             || functionObjectsReadFields(runTime)
+             || (!runTime.functionObjects().empty() && caseFilesModified(runTime))
+            )
+            {
+                unpack();
+            }
+            if (last)
+            {
+                runTime.writeNow();
+            }
+            else if (runTime.writeTime())
+            {
+                runTime.write();
+            }
+        }
+        if (steps == 0)
+        {
+            unpack();
+            runTime.writeNow();
+        }
         gsDestroy(gs);
         return;
     }

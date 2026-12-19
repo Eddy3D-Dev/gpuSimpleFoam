@@ -233,6 +233,26 @@ GS_API int gsSetFields
 /* One SIMPLE iteration */
 GS_API int gsIterate(gsSolver s, gsReport* report);
 
+/* ---- transient: Euler time steps with PISO (gpuPimpleFoam) ----
+   OpenFOAM 14's incompressibleFluid with one outer corrector: the momentum
+   matrix with fvm::ddt (Euler), the predictor when asked, then nCorr pressure
+   correctors, each from the current U with phiHbyA += interpolate(rAU)
+   ddtCorr(U, phi) (the flux-normalised coupling coefficient, zero on every
+   non-coupled patch).  The last corrector solves with the pFinal tolerances,
+   the predictor with UFinal's.  Laminar only for now. */
+typedef struct
+{
+    int nCorr;                 /* PIMPLE.nCorrectors */
+    int momentumPredictor;     /* PIMPLE.momentumPredictor */
+    double pTolFinal, pRelTolFinal;
+    int pMaxIterFinal;
+} gsTransientControls;
+
+GS_API int gsTransientInit(gsSolver s, const gsTransientControls* ctrl);
+
+/* One time step of length dt; the fields at the start are the old time's. */
+GS_API int gsStep(gsSolver s, double dt, gsReport* report);
+
 GS_API int gsGetFields(gsSolver s, double* U, double* p, double* phi);
 
 /* kEpsilon fields: cells (nCells) and boundary faces (nBoundaryFaces) of

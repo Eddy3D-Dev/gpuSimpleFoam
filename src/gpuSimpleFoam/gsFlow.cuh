@@ -417,7 +417,7 @@ __global__ void kUBFaces
 __global__ void kUCells
 (
     const DMesh m, const gsControls ctl, const double* phi, const double* phiB,
-    const double* U, UCoeffs u
+    const double* U, UCoeffs u, const double rDeltaT = 0, const double* U0 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -486,6 +486,14 @@ __global__ void kUCells
             for (int i = 0; i < 3; i++) s += Cd[3*j+i]*uc[i];
             S[j] -= V*s;
         }
+    }
+
+    // fvm::ddt(U), Euler: diag rDeltaT V, source rDeltaT V U.oldTime()
+    if (rDeltaT > 0)
+    {
+        const double a = rDeltaT*m.V[c];
+        D0 += a;
+        for (int j = 0; j < 3; j++) S[j] += a*U0[3*c+j];
     }
 
     double D = D0;
@@ -741,6 +749,31 @@ __global__ void kPFaces
     }
     phiHbyA[f] = s;
     g[f] = (wf*rAU[o] + (1.0 - wf)*rAU[n])*m.magSf[f]*m.nodc[f];
+}
+
+//- phiHbyA += interpolate(rAU) ddtCorr(U, phi) on internal faces (Euler):
+//  phiCorr = phi0 - Sf.interpolate(U0), coeff = 1 - min(|phiCorr|/(|phi0| +
+//  small), 1); OpenFOAM 14's ddtScheme::fvcDdtPhiCoeff, flux-normalised.  On
+//  every non-coupled patch the coefficient is zero, so boundaries get nothing.
+__global__ void kDdtCorr
+(
+    const DMesh m, const double rDeltaT, const double* rAU, const double* U0,
+    const double* phi0, double* phiHbyA
+)
+{
+    const int f = blockIdx.x*blockDim.x + threadIdx.x;
+    if (f >= m.nF) return;
+    const int o = m.own[f], n = m.nei[f];
+    const double wf = m.w[f];
+    double sU = 0;
+    for (int j = 0; j < 3; j++)
+    {
+        sU += m.Sf[3*f+j]*(wf*U0[3*o+j] + (1.0 - wf)*U0[3*n+j]);
+    }
+    const double phiCorr = phi0[f] - sU;
+    const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    const double rAUf = wf*rAU[o] + (1.0 - wf)*rAU[n];
+    phiHbyA[f] += rAUf*coeff*rDeltaT*phiCorr;
 }
 
 //- Boundary: phiHbyA (HbyA = U on fixed-value U patches, else the cell's),
