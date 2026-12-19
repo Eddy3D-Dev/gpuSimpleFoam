@@ -488,6 +488,7 @@ these limits (the run stops and says which, otherwise):
 | `ddt(U)` | `Euler`, `backward` |
 | `PIMPLE` | `nOuterCorrectors 1`, `nCorrectors`, `momentumPredictor`, `nNonOrthogonalCorrectors`, `pRefCell`/`pRefPoint`/`pRefValue` |
 | Time step | fixed, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT`, `deltaTFactor` |
+| Boundary values that change with time | `uniformFixedValue`, `timeVaryingMappedFixedValue`, `codedFixedValue` on U and p: evaluated on the host at each step's time and uploaded |
 | Restart | from any written time; with `backward`, `U_0` and `phi_0` are written and read as foamRun does |
 | Turbulence | laminar |
 | Relaxation | none on the final iteration (`UFinal`, `pFinal` absent or 1) |
@@ -511,13 +512,19 @@ Checked against `foamRun` on the same meshes, fields written at 15 digits (RTX 4
 | the same | 200 | 1e-13 | 2.3e-11, 4.8e-11, 1.1e-11 |
 | the same, `backward` | 200 | 1e-13 | 1.9e-11, 7.8e-11, 1.2e-11 |
 | the same, `backward`, `adjustTimeStep yes`, `maxCo 0.5`, to 0.02 s | 1098 (the same steps as foamRun) | 1e-13 | 1.6e-11, 6.1e-11, 9.6e-12 |
+| `pitzDailyPulse` as shipped (coded `uniformFixedValue` inlet pulse, Euler, `maxCo 5`), to 0.1 s | 33 (the same as foamRun) | 1e-13 | 1.7e-10, 3.4e-11, 1.4e-10 |
+| the same, with outlet p `uniformFixedValue` table 0 to 0.05 | 33 | 1e-13 | 1.7e-10, 3.4e-11, 1.4e-10 |
 | restart at 0.002 s from foamRun's files (`U_0`, `phi_0`), `backward` | 100 | 1e-13 | 1.4e-11, 7.9e-11, 1.1e-11 |
 
 A `backward` run restarted from its own written time matches the uninterrupted run to 1.3e-13;
 without `U_0` the first step falls back to Euler and the result moves by 1e-4 of range.
 
+A time-varying p value is applied where OpenFOAM applies it: after the momentum predictor (when the
+pressure equation is built), so the predictor's grad(p) sees the previous step's boundary value, as
+in foamRun. Applying it a step early moved the result by 5e-3 of range.
+
 The differences fall with the solver tolerances: what is left is the linear solves, not the
-discretisation. Next: time-varying boundary values and the RAS models.
+discretisation. Next: the RAS models.
 
 ## solver gpuAMG for any OpenFOAM solver
 

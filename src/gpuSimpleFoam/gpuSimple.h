@@ -260,6 +260,15 @@ GS_API int gsStep(gsSolver s, double dt, double dt0, gsReport* report);
    faces): the first step is then a full backward step. */
 GS_API int gsSetOldFields(gsSolver s, const double* U0, const double* phi0);
 
+/* New values on fixed-value boundary faces (a time-varying condition, set
+   before each gsStep): n faces, their indices among the boundary faces
+   (0 .. nBoundaryFaces-1), and U (3 per face) or p values.  U's apply at
+   once; p's are held and applied after the next step's momentum predictor,
+   where OpenFOAM updates them (building the pressure equation), so the
+   predictor's grad(p) sees the previous step's values as foamRun's does. */
+GS_API int gsSetUBoundary(gsSolver s, int n, const int* faces, const double* U);
+GS_API int gsSetPBoundary(gsSolver s, int n, const int* faces, const double* p);
+
 /* The old time level (for writing U_0, phi_0); 1 if there is none yet. */
 GS_API int gsGetOldFields(gsSolver s, double* U0, double* phi0);
 

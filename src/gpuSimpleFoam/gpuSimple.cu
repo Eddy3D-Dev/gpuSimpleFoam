@@ -120,6 +120,13 @@ struct gsSolverImpl
     double* U00 = nullptr;
     double* phi00 = nullptr;
     int nOld = 0;
+    //- staging for time-varying boundary values (nB faces, 3 values each)
+    int* bStageFaces = nullptr;
+    double* bStageVals = nullptr;
+    //- p values held for the next step (gsSetPBoundary)
+    int* pStageFaces = nullptr;
+    double* pStageVals = nullptr;
+    int pPending = 0;
 
     std::vector<void*> allocs;
 
@@ -1910,6 +1917,67 @@ int gsSetOldFields(gsSolver sp, const double* U0, const double* phi0)
 }
 
 
+static int gsSetBoundary(gsSolver sp, int n, const int* faces, const double* v, const int stride)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (n <= 0) return 0;
+        if (n > s.m.nB)
+        {
+            throw std::string("more boundary values than boundary faces");
+        }
+        if (!s.bStageFaces)
+        {
+            s.bStageFaces = s.track(dalloc<int>(size_t(s.m.nB)));
+            s.bStageVals = s.track(dalloc<double>(3*size_t(s.m.nB)));
+        }
+        GS_CUDA(cudaMemcpy(s.bStageFaces, faces, size_t(n)*sizeof(int), cudaMemcpyHostToDevice));
+        GS_CUDA(cudaMemcpy(s.bStageVals, v, stride*size_t(n)*sizeof(double), cudaMemcpyHostToDevice));
+        kScatterB<<<blocks(n), TPB>>>(n, stride, s.bStageFaces, s.bStageVals, stride == 3 ? s.Ub : s.pb);
+        s.sync();
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+int gsSetUBoundary(gsSolver s, int n, const int* faces, const double* U)
+{
+    return gsSetBoundary(s, n, faces, U, 3);
+}
+
+int gsSetPBoundary(gsSolver sp, int n, const int* faces, const double* p)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (n <= 0) return 0;
+        if (n > s.m.nB)
+        {
+            throw std::string("more boundary values than boundary faces");
+        }
+        if (!s.pStageFaces)
+        {
+            s.pStageFaces = s.track(dalloc<int>(size_t(s.m.nB)));
+            s.pStageVals = s.track(dalloc<double>(size_t(s.m.nB)));
+        }
+        GS_CUDA(cudaMemcpy(s.pStageFaces, faces, size_t(n)*sizeof(int), cudaMemcpyHostToDevice));
+        GS_CUDA(cudaMemcpy(s.pStageVals, p, size_t(n)*sizeof(double), cudaMemcpyHostToDevice));
+        s.pPending = n;
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
 int gsGetOldFields(gsSolver sp, double* U0, double* phi0)
 {
     try
@@ -2026,6 +2094,12 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             // tolerances, which the front end passes as U's
             gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
             kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        }
+        // time-varying fixed p values, updated where OpenFOAM updates them
+        if (s.pPending > 0)
+        {
+            kScatterB<<<blocks(s.pPending), TPB>>>(s.pPending, 1, s.pStageFaces, s.pStageVals, s.pb);
+            s.pPending = 0;
         }
         s.sync();
         const auto t1 = clock::now();

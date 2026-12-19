@@ -430,9 +430,24 @@ int turbCode(const word& type, const word& field, const word& patch)
     return -1;
 }
 
+//- gpuPimpleFoam: fixed values that change with time, evaluated on the
+//  host at each step's time and uploaded (timeVaryingFixed)
+bool acceptTimeVarying = false;
+
+bool timeVaryingFixed(const word& type)
+{
+    return
+        type == "uniformFixedValue" || type == "timeVaryingMappedFixedValue"
+     || type == "codedFixedValue";
+}
+
 int bcCode(const word& type, const char* field, const bool vector, const word& patch)
 {
     if (type == "fixedValue" || type == "noSlip")
+    {
+        return GS_FIXED_VALUE;
+    }
+    if (acceptTimeVarying && timeVaryingFixed(type))
     {
         return GS_FIXED_VALUE;
     }
@@ -507,6 +522,7 @@ void solveRegion
 #ifdef GS_PIMPLE
     // gpuPimpleFoam: the same front end, transient (Euler, PISO)
     const bool transient = true;
+    acceptTimeVarying = true;
     if (mr.active)
     {
         refuse("a foamMultiRun case (gpuPimpleFoam solves one fluid region)");
@@ -1795,6 +1811,8 @@ void solveRegion
     }
 
     std::vector<int> bCell(nB), bUType(nB), bPType(nB);
+    // patches whose fixed value changes with time (gpuPimpleFoam)
+    DynamicList<label> uVarying, pVarying;
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
     std::vector<double> bURef(3*nB), bD(3*nB);
     const atmosphericBoundaryLayer* abl = nullptr;
@@ -2014,6 +2032,14 @@ void solveRegion
         }
         const scalarField deltas(fvp.deltaCoeffs());
         const label b0 = fvp.start() - nF;
+        if (uType == GS_FIXED_VALUE && timeVaryingFixed(U.boundaryField()[patchi].type()))
+        {
+            uVarying.append(patchi);
+        }
+        if (pType == GS_FIXED_VALUE && timeVaryingFixed(p.boundaryField()[patchi].type()))
+        {
+            pVarying.append(patchi);
+        }
         forAll(fvp, i)
         {
             const label b = b0 + i;
@@ -3198,6 +3224,61 @@ void solveRegion
                 runTime.setDeltaT(min(runTime.deltaTValue(), deltaT));
             }
         }
+        // Time-varying fixed values: OpenFOAM updates them when each step's
+        // matrices are built (fvMatrix calls updateCoeffs at the new time);
+        // here they are evaluated on the host and uploaded before each step
+        std::vector<int> uvFaces, pvFaces;
+        for (const label patchi : uVarying)
+        {
+            const label b0 = mesh.boundary()[patchi].start() - nF;
+            forAll(mesh.boundary()[patchi], i) uvFaces.push_back(int(b0 + i));
+        }
+        for (const label patchi : pVarying)
+        {
+            const label b0 = mesh.boundary()[patchi].start() - nF;
+            forAll(mesh.boundary()[patchi], i) pvFaces.push_back(int(b0 + i));
+        }
+        std::vector<double> uvVals(3*uvFaces.size()), pvVals(pvFaces.size());
+        for (const label patchi : uVarying)
+        {
+            Info<< "U at " << mesh.boundary()[patchi].name() << ": "
+                << U.boundaryField()[patchi].type() << ", updated every step" << endl;
+        }
+        for (const label patchi : pVarying)
+        {
+            Info<< "p at " << mesh.boundary()[patchi].name() << ": "
+                << p.boundaryField()[patchi].type() << ", updated every step" << endl;
+        }
+        auto updateBoundaries = [&]()
+        {
+            size_t k = 0;
+            for (const label patchi : uVarying)
+            {
+                U.boundaryFieldRef()[patchi].evaluate();
+                const fvPatchVectorField& pf = U.boundaryField()[patchi];
+                forAll(pf, i)
+                {
+                    for (direction j = 0; j < 3; j++) uvVals[3*k+j] = pf[i][j];
+                    k++;
+                }
+            }
+            k = 0;
+            for (const label patchi : pVarying)
+            {
+                p.boundaryFieldRef()[patchi].evaluate();
+                const fvPatchScalarField& pf = p.boundaryField()[patchi];
+                forAll(pf, i) pvVals[k++] = pf[i];
+            }
+            if
+            (
+                gsSetUBoundary(gs, int(uvFaces.size()), uvFaces.data(), uvVals.data())
+             || gsSetPBoundary(gs, int(pvFaces.size()), pvFaces.data(), pvVals.data())
+            )
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+        };
+
         Info<< "\nStarting time loop\n" << endl;
         const char* cmptT[3] = {"Ux", "Uy", "Uz"};
         const word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
@@ -3221,6 +3302,10 @@ void solveRegion
             oldLevels = min(oldAtStart + steps, label(2));
             Info<< "Time = " << runTime.userTimeName() << nl << endl;
 
+            if (uVarying.size() || pVarying.size())
+            {
+                updateBoundaries();
+            }
             gsReport rep;
             if (gsStep(gs, runTime.deltaTValue(), runTime.deltaT0Value(), &rep))
             {
