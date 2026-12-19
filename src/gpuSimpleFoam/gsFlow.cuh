@@ -793,6 +793,17 @@ __global__ void kDdtCorr
     phiHbyA[f] += rAUf*coeff*rDeltaT*corr;
 }
 
+//- Scatter staged boundary values: dst[stride*faces[i] + j] = vals[stride*i + j]
+__global__ void kScatterB
+(
+    const int n, const int stride, const int* faces, const double* vals, double* dst
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int j = 0; j < stride; j++) dst[stride*faces[i] + j] = vals[stride*i + j];
+}
+
 //- The Courant number's parts: acc[0] += sum over cells of sum|phi| (the
 //  faces of each cell), acc[1] = max of sum|phi|/V (as the bits of a
 //  non-negative double, which order as unsigned integers)
