@@ -427,6 +427,21 @@ int main(int argc, char *argv[])
         {
             refuse("transient perfectGas (for now)");
         }
+        if (!internalE)
+        {
+            // foamRun's enthalpy equation takes -dpdt (dpdt = fvc::ddt(p),
+            // set in the pressure corrector), which the GPU's has not: with
+            // it the fields are 1e-3 of range from foamRun's. With
+            // `dpdt no` 1e-5 is left, cause not found (suspected: the
+            // Boussinesq enthalpy's p/rho part, as p changes over the PISO
+            // correctors).
+            refuse
+            (
+                "transient sensibleEnthalpy (hConst): the enthalpy equation's -dpdt term"
+                " is not on the GPU yet (a transient run takes sensibleInternalEnergy"
+                " with eConst)"
+            );
+        }
     }
     for (const word& f : {word("U"), heName})
     {
