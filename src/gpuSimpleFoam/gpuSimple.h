@@ -219,8 +219,15 @@ typedef struct
     double tPSetup;               /* AMG setup/resetup, part of tPSolve */
     double kInitial, kFinal, epsInitial, epsFinal;
     int kIters, epsIters;
+    int kSolver, epsSolver;       /* 0 Jacobi, 1 BiCGStab (where Jacobi diverges) */
     double tTurbulence;
 } gsReport;
+
+/* The name of a k, epsilon or omega solve's solver for the log */
+static inline const char* gsScalarSolverName(const int solver)
+{
+    return solver ? "GPUBiCGStab" : "GPUJacobi";
+}
 
 typedef struct gsSolverImpl* gsSolver;
 

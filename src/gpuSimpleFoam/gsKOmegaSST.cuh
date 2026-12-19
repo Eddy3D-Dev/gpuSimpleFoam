@@ -596,6 +596,107 @@ __global__ void kJacobiRes1
     blockAddN<3>(v, acc, idx);
 }
 
+// BiCGStab with the diagonal as right preconditioner, for a scalar system
+// Jacobi does not converge on (gsSolverImpl::sweepS); acc[0], acc[1] take
+// the sums
+
+//- r = rh = b - A x, p = v = 0; acc[0] += |r|_1
+__global__ void kKInit
+(
+    const DMesh m, const double* offC, const double* diag, const double* x,
+    const double* b, double* r, double* rh, double* p, double* v, double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double val[1] = {0};
+    if (c < m.nC)
+    {
+        double off = 0;
+        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+        {
+            off += offC[q]*x[m.cfNbr[q]];
+        }
+        const double rr = b[c] - (diag[c]*x[c] + off);
+        r[c] = rh[c] = rr;
+        p[c] = v[c] = 0;
+        val[0] = fabs(rr);
+    }
+    const int idx[1] = {0};
+    blockAddN<1>(val, acc, idx);
+}
+
+//- acc[0] += a.b, acc[1] += b.b
+__global__ void kKDot(const int n, const double* a, const double* b, double* acc)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double val[2] = {0, 0};
+    if (i < n)
+    {
+        val[0] = a[i]*b[i];
+        val[1] = b[i]*b[i];
+    }
+    const int idx[2] = {0, 1};
+    blockAddN<2>(val, acc, idx);
+}
+
+//- p = r + beta (p - omega v)
+__global__ void kKP
+(
+    const int n, const double* r, const double* v, const double beta,
+    const double omega, double* p
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) p[i] = r[i] + beta*(p[i] - omega*v[i]);
+}
+
+//- ph = p/diag, v = A ph
+__global__ void kKMul
+(
+    const DMesh m, const double* offC, const double* diag, const double* p,
+    double* ph, double* v
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double off = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int nb = m.cfNbr[q];
+        off += offC[q]*(p[nb]/diag[nb]);
+    }
+    ph[c] = p[c]/diag[c];
+    v[c] = p[c] + off;
+}
+
+//- s = r + a v
+__global__ void kKAxpy(const int n, const double* r, const double a, const double* v, double* s)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) s[i] = r[i] + a*v[i];
+}
+
+//- x += alpha ph + omega sh, r = s - omega t; acc[0] += |r|_1
+__global__ void kKX
+(
+    const int n, const double alpha, const double* ph, const double omega,
+    const double* sh, const double* s, const double* t, double* x, double* r,
+    double* acc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double val[1] = {0};
+    if (i < n)
+    {
+        x[i] += alpha*ph[i] + omega*sh[i];
+        const double rr = s[i] - omega*t[i];
+        r[i] = rr;
+        val[0] = fabs(rr);
+    }
+    const int idx[1] = {0};
+    blockAddN<1>(val, acc, idx);
+}
+
 __global__ void kCopy(const int n, const double* a, double* b)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
