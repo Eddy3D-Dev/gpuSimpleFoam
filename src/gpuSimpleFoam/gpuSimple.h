@@ -698,6 +698,47 @@ GS_API int gsVoFGetFlow
     double* p, double* pb, double* rho, double* rhob
 );
 
+/* ------------------------------------------- gpuAdjointFoam: the adjoint */
+
+/* OpenFOAM 14's legacy adjointShapeOptimisationFoam: after each primal SIMPLE
+   iteration (gsIterate, laminar), one adjoint SIMPLE pass for Ua, pa and
+   phia with the outlet conditions adjointOutletVelocity and
+   adjointOutletPressure; no porosity (lambda 0, alphaMax 0).  ctrl holds
+   the adjoint's own settings, read as gsIterate reads the primal's:
+   convection and bounded (div(-phi,Ua)), laplacianCorrected, nNonOrthCorr,
+   alphaU (Ua's equation relaxation), alphaP (pa's field relaxation), nu, the
+   U and p tolerances (Ua's and pa's), pGpuAmg and the AmgX set-up controls;
+   pRefCell must be -1 (pa has a fixed-value face).
+   Per boundary face: bUaOutlet 1 on adjointOutletVelocity faces (every
+   other Ua face is a fixed value), bPaType (gsBc: GS_FIXED_VALUE, also on
+   adjointOutletPressure faces, or GS_ZERO_GRADIENT), bPaOutlet 1 on
+   adjointOutletPressure faces.  inletCell: 1 in the cells of the inlet
+   patch (nCells), where the transpose convection is zeroed.  Ua 3*nCells,
+   UaB 3*nBoundaryFaces, pa nCells, paB nBoundaryFaces, phia nInternalFaces
+   + nBoundaryFaces, as read.  NULL on failure. */
+typedef struct gsAdjointImpl* gsAdjoint;
+
+GS_API gsAdjoint gsAdjointCreate
+(
+    gsSolver s, const gsControls* ctrl, const int* bUaOutlet, const int* bPaType,
+    const int* bPaOutlet, const int* inletCell, const double* Ua, const double* UaB,
+    const double* pa, const double* paB, const double* phia
+);
+
+/* One adjoint pass on the primal's current U and phi (after gsIterate).
+   The report's U and p entries are Ua's and pa's, its continuity errors
+   phia's. */
+GS_API int gsAdjointIterate(gsAdjoint a, gsReport* report);
+
+/* Ua, pa, their boundary values and phia; any may be NULL */
+GS_API int gsAdjointGetFields
+(
+    gsAdjoint a, double* Ua, double* UaB, double* pa, double* paB, double* phia
+);
+
+/* Before gsDestroy */
+GS_API void gsAdjointDestroy(gsAdjoint a);
+
 #ifdef __cplusplus
 }
 #endif

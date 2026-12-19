@@ -3028,6 +3028,7 @@ int gsEnergyGetFields(gsSolver sp, double* T, double* Tb, double* Ts, double* Tw
 #include "gsFluidHost.cuh"
 #include "gsVoF.cuh"
 #include "gsVoFFlow.cuh"
+#include "gsAdjoint.cuh"
 
 extern "C" {
 
