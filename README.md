@@ -655,7 +655,7 @@ component.
 | Solver | `incompressibleVoF`; the flow: laminar (`Stokes`), constant phase viscosities, constant `sigma`, `momentumPredictor no`, one outer corrector, `nCorrectors` up to 8, no non-orthogonal correctors; or `PIMPLE { flow no; }` |
 | Schemes (flow) | `div(rhoPhi,U)` `Gauss linearUpwind grad(U)`, `upwind` or `linear`; `div(((rho*nuEff)*dev2(T(grad(U)))))` `Gauss linear`; `laplacianSchemes` `Gauss linear uncorrected`; `snGradSchemes` `uncorrected`; `interpolationSchemes` `linear` |
 | Flow boundaries | walls: U `noSlip` or `fixedValue`, p_rgh `fixedFluxPressure` (closed domains need `pRefCell`/`pRefValue`); open: U `pressureInletOutletVelocity` (no `tangentialVelocity`), p_rgh `prghTotalPressure` (with `rho`, `U`, `phi`, no `psi`) |
-| Time | `Euler`, a fixed `deltaT` |
+| Time | `Euler`; a fixed `deltaT`, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxAlphaCo`, `maxDeltaT`, `deltaTFactor` (the Courant numbers from the GPU's phi and alpha each step, as `VoFSolver::preSolve` prints them) |
 | alpha | `div(phi,alpha) Gauss interfaceCompression vanLeer <cAlpha>`; `MULESCorr` yes or no (the predictor's solve: Jacobi on the GPU to the solver entry's `tolerance`, `relTol`, `maxIter`, `minIter`, whatever its `solver`); no `alphaApplyPrevCorr`; `nCorrectors` (nAlphaCorr) any; `nSubCycles 1`; MULES `nIter` and `tolerance` (or `nLimiterIter`, `MULEStolerance`); `gradSchemes` `Gauss linear` |
 | alpha boundaries | `zeroGradient`, `inletOutlet`, `fixedValue`; `empty` patches; no coupled or wedge patches; no contact angle |
 
@@ -708,9 +708,21 @@ The initial residuals of the three p_rgh correctors agree to 9-11 digits, and
 those of the alpha predictor to 11. As a control, `sigma` 0.071 in place of
 0.07 moves U by 1e-4 to 2e-4, and alpha by 2e-6 to 2e-5.
 
-Next: adjustable time steps with `maxCo` and `maxAlphaCo` (the stock tutorial
-sets `adjustTimeStep yes`, which is refused for now), sub-cycles,
-`momentumPredictor yes`, and turbulence.
+Adjustable time steps: the stock `damBreakLaminar` (`adjustTimeStep yes`,
+`maxCo 1`, `maxAlphaCo 1`, `writeControl adjustableRunTime`) to t = 0.1 with
+p_rgh solved to 1e-13 and alpha to 1e-14: both take the same 30 steps, every
+`deltaT` equal to the last printed digit, and every field within 1.1e-9 of its
+range at t = 0.1 (`maxCo 0.99` as a control moves them by 4e-3 to 4e-2).
+
+The unmodified tutorial (its own tolerances, p_rgh 1e-7 and relTol 0.05) to
+t = 0.2: the same 85 steps; the fields differ from foamRun's by 5e-3 to 2e-2
+of their range, as foamRun's own differ with GAMG in place of PCG for p_rgh
+(5e-4 to 2e-2). On this 2268-cell 2D mesh the GPU is slower (5.8 s against
+foamRun's 0.6 s on one core): each step's many small kernels and convergence
+checks cost more than the mesh's arithmetic.
+
+Next: sub-cycles, `momentumPredictor yes`, turbulence, and the small-mesh
+overheads.
 
 ## solver gpuAMG for any OpenFOAM solver
 

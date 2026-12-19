@@ -106,10 +106,15 @@ int main(int argc, char *argv[])
     {
         refuse("solver " + solverName + " (only incompressibleVoF)");
     }
-    if (runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false))
-    {
-        refuse("adjustTimeStep yes (a fixed deltaT only, for now)");
-    }
+    // foamRun's setDeltaT/adjustDeltaT with VoFSolver::maxDeltaT
+    const bool adjustTimeStep = runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false);
+    const scalar maxCo = runTime.controlDict().lookupOrDefault<scalar>("maxCo", vGreat);
+    const scalar maxDeltaTUser =
+        runTime.controlDict().found("maxDeltaT")
+      ? runTime.controlDict().lookup<scalar>("maxDeltaT", runTime.userUnits())
+      : vGreat;
+    const scalar maxAlphaCo =
+        adjustTimeStep ? runTime.controlDict().lookup<scalar>("maxAlphaCo") : vGreat;
 
     #include "createMesh.H"
 
@@ -695,9 +700,52 @@ int main(int argc, char *argv[])
         rho == alpha1*rho1 + alpha2*rho2;
     };
 
+    // foamRun's setDeltaT: the solver's own maxDeltaT before the first step
+    if (runTime.timeIndex() == 0 && adjustTimeStep && solverPtr->transient())
+    {
+        const scalar deltaT = min(solverPtr->maxDeltaT(), runTime.functionObjects().maxDeltaT());
+        if (deltaT < rootVGreat)
+        {
+            runTime.setDeltaT(min(runTime.deltaTValue(), deltaT));
+        }
+    }
+    const scalar sumV = gSum(mesh.V().primitiveField());
+
     const auto tStart = std::chrono::steady_clock::now();
     while (runTime.run())
     {
+        // VoFSolver::preSolve: correctCoNum
+        {
+            double co[4];
+            if (gsVoFCourant(vof, co))
+            {
+                FatalErrorInFunction << "GPU Courant number failed: " << gsLastError() << exit(FatalError);
+            }
+            const scalar dt = runTime.deltaTValue();
+            const scalar CoNum = 0.5*co[0]*dt;
+            const scalar alphaCoNum = 0.5*co[1]*dt;
+            Info<< "Courant Number mean: " << 0.5*(co[2]/sumV)*dt << " max: " << CoNum << endl;
+            Info<< "Interface Courant Number mean: " << 0.5*(co[3]/sumV)*dt << " max: " << alphaCoNum << endl;
+            if (adjustTimeStep)
+            {
+                // basicFluidSolver::maxDeltaT, VoFSolver::maxDeltaT (no fvModels)
+                scalar deltaT = min(vGreat, maxDeltaTUser);
+                if (maxCo < vGreat && CoNum > small)
+                {
+                    deltaT = min(deltaT, maxCo/CoNum*dt);
+                }
+                if (alphaCoNum > small)
+                {
+                    deltaT = min(deltaT, maxAlphaCo/alphaCoNum*dt);
+                }
+                deltaT = min(deltaT, runTime.functionObjects().maxDeltaT());
+                if (deltaT < rootVGreat)
+                {
+                    runTime.setDeltaT(min(solver::deltaTFactor*dt, deltaT));
+                    Info<< "deltaT = " << runTime.deltaTValue() << endl;
+                }
+            }
+        }
         runTime++;
         Info<< "Time = " << runTime.userTimeName() << nl << endl;
         gsVoFReport rep;
