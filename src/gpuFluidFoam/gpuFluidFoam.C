@@ -551,7 +551,7 @@ int main(int argc, char *argv[])
     // ---------------------------------------------------------------- mesh
     std::vector<int> owner(nFd), neighbour(nFd);
     std::vector<double> Sf(3*nFd), fWeights(nFd), fMagSf(nFd), fNonOrthDelta(nFd);
-    std::vector<double> corr(3*nFd), dO(3*nFd), dN(3*nFd);
+    std::vector<double> corr(3*nFd), dO(3*nFd), dN(3*nFd), dC(3*nFd);
     {
         const surfaceVectorField& corrVec = mesh.nonOrthCorrectionVectors();
         const surfaceVectorField& Cf = mesh.Cf();
@@ -568,6 +568,7 @@ int main(int argc, char *argv[])
                 corr[3*f+j] = corrVec[f][j];
                 dO[3*f+j] = Cf[f][j] - C[owner[f]][j];
                 dN[3*f+j] = Cf[f][j] - C[neighbour[f]][j];
+                dC[3*f+j] = C[neighbour[f]][j] - C[owner[f]][j];
             }
         }
     }
@@ -585,6 +586,7 @@ int main(int argc, char *argv[])
     gm.nonOrthCorrectionVectors = corr.data();
     gm.dOwner = dO.data();
     gm.dNeighbour = dN.data();
+    gm.dCell = dC.data();
     gm.V = mesh.V().cdata();
     gm.bCell = bCell.data();
     gm.bSf = bSf.data();

@@ -132,6 +132,40 @@ __global__ void kSSTF1B
     F1b[b] = tanh(a2*a2);
 }
 
+//- F23 on the boundary faces, from the face k, omega and wall distance.
+//  kOmegaSST::correct() takes F23 before it solves omega and k and hands the
+//  same field to correctNut(S2, F23), so a calculated nut patch has the F23
+//  of the old face values (kNutB).
+__global__ void kSSTF23B
+(
+    const DMesh m, const gsControls ctl, const double* kb, const double* wb,
+    double* F23b
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const double y = m.yBound[b];
+    if (!(y > 0))
+    {
+        F23b[b] = 1.0;
+        return;
+    }
+    const double kf = kb[b], wf = wb[b], nu = ctl.nu;
+    const double arg2 = fmin
+    (
+        fmax(2.0*sqrt(kf)/(ctl.betaStar*wf*y), 500.0*nu/(y*y*wf)),
+        100.0
+    );
+    double f23 = tanh(arg2*arg2);
+    if (ctl.F3)
+    {
+        const double arg3 = fmin(150.0*nu/(wf*y*y), 10.0);
+        const double a3 = arg3*arg3;
+        f23 *= 1.0 - tanh(a3*a3);
+    }
+    F23b[b] = f23;
+}
+
 //- omegaWallFunction::updateCoeffsMaster (not blended): G and omega of each
 //  wall cell are the |Sf|-weighted averages of the face values
 __global__ void kOmegaWallFn
@@ -266,15 +300,21 @@ __global__ void kSFaces
     }
     else
     {
-        // LimitedLinear: limiter max(min(2/k r, 1), 0), NVDTVD r
+        // LimitedLinear: limiter max(min(2/k r, 1), 0), NVDTVD r.  Where x
+        // is uniform gradf is 0 and r is +-2000 on the sign of gradcf, which
+        // is round-off there: d & gradc as LimitedScheme evaluates it, d =
+        // C[nei] - C[own], the products rounded and summed in order, on the
+        // gradient of kGradScaExact.
         const double gradf = x[n] - x[o];
-        double gradcf = 0;
+        double gradcf;
         {
-            const int cu = ph > 0 ? o : n;
-            for (int i = 0; i < 3; i++)
-            {
-                gradcf += (m.dO[3*f+i] - m.dN[3*f+i])*g[3*cu+i];
-            }
+            const double* d = m.dC + 3*f;
+            const double* gc = g + 3*(ph > 0 ? o : n);
+            gradcf = __dadd_rn
+            (
+                __dadd_rn(__dmul_rn(d[0], gc[0]), __dmul_rn(d[1], gc[1])),
+                __dmul_rn(d[2], gc[2])
+            );
         }
         double r;
         if (fabs(gradcf) >= 1000.0*fabs(gradf))
@@ -692,6 +732,10 @@ __global__ void kBoundMin
         for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
         {
             const int b = m.cbFace[q];
+            // an empty (or cyclic) patch's slot is no face: zero Sf, and a
+            // unit bMagSf that must not weigh in fvc::average
+            const double* S = m.bSf + 3*b;
+            if (S[0] == 0 && S[1] == 0 && S[2] == 0) continue;
             s += m.bMagSf[b]*fmax(xb[b], mn);
             a += m.bMagSf[b];
         }
@@ -734,7 +778,7 @@ __global__ void kNutB
     const DMesh m, const gsControls ctl, const double* U, const double* Ub,
     const double* k, const double* kb, const double* epsb, const double* nut,
     const double* cmuCell, double* nutb, double* nuB,
-    const double* gradU
+    const double* gradU, const double* f23b
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -838,8 +882,8 @@ __global__ void kNutB
             // a calculated nut: a1 k/max(a1 omega, b1 F23 sqrt(S2)) with the
             // face values, as OpenFOAM evaluates the expression on the patch:
             // S2 from Gauss grad(U)'s boundary value (the cell gradient with
-            // its normal part replaced by snGrad) and F23 from the face's
-            // k, omega and wall distance
+            // its normal part replaced by snGrad) and the F23 correct()
+            // took before its solves (kSSTF23B)
             const double* g = gradU + 9*c;
             const double A = m.bMagSf[b];
             const double n[3] = {m.bSf[3*b]/A, m.bSf[3*b+1]/A, m.bSf[3*b+2]/A};
@@ -860,20 +904,8 @@ __global__ void kNutB
                 }
             }
             const double S2b = 2.0*ss;
-            const double kf = kb[b], wf = epsb[b], y = m.yBound[b], nu = ctl.nu;
-            const double arg2 = fmin
-            (
-                fmax(2.0*sqrt(kf)/(ctl.betaStar*wf*y), 500.0*nu/(y*y*wf)),
-                100.0
-            );
-            double f23 = tanh(arg2*arg2);
-            if (ctl.F3)
-            {
-                const double arg3 = fmin(150.0*nu/(wf*y*y), 10.0);
-                const double a3 = arg3*arg3;
-                f23 *= 1.0 - tanh(a3*a3);
-            }
-            v = ctl.a1*kf/fmax(ctl.a1*wf, ctl.b1*f23*sqrt(S2b));
+            const double kf = kb[b], wf = epsb[b];
+            v = ctl.a1*kf/fmax(ctl.a1*wf, ctl.b1*f23b[b]*sqrt(S2b));
         }
         else
         {
