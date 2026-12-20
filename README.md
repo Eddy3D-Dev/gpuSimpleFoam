@@ -59,6 +59,23 @@ A wall-function patch needs the k, epsilon (or omega) and nut wall functions tog
 `nutkWallFunction`-type patch the same `Cmu`, `kappa` and `E`. `Gauss linear limited` applies the
 limiter to the internal-face non-orthogonal correction; boundary faces keep the corrected treatment.
 
+`slip` for U has the coefficients of a symmetry patch (both are `basicSymmetryFvPatchField`), but
+not its `grad(U)`: on a `symmetry` or `symmetryPlane` patch the gradient field has the constraint's
+patch field, so its boundary value starts from the reflection average of the cell's gradient, while
+under `slip` on a wall or a plain patch it has the calculated one and starts from the cell's
+gradient itself. That value enters the `dev2(T(grad(U)))` stress term. `pitzDaily` with its
+`upperWall` (which has a sloped part) as `slip`, or made a `symmetry` patch, every tolerance 1e-13,
+against `foamRun` (U, p, phi relative to their range; raising `nu` by 1% moves them by 2e-4 to 6e-3):
+
+| Case | `slip`, with the reflection | `slip`, as OpenFOAM | `symmetry` patch |
+|---|---|---|---|
+| `pitzDailySteady`, laminar (`nu 1e-3`), SIMPLE, 30 iterations | 1.2e-3, 3.0e-4, 2.3e-4 | 8.8e-13, 3.9e-12, 5.9e-13 | 8.8e-13, 3.8e-12, 5.9e-13 |
+| the same with SIMPLEC, as shipped | | 1.1e-12, 2.4e-12, 6.8e-13 | |
+| `pitzDailySteady`, `kEpsilon` (k and epsilon `upwind`), 30 iterations | 1.3e-4, 1.1e-5, 2.1e-5 | 1.4e-11, 2.0e-11, 9.8e-12 | 5.4e-12, 1.1e-11, 3.8e-12 |
+| `pitzDaily` (gpuPimpleFoam, `kEpsilon`, Euler, `maxCo 5`), 21 steps | 8.0e-5, 5.5e-6, 1.4e-5 | 9.4e-12, 1.0e-11, 6.0e-12 | 4.6e-11, 1.6e-11, 1.8e-11 |
+
+(k and epsilon agree to 4e-11 in the fixed columns.)
+
 ### Where a run differs from `foamRun`
 
 Where gpuSimpleFoam does something other than what the case asks, it prints one line at start-up:
@@ -534,6 +551,25 @@ Checked against `foamRun` on the same meshes, fields written at 15 digits (RTX 4
 
 A `backward` run restarted from its own written time matches the uninterrupted run to 1.3e-13;
 without `U_0` the first step falls back to Euler and the result moves by 1e-4 of range.
+
+That first step is OpenFOAM's, in which only the matrix is Euler's:
+`backwardDdtScheme::deltaT0_(U)` is `great` until U has two old levels, and `fvm::ddt(U)`
+makes the second (a copy of the first), so the `ddtCorr` taken after it has backward's
+coefficients with both old levels equal, `coefft (phi_0 - Sf & interpolate(U_0))`, 1.5
+times Euler's at a constant step. It is zero when phi is U's flux (a start without a phi
+file) and not on a restart from a written time that has `phi` but no `U_0` (an `Euler`
+run continued with `backward`, say). Check: the `cavity` tutorial (`kEpsilon`, `linear`),
+run by `foamRun` with `Euler` to 0.5 s, then 20 steps of `backward` from there, every
+tolerance 1e-13 (U, p, phi relative to their range; raising `nu` by 1% moves them by
+2e-3, 1e-2, 2e-3):
+
+| Restart at 0.5 s | With Euler's `ddtCorr` in the first step | As OpenFOAM |
+|---|---|---|
+| with `phi`, `nCorrectors 2` | 1.8e-3, 2.9e-3, 9.8e-4 | 2.0e-11, 5.9e-11, 1.6e-11 |
+| with `phi`, `nCorrectors 3` | 1.8e-3, 2.9e-3, 9.9e-4 | 2.0e-11, 5.9e-11, 1.6e-11 |
+| with `phi`, `adjustTimeStep yes`, `maxCo 0.1` (35 steps; the first step's deltaT is not deltaT0) | | 1.7e-11, 3.6e-11, 6.8e-12 |
+| without `phi` | 2.0e-11, 7.0e-11, 9.7e-12 | the same |
+| with `phi`, `Euler` | 2.2e-11, 5.9e-11, 9.2e-12 | the same |
 
 The GPU's U, k and epsilon solves are Jacobi sweeps, which need more sweeps than foamRun's
 Gauss-Seidel when the Courant number is high: on the `backward` run above, the step that overshot
