@@ -1762,6 +1762,9 @@ void solveRegion
 
     std::vector<int> owner(nFd), neighbour(nFd);
     std::vector<double> Sf(3*nFd), corr(3*nFd), dO(3*nFd), dN(3*nFd);
+    // C[neighbour] - C[owner] as LimitedScheme takes it (not dO - dN, which
+    // differs from it in the last bits)
+    std::vector<double> dC(3*nFd);
     std::vector<double> fWeights(nFd), fMagSf(nFd), fNonOrthDelta(nFd);
     const vectorField& C = mesh.C();
     const vectorField& Cf = mesh.Cf();
@@ -1779,6 +1782,7 @@ void solveRegion
             corr[3*f+j] = corrVec[f][j];
             dO[3*f+j] = Cf[f][j] - C[owner[f]][j];
             dN[3*f+j] = Cf[f][j] - C[neighbour[f]][j];
+            dC[3*f+j] = C[neighbour[f]][j] - C[owner[f]][j];
         }
     }
     {
@@ -1830,6 +1834,7 @@ void solveRegion
                     corr[3*f+j] = paCorr[i][j];
                     dO[3*f+j] = paCf[i][j] - C[a][j];
                     dN[3*f+j] = pbCf[i][j] - C[b][j];
+                    dC[3*f+j] = dO[3*f+j] - dN[3*f+j];
                 }
             }
         }
@@ -2163,6 +2168,7 @@ void solveRegion
     gm.nonOrthCorrectionVectors = corr.data();
     gm.dOwner = dO.data();
     gm.dNeighbour = dN.data();
+    gm.dCell = dC.data();
     const scalarField& cellV = mesh.V();
     gm.V = cellV.cdata();
     gm.bCell = bCell.data();

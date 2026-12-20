@@ -90,6 +90,7 @@ typedef struct
     const double* nonOrthCorrectionVectors;  /* 3*nInternalFaces */
     const double* dOwner;         /* Cf - C[owner], 3*nInternalFaces */
     const double* dNeighbour;     /* Cf - C[neighbour], 3*nInternalFaces */
+    const double* dCell;          /* C[neighbour] - C[owner], 3*nInternalFaces */
     const double* V;              /* nCells */
 
     const int* bCell;             /* nBoundaryFaces: the face's cell */
