@@ -783,7 +783,7 @@ __global__ void kCgRoll(double* sc)
 // |r0|_1 (sc[3] holds the latest |r|_1, so the iterations overwrite it): the
 // host's loop looked at |r|_1 after every batch of iterations and at maxIter,
 // and so do these, so a solve stops at the same iteration as it did.
-#if CUDART_VERSION >= 12040
+#if CUDART_VERSION >= 12040 && !defined(GS_NO_COND_GRAPH)
 #define GSAMG_DEVICE_LOOP 1
 
 //- After kCgRes: iterate (hIf) unless |r0|_1 is not finite or meets tolL1

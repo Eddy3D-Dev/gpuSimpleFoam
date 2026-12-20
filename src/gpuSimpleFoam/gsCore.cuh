@@ -229,7 +229,7 @@ int jacobiStopSweeps
 // set-up, then a WHILE node around one sweep and kJNext, which stops when
 // every component has been accepted, then the copy-out; one launch and one
 // copy back per solve, built once per call site.
-#if CUDART_VERSION >= 12040
+#if CUDART_VERSION >= 12040 && !defined(GS_NO_COND_GRAPH)
 #define GS_JACOBI_GRAPH 1
 
 //- A solve's control and summary, 2 + 5P doubles: 0 the sweep, 1 the last

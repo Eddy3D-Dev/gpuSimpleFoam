@@ -430,7 +430,7 @@ __global__ void kVLimSlots
     s[i] = (i >= 3 && k < nCalls && o == 2 + nIter) ? rDeltaT : 0.0;
 }
 
-#if CUDART_VERSION >= 12040
+#if CUDART_VERSION >= 12040 && !defined(GS_NO_COND_GRAPH)
 #define GSV_LIMITER_GRAPH 1
 //- After limiter iteration j = ctl[0] (the limiter's graph): with a
 //  tolerance, stop if its largest change is below it (lim[0] = j + 1, the

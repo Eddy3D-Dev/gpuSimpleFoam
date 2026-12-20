@@ -1680,7 +1680,13 @@ residual back. The convergence tests made most of both, and now run on the devic
   applies OpenFOAM's stopping test to the sweep before it, a component that meets it is carried
   forward unchanged, and with CUDA 12.4 or later the solve is one graph (a WHILE node around one
   sweep) with one copy back. Before, the residuals came back every four sweeps and every sweep was
-  a launch.
+  a launch. The guards of the host loop ride on the same test: a non-finite residual in U or the
+  energy equation, and a non-finite or diverging one in k, epsilon or omega, stop the solve on the
+  device with its unknowns untouched, so the run stops with the same message, or BiCGStab takes
+  over from the same start, at the same sweep as before (`tests/jacobi/jstop.cu`). The code
+  without conditional graphs (CUDA before 12.4: Jacobi in batches, gpuAMG and MULES host-driven)
+  can be built with any toolkit by compiling `gpuSimple.cu` with `-DGS_NO_COND_GRAPH`;
+  `GS_JACOBI_HOST=1` picks the Jacobi batches at run time.
 - **gpuAMG:** the whole solve is one graph (above); the coarse values and the coarsest inverse (in
   the host code's arithmetic: the same inverse to the last bit) are recomputed by a second one.
 - **MULES limiter:** its tolerance test runs on the device and its iterations are one graph.
