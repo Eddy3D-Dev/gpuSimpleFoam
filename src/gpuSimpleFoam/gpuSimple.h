@@ -537,6 +537,10 @@ typedef struct
     int nCorr;                    /* PIMPLE nCorrectors (transient) */
     double pTolFinal, pRelTolFinal;   /* p_rghFinal, for the last corrector */
     int pMaxIterFinal;
+    int dpdt;                     /* transient sensibleEnthalpy with the
+                                     thermo's dpdt (yes by default): the
+                                     enthalpy equation takes -dpdt, dpdt =
+                                     fvc::ddt(p) after each corrector */
 } gsFluidControls;
 
 typedef struct

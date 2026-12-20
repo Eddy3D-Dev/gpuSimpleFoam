@@ -427,21 +427,6 @@ int main(int argc, char *argv[])
         {
             refuse("transient perfectGas (for now)");
         }
-        if (!internalE)
-        {
-            // foamRun's enthalpy equation takes -dpdt (dpdt = fvc::ddt(p),
-            // set in the pressure corrector), which the GPU's has not: with
-            // it the fields are 1e-3 of range from foamRun's. With
-            // `dpdt no` 1e-5 is left, cause not found (suspected: the
-            // Boussinesq enthalpy's p/rho part, as p changes over the PISO
-            // correctors).
-            refuse
-            (
-                "transient sensibleEnthalpy (hConst): the enthalpy equation's -dpdt term"
-                " is not on the GPU yet (a transient run takes sensibleInternalEnergy"
-                " with eConst)"
-            );
-        }
     }
     for (const word& f : {word("U"), heName})
     {
@@ -796,6 +781,9 @@ int main(int argc, char *argv[])
     fc.transient = transient ? 1 : 0;
     fc.backward = backward ? 1 : 0;
     fc.nCorr = nCorr;
+    // transient enthalpy: pressureWork(-dpdt), unless the thermo has dpdt no
+    fc.dpdt =
+        transient && !internalE && phys0.lookupOrDefault<Switch>("dpdt", true) ? 1 : 0;
     {
         const dictionary& sp = mesh.solution().solverDict(sel("p_rgh"));
         fc.pTolFinal = sp.lookup<scalar>("tolerance");

@@ -622,7 +622,7 @@ __global__ void kFluidDdtH
     const double* rhob, double* diag, double* rowSum, double* B,
     const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr,
     const double* h00 = nullptr, const double* K00 = nullptr,
-    const int upwindWork = 0
+    const int upwindWork = 0, const double* dpdt = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -673,7 +673,30 @@ __global__ void kFluidDdtH
         }
         S -= V*(s/V);
     }
+    if (dpdt)
+    {
+        // pressureWork(-dpdt) on the left: + V*dpdt in the source
+        S += V*dpdt[c];
+    }
     B[c] += S;
+}
+
+//- dpdt = fvc::ddt(p): Euler rDeltaT*(p - p0), or backward's
+//  rDeltaT*(coefft*p - coefft0*p0 + coefft00*p00)
+__global__ void kFluidDpdt
+(
+    const int n, const double rDeltaT, const DdtCoeffs dc, const double* p,
+    const double* p0, const double* p00, double* dpdt
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (dc.cT00 != 0)
+    {
+        dpdt[i] = rDeltaT*(dc.cT*p[i] - (dc.cT0*p0[i] - dc.cT00*p00[i]));
+        return;
+    }
+    dpdt[i] = rDeltaT*(p[i] - p0[i]);
 }
 
 //- phiHbyA += rhorAUf*ddtCorr(rho, U, phi), Euler, internal faces (the
