@@ -487,6 +487,13 @@ int gsGasInit
         sp->prevIters.assign(nS, 1);
         sp->rInit.assign(N, 0.0); sp->rFinal.assign(N, 0.0); sp->iters.assign(N, 0);
 
+        // gsSetFields evaluates U's boundary with the core's conditions,
+        // which do not know pressureInletOutletVelocity: evaluate it as
+        // OpenFOAM does when the momentum matrix is first built (from the
+        // flux and the cell values), and K with it
+        gsv::kVEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub);
+        kFluidK<<<blocks(m.nB), TPB>>>(m.nB, s.Ub, f.Kb);
+
         // psi, mu and kappa/Cp as the thermo has them at the start
         kGasProps<<<blocks(m.nC), TPB>>>(m.nC, g->mix, sp->Y, f.T, g->psi, f.mu, f.ahe);
         kGasProps<<<blocks(m.nB), TPB>>>(m.nB, g->mix, sp->Yb, f.Tb, g->psib, f.mub, f.aheb);
