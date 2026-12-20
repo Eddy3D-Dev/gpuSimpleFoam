@@ -61,6 +61,14 @@ struct State
     double* accS;
     std::vector<double> accSHost;
     int prevIters = 1;
+    //- species (gsSpeciesInit, gpuSpeciesFoam), NULL otherwise; with them the
+    //  energy equation's fvc::div(phi, K) and fvc::div(phi, p/rho) may be
+    //  upwind (0: linear), and a 2D mesh has the directions inv(tensorField)
+    //  adds and removes in fvc::reconstruct
+    gss::State* sp = nullptr;
+    int upwindK = 0, upwindWork = 0;
+    int rm[3] = {0, 0, 0};
+    ~State() { delete sp; }
 };
 
 } // namespace gsf
@@ -357,6 +365,12 @@ int gsFluidInit
 namespace
 {
 
+//- gsSpeciesHost.cuh: the old levels of Y at the start of a step, and the
+//  mass-fraction equations with normaliseY (multicomponentFluid::
+//  thermophysicalPredictor before its energy equation)
+void gsSpeciesOldTime(gsSolverImpl& s, gsf::State& f, const bool bdf);
+void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f);
+
 //- One SIMPLE iteration (rDeltaT 0) or one time step (Euler or backward)
 //  with nCorr PISO correctors, in foamRun's order
 int gsFluidAdvance
@@ -444,6 +458,10 @@ int gsFluidAdvance
                 GS_CUDA(cudaMemcpyAsync(f.k0, s.tk, dC, cudaMemcpyDeviceToDevice));
                 GS_CUDA(cudaMemcpyAsync(f.eps0, s.teps, dC, cudaMemcpyDeviceToDevice));
             }
+            if (f.sp)
+            {
+                gsSpeciesOldTime(s, f, bdf);
+            }
             if (bdf && !f.stepped)
             {
                 GS_CUDA(cudaMemcpyAsync(f.rho00, f.rho0, dC, cudaMemcpyDeviceToDevice));
@@ -505,7 +523,20 @@ int gsFluidAdvance
         const auto t1 = clock::now();
 
         // ------------------------------------------------ energy
+        if (f.sp)
+        {
+            // the mass fractions first, then the energy with the new composition
+            gsSpeciesSolve(s, f);
+            kSpHBoundary<<<blocks(m.nB), TPB>>>
+            (
+                m, f.sp->mix, f.bTFixed, f.sp->Y, f.sp->Yb, f.pAb, f.T, f.Tb, f.hb,
+                f.hGradB, f.pA
+            );
+        }
+        else
+        {
         kFluidHBoundary<<<blocks(m.nB), TPB>>>(m, f.th, f.bTFixed, f.pAb, f.T, f.Tb, f.hb, f.hGradB, f.pA);
+        }
         if (corrected)
         {
             kGradSca<<<blocks(m.nC), TPB>>>(m, f.h, f.hb, f.gradH);
@@ -516,7 +547,7 @@ int gsFluidAdvance
         (
             m, f.c.alphaH, f.c.boundedH, f.c.boundedK, s.phi, s.phiB,
             f.hLower, f.hUpper, f.hE, f.hIc, f.hBc, f.h, f.K, f.Kb, f.rho, s.U,
-            f.c.g[0], f.c.g[1], f.c.g[2], s.offC, f.hDiag, f.hRowSum, f.hRhs
+            f.c.g[0], f.c.g[1], f.c.g[2], s.offC, f.hDiag, f.hRowSum, f.hRhs, f.upwindK
         );
         if (tr || f.c.internalE)
         {
@@ -525,13 +556,27 @@ int gsFluidAdvance
             (
                 m, rDeltaT, f.rho, f.rho0, f.h0, f.K, f.K0, f.c.internalE,
                 s.phi, s.phiB, f.pA, f.pAb, f.rhob, f.hDiag, f.hRowSum, f.hRhs,
-                f.dcA, f.rho00, f.h00, f.K00
+                f.dcA, f.rho00, f.h00, f.K00, f.upwindWork
             );
         }
         gsFluidSolveH(s, f, frep->hInitial, frep->hFinal, frep->hIters);
         kFluidHEval<<<blocks(m.nB), TPB>>>(m, f.bTFixed, f.h, f.hGradB, f.hb);
+        if (f.sp)
+        {
+            kSpThermoCells<<<blocks(m.nC), TPB>>>
+            (
+                m.nC, f.sp->mix, f.sp->Y, f.h, f.pA, f.T, f.rhoT, f.mu, f.ahe
+            );
+            kSpThermoB<<<blocks(m.nB), TPB>>>
+            (
+                m.nB, f.sp->mix, f.bTFixed, f.sp->Yb, f.pAb, f.Tb, f.hb, f.rhoTb, f.mub, f.aheb
+            );
+        }
+        else
+        {
         kFluidThermoCells<<<blocks(m.nC), TPB>>>(m.nC, f.th, f.h, f.pA, f.T, f.rhoT, f.mu, f.ahe);
         kFluidThermoB<<<blocks(m.nB), TPB>>>(m.nB, f.th, f.bTFixed, f.pAb, f.Tb, f.hb, f.rhoTb, f.mub, f.aheb);
+        }
         if (ras)
         {
             kFTNu<<<blocks(m.nC), TPB>>>(m.nC, f.mu, f.rhoT, f.nu);
@@ -645,7 +690,7 @@ int gsFluidAdvance
         kFluidNetForce<<<blocks(m.nC), TPB>>>
         (
             m, corrected, f.c.alphaNetForce, s.p, s.gP, s.fcP, f.rhorAUf, f.ghGradRhof,
-            s.pic, s.pbc, f.rhorAUfB, f.ghGradRhofB, f.netForce
+            s.pic, s.pbc, f.rhorAUfB, f.ghGradRhofB, f.netForce, f.rm[0], f.rm[1], f.rm[2]
         );
         kFluidUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, f.netForce, s.U);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);

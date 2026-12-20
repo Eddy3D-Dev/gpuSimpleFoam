@@ -128,7 +128,7 @@ but staleness is measurable per solve.
 
 `gpuAMG yes;` in the `p` solver dictionary solves p with gpuSimpleFoam's own solver
 (`src/gpuSimpleFoam/gsAmg.cuh`) instead of AmgX. The `amgx*` keywords are then not used.
-It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler` or `backward`, gpuVoFFoam):
+It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler` or `backward`, gpuSpeciesFoam, gpuVoFFoam):
 each AmgX solve there is a series of passes, and their kernel launches and host
 synchronisations cost more than the arithmetic below a few hundred thousand cells. On the
 refined `hotRoomBoussinesq` (32,000 cells) gpuAMG took 0.020 s per step against AmgX's
@@ -768,6 +768,149 @@ steady `hConst` run was 4e-6 of range from `foamRun` after two iterations and 1e
 
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.
+
+## gpuSpeciesFoam: species (experimental)
+
+`gpuSpeciesFoam` is `foamRun -solver multicomponentFluid` for inert species, with each time
+step on the GPU: the momentum predictor, the mass-fraction equations, the energy equation and
+the thermo update with the mixture, and the buoyant pressure correctors. It is built like
+`gpuFluidFoam`: OpenFOAM's own `multicomponentFluid` solver object reads and sets up the
+case and writes the fields, and the momentum, energy and pressure kernels are
+`gpuFluidFoam`'s. Run it in the case directory in place of `foamRun`.
+
+It is the first step of OpenFOAM's `multicomponentFluid` module on the GPU (no reactions, no
+inlets, no ideal gas yet). For now it takes:
+
+| | |
+|---|---|
+| Time | transient, `Euler` or `backward`, one outer corrector and `nCorrectors` (1 to 8) PISO correctors, no relaxation; a fixed `deltaT` or `adjustTimeStep yes` with `maxCo` and `maxDeltaT`, as `gpuFluidFoam` |
+| Species | two or more, inert (`reactionModel none`, or no `reactionProperties`); the `defaultSpecie` is not solved: after the others, `max(1 - their sum, 0)`, each of them first clipped at 0 (`normaliseY`) |
+| Thermo | `heRhoThermo`, `multicomponentMixture` (the mixture by coefficients: `rho` by volume, `Cp`, `hsRef` and `mu` by mass fraction, `1/Pr` harmonically), `const` transport with a constant `Pr`, `hConst` or `eConst`, `rhoConst`, `sensibleInternalEnergy` |
+| Transport | laminar (`Stokes`), `unityLewisFourier` (the default): the species' diffusivity `kappa/Cp`, the energy's `kappa/Cv` |
+| `div(phi,Yi_h)` | `Gauss multivariateIndependent` with, by field name as OpenFOAM looks it up, `upwind` or `vanLeer` for each solved specie (one limiter per face per specie), `upwind` for `e`, `upwind` or `linear` for the pressure work `(p\|rho)` |
+| Other schemes | `Gauss linear` gradients; `Gauss upwind` or `Gauss linearUpwind grad(U)` for U and `Gauss linear` or `Gauss upwind` for K, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
+| Mesh | 3D, or 2D with `empty` patches |
+| Boundaries | walls and patches (a closed box): every specie `zeroGradient`, U `noSlip`, `slip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value or `zeroGradient` |
+| Pressure solver | gpuAMG (the default) or AmgX (`gpuAMG no;` in `p_rgh`) |
+
+Anything else is refused by name at start-up, before OpenFOAM builds the case: steady runs
+and other time schemes; `sensibleEnthalpy` (its `-dpdt` term, as in `gpuFluidFoam`);
+`coefficientWilkeMulticomponentMixture`, `valueMulticomponentMixture` and `pureMixture`;
+`perfectGas` and every other equation of state; `janaf`, `sutherland`, a `const` transport
+with `kappa`; a specie's `massFraction`; a single specie; `Fickian`, `MaxwellStefan` and any
+other thermophysical transport model; any reaction model; RAS and LES; `limitedLinear` and
+every limiter but `vanLeer`; another multivariate scheme or a plain one for
+`div(phi,Yi_h)`; a table without an entry for a field it is asked for; limited gradients;
+species that are not `zeroGradient` (`fixedValue`, `inletOutlet`), inlets and outlets,
+symmetry and coupled patches; equation relaxation of U, e or a specie (factor 1 is taken
+for U, e and an `upwind` specie); `nOuterCorrectors` above 1, `momentumPredictor no`,
+`transonic`, `consistent`, `minIter`; `fvModels`, `fvConstraints`, MRF and moving meshes;
+a `backward` restart from `*_0` fields.
+
+**How it follows OpenFOAM.** `multicomponentFluid::thermophysicalPredictor` solves, for
+each specie but the default one,
+`fvm::ddt(rho, Yi) + mvConvection->fvmDiv(phi, Yi) - fvm::laplacian(DEff, Yi) == 0` with
+the solver `Yi`, calls `normaliseY`, then solves the energy equation and calls
+`thermo.correct()`. The species do not read each other within a step, so the GPU sweeps
+them together: `kJacobiResN` is the three-component velocity sweep for any number of
+components, each specie stopping at the sweep where OpenFOAM's normalised residual meets
+its tolerance. Mass fractions are a structure of arrays, `Y[i*nCells + c]`. With no limiter
+the species share one matrix (only the right-hand sides differ); with `vanLeer` on any of
+them each has its own. `vanLeer` is `LimitedScheme` with `NVDTVD::r` from `fvc::grad(Yi)` of
+the upwind cell, and the weights `limiter*lambda + (1 - limiter)*pos0(phi)` go into the
+matrix, as `gaussConvectionScheme::fvmDiv` puts them. The mixture is built per cell and per
+boundary face in the order `coefficientMulticomponentMixture::thermoMixture` adds the
+species up, and `hConst` with internal energy takes `es = hs - p/rho`. On a 2D mesh
+`fvc::reconstruct` inverts its tensor as `inv(tensorField)` does, with 1 added on the
+diagonal of the empty direction and taken off again.
+
+**Validation.** OpenFOAM's `lockExchange` tutorial (8,000 cells, 2D, two liquids of
+density 990 and 1000 behind a lock, `backward`, `adjustTimeStep` with `maxCo 0.5`,
+`nCorrectors 2`, `linearUpwind` for U, upwind for K and the pressure work, slip walls) and
+variants of it, with `relTol 0` and every tolerance 1e-14 (U, e and Yi PBiCGStab/DILU,
+p_rgh PCG/DIC in `foamRun`; on the GPU gpuAMG stops between 1e-14 and 1.4e-13), 13 to 26
+time steps from rest. Each number is the largest difference at either of two write times,
+relative to the field's range in `foamRun` (RTX 4000 Ada, Linux). The control is the same
+run on the GPU with one species property changed by 1%; the last column is `foamRun`
+against itself with other linear solvers (smoothSolver GaussSeidel, GAMG) at the same
+tolerances, the largest of any field.
+
+| Case | Steps | U | p_rgh | T | sludge | rho | phi | Control | foamRun against itself |
+|---|---|---|---|---|---|---|---|---|---|
+| sludge `upwind`, the rest as shipped | 26 | 1.4e-12 | 8.2e-12 | (1) | 7.7e-12 | 7.7e-12 | 1.4e-12 | sludge `mu`: 2e-6 to 4e-6 | 1.6e-11 |
+| as shipped (sludge `vanLeer`) | 26 | 5.7e-8 | 1.2e-6 | (1) | 1.1e-6 | 1.1e-6 | 5.3e-8 | sludge `mu`: 1e-6 to 4e-6 | 1.5e-6 |
+| a smooth start (2), as shipped (`vanLeer`) | 19 | 8.8e-13 | 6.3e-12 | (1) | 2.7e-12 | 2.8e-12 | 1.0e-12 | sludge `mu`: 3e-8 to 9e-6 | 7.1e-12 |
+| the same, sludge `upwind` | 19 | 9.6e-13 | 6.8e-12 | (1) | 1.4e-11 | 1.4e-11 | 9.9e-13 | sludge `mu`: 3e-8 to 9e-6 | 2.8e-11 |
+| smooth, every property different, T 297 to 323 K (3), `vanLeer` | 16 | 2.2e-12 | 9.8e-12 | 1.5e-11 | 8.6e-12 | 8.7e-12 | 2.5e-12 | sludge `mu`: 4e-7 to 2e-6 | 7.8e-11 |
+| (3), sludge `upwind` | 16 | 4.5e-12 | 1.7e-11 | 1.5e-11 | 1.8e-11 | 1.7e-11 | 4.9e-12 | sludge `mu`: 4e-7 to 2e-6 | 1.1e-10 |
+| (3) with `eConst` (`Cv`, `esRef`) | 16 | 2.2e-12 | 1.0e-11 | 1.5e-11 | 8.6e-12 | 8.7e-12 | 2.5e-12 | sludge `Cv`: T 5e-5 (4) | 7.8e-11 |
+| (3) with `Euler`, `nCorrectors 3`, U `upwind`, K and `(p\|rho)` `linear` | 16 | 3.3e-13 | 3.6e-12 | 1.5e-11 | 7.5e-12 | 7.5e-12 | 8.5e-13 | sludge `Pr`: 3e-8 to 1e-7 | 4.8e-11 |
+| (3) with `bounded Gauss` for U and K | 16 | 2.2e-12 | 1.1e-11 | 1.4e-11 | 8.2e-12 | 8.3e-12 | 2.5e-12 | sludge `mu`: 4e-7 to 2e-6 | 6.1e-11 |
+| (3) with the floor at a fixed 330 K, a lid moving at 0.05 m/s and a `noSlip` wall | 16 | 2.2e-12 | 1.0e-11 | 1.5e-11 | 8.6e-12 | 8.7e-12 | 2.5e-12 | sludge `mu`: 7e-6 to 6e-5 | 7.8e-11 |
+| (3) with a fixed `deltaT 0.02` | 20 | 4.3e-12 | 1.0e-10 | 8.0e-12 | 6.3e-12 | 6.0e-12 | 4.5e-12 | sludge `Cp`: T 7e-6 (4) | 5.3e-11 |
+| (3) with a third specie, `brine` `upwind` beside sludge `vanLeer` | 15 | 7.3e-13 | 6.7e-12 | 1.4e-11 | 7.6e-12 | 7.8e-12 | 6.7e-13 | brine `rho`: 6e-4 to 2e-2 | 1.2e-11 |
+| the same, both `upwind` (one matrix) | 15 | 4.5e-12 | 2.6e-11 | 1.4e-11 | 1.4e-11 | 1.4e-11 | 4.6e-12 | brine `mu`: 1e-8 to 6e-7 | 1.5e-11 |
+| (3) on the box sheared and 3D (60 x 24 x 6 cells, walls all round, non-orthogonality up to 33 degrees), `vanLeer` | 13 | 1.1e-12 | 5.9e-12 | 3.9e-12 | 6.9e-12 | 6.8e-12 | 2.6e-12 | sludge `mu`: 1e-6 to 8e-6 | 2.9e-11 |
+| the same, sludge `upwind` | 13 | 2.2e-12 | 1.0e-11 | 3.9e-12 | 4.4e-12 | 3.9e-12 | 5.4e-12 | sludge `mu`: 1e-6 to 8e-6 | 2.4e-11 |
+| (3) started from its own flow at t = 1 s with that `phi` | 15 | 3.7e-12 | 2.2e-11 | 1.5e-11 | 1.1e-11 | 1.2e-11 | 3.9e-12 | sludge `mu`: 4e-7 to 2e-6 | 2.5e-10 |
+
+(1) In the tutorial T is 300 K everywhere and moves by 7e-5 K: the two runs write the same
+T to the last of 15 digits (1e-12 K). (2) `sludge = 0.5 - 0.4 tanh((x - 5)/0.8) (1 + 0.2
+cos(pi y/2))` in place of the step. (3) The smooth start with densities 1100 and 950,
+`Cp` 3800 and 4195, `hsRef` 1000 and 0, `mu` 5e-2 and 2e-2, `Pr` 7 and 2, and
+`T = 300 + 20 sludge + 3 sin(pi x/5)`. (4) With `rhoConst` nothing but T depends on `Cp`.
+In the three-specie rows `brine` (density 1200, `Cp` 3000, `hsRef` -500, `mu` 8e-2, `Pr`
+4; a blob of up to 0.3) agrees within 1.2e-12 and `water`, the default specie, as sludge.
+
+The initial residuals agree with `foamRun`'s in every solve of these runs to 10.5 to 12.7
+digits for U, 9.8 to 11.8 for the species, 10.3 to 12.4 for e where T varies and 7.1 to
+10.8 for p_rgh, and the two logs print the same `deltaT` in every step. Every row but the
+second is within 1e-10 (p_rgh 1.02e-10 at the first write of the fixed-step row, 2e-12 at
+the second), and within what `foamRun` does to itself or close to it.
+
+**`vanLeer` beside a plateau at 1: the tutorial as shipped.** In the second row the two
+runs agree after the first step (2.8e-14 for sludge) and are 1.7e-6 apart after the second,
+where they stay, and `foamRun` is as far from itself (1.5e-6) when only its linear solvers
+change. The limiter is a function of `r = 2 (d & grad(Y))/(Y_N - Y_P) - 1`. Where the
+sludge is 1 up to its last digits, as it is behind the lock, both differences are a few
+units of round-off, their ratio is anything, and the limiter is anything between 0 and 2.
+That is harmless while the field stays flat there; next to the front it is not, because the
+weights go into the matrix and the new field is no longer flat. So the result of the
+tutorial depends on the last bits its linear solver leaves, at 1e-6 of range, in OpenFOAM
+itself, and no second implementation can agree with it more closely. With the smooth
+start, where no difference is at round-off, the same code agrees within 3e-12 (third row),
+and with `upwind` in the tutorial itself within 8e-12 (first row). On the side where the
+sludge is 0 there is no such effect: near zero the differences keep their relative
+precision.
+
+With every tolerance 1e-13 in place of 1e-14 the rows other than the second agree within
+2e-10 (p_rgh 8e-10 in one), and `foamRun` is 2e-10 to 9e-10 from itself: in this case the
+tolerance is what limits the agreement, so the table takes 1e-14. Where e is nearly uniform
+(the tutorial's T), the GPU's Jacobi sweep cannot reduce its true residual to these
+tolerances and runs to `maxIter`; `foamRun`'s PBiCGStab stops on its recursive residual
+after one to three iterations. It does not happen at the tutorial's own tolerances.
+
+**Other programs.** gpuFluidFoam (the steady laminar and `kEpsilon` `hotRoomBoussinesqSteady`
+cases, `buoyantCavity`, the transient `hotRoomBoussinesq`, and a case with `backward`,
+`adjustTimeStep`, slip walls, `linearUpwind` and three correctors), gpuSimpleFoam
+(`pitzDailySteady`), gpuPimpleFoam (`pitzDaily`) and gpuVoFFoam (`damBreakLaminar`), before
+and after the species: the two steady `hotRoomBoussinesqSteady` cases and `pitzDailySteady`
+write the same files to the last bit. The others are not repeatable to the last bit (the
+reductions add in the order the GPU schedules them): from the build before they differ by
+1.2e-9 (`buoyantCavity`), 1.1e-12, 5.8e-14, 1.4e-7 (`pitzDaily`, in p) and 7.2e-11 of range,
+and that build from its own rerun by 1.4e-9, 1.1e-12, 7.9e-14, 1.0e-6 and 1.3e-10.
+
+**Speed.** At the tutorial's own tolerances its 8,000 cells take 1.7 s on the GPU and
+3.9 s in `foamRun` on one core for the first 20 s (293 steps); with the mesh refined four
+times each way (128,000 cells), 210 steps to t = 5 s take 3.3 s against 69 s.
+At those tolerances the two end 2e-3 to 1e-2 of range apart, which is how far `foamRun` moves
+when its p_rgh solver is PCG instead of GAMG (2e-3 to 8e-3, and 4e-3 to 1e-2 on the finer
+mesh).
+
+Next (the species plan's S2): the ideal-gas mixture (`hePsiThermo`, `janaf`, `sutherland`,
+`perfectGas`), inlets and outlets, `limitedLinear`, then reactions. The per-specie iterate
+ring (five buffers per solved specie) is to become a frozen flag per specie before large
+mechanisms.
 
 ## gpuVoFFoam: volume of fluid (experimental)
 

@@ -599,6 +599,59 @@ GS_API int gsFluidGetTurbulence
     gsSolver s, double* alphat, double* alphatB, double* kB, double* epsB, double* nutB
 );
 
+/* ------------------------------------------- gpuSpeciesFoam: species */
+
+/* gpuSpeciesFoam: OpenFOAM 14's multicomponentFluid module (foamRun -solver
+   multicomponentFluid) with inert species: heRhoThermo, multicomponentMixture
+   (the coefficient mixture), const transport, hConst or eConst, rhoConst,
+   sensibleInternalEnergy, unityLewisFourier, transient. gsCreate, gsSetFields
+   and gsFluidInit as for gpuFluidFoam (transient, internalE 1, Boussinesq
+   with beta 0, any specie's coefficients: the mixture replaces them), then
+   gsSpeciesInit; gsFluidStep then also solves the mass fractions, before the
+   energy equation. */
+
+/* div(phi,Yi) of multivariateIndependent, per specie */
+enum
+{
+    GS_SPECIES_UPWIND = 0,
+    GS_SPECIES_VANLEER = 1
+};
+
+typedef struct
+{
+    int nSpecies;                 /* with the default specie */
+    int defaultSpecie;            /* not solved: 1 - the sum of the others */
+    /* per specie (nSpecies each) */
+    const double* rho;            /* rhoConst */
+    const double* Cp;             /* hConst Cp, or eConst Cv */
+    const double* hsRef;          /* hConst hsRef, or eConst esRef */
+    const double* mu;             /* constTransport mu */
+    const double* rPr;            /* constTransport 1/Pr */
+    const int* limiter;           /* GS_SPECIES_UPWIND or GS_SPECIES_VANLEER */
+    int hConstE;                  /* hConst with internal energy: es = hs - p/rho */
+    int upwindK;                  /* fvc::div(phi,K) Gauss upwind (0: linear) */
+    int upwindWork;               /* fvcDiv(phi, p/rho) upwind (0: linear) */
+    int rm[3];                    /* 1: a direction without faces (2D), as
+                                     inv(tensorField) finds from cell 0 */
+    double YTolerance, YRelTol;   /* the Yi solver */
+    int YMaxIter;
+} gsSpeciesControls;
+
+/* Y: nSpecies*nCells, specie i in cell c at Y[i*nCells + c]; Yb the same on
+   the boundary faces (every specie zeroGradient); dC: C_neighbour - C_owner of
+   every internal face (3 each), the limiter's d. */
+GS_API int gsSpeciesInit
+(
+    gsSolver s, const gsSpeciesControls* c, const double* Y, const double* Yb,
+    const double* dC
+);
+
+GS_API int gsSpeciesGetFields(gsSolver s, double* Y, double* Yb);
+
+/* The last step's Yi solves, per specie (nSpecies each; the default
+   specie's entries are left alone) */
+GS_API int gsSpeciesGetReport(gsSolver s, double* initial, double* final, int* iters);
+
 /* ---------------------------------------------------- gpuVoFFoam: VoF */
 
 /* alpha's boundary conditions */

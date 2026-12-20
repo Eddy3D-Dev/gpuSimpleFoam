@@ -42,6 +42,7 @@
 #include "gsKEpsilon.cuh"
 #include "gsKOmegaSST.cuh"
 #include "gsFluid.cuh"
+#include "gsSpecies.cuh"
 #include "gsFluidTurb.cuh"
 
 
@@ -3002,6 +3003,7 @@ int gsEnergyGetFields(gsSolver sp, double* T, double* Tb, double* Ts, double* Tw
 } // extern "C"
 
 #include "gsFluidHost.cuh"
+#include "gsSpeciesHost.cuh"
 #include "gsVoF.cuh"
 #include "gsVoFFlow.cuh"
 

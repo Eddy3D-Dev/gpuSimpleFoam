@@ -29,6 +29,8 @@ struct FluidThermo
     double R;                     // specie::R() = RR/molWeight
     int internalE;                // sensibleInternalEnergy with eConst (Cp
                                   // holds Cv, hsRef esRef); EoS::e is 0
+    int hConstE;                  // sensibleInternalEnergy with hConst
+                                  // (species): es = hs - p/rho (HtoEthermo.H)
 };
 
 //- Boussinesq::rho, perfectGas::rho = p/(R*T)
@@ -51,6 +53,14 @@ __device__ inline double fPsi(const FluidThermo& t, const double T)
 //  Boussinesq and 0 for perfectGas
 __device__ inline double fHs(const FluidThermo& t, const double p, const double T)
 {
+    if (t.hConstE)
+    {
+        // hConstThermo::hs = Cp*(T - Tref) + hsRef + EoS::h (p/rho), then
+        // es = hs - p/rho
+        const double rho = fRho(t, p, T);
+        const double hs = t.Cp*(T - t.Tref) + t.hsRef + p/rho;
+        return hs - p/rho;
+    }
     return t.Cp*(T - t.Tref) + t.hsRef
       + ((t.perfectGas || t.internalE) ? 0.0 : p/fRho(t, p, T));
 }
@@ -247,7 +257,8 @@ __global__ void kFluidHCells
     const double* ic, const double* bc, const double* h,
     const double* K, const double* Kb, const double* rho, const double* U,
     const double g0, const double g1, const double g2,
-    double* offC, double* diag, double* rowSum, double* B
+    double* offC, double* diag, double* rowSum, double* B,
+    const int upwindK = 0
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -259,7 +270,9 @@ __global__ void kFluidHCells
         const int f = ee >= 0 ? ee : ~ee;
         const int o = m.own[f], n = m.nei[f];
         const double wf = m.w[f];
-        const double Kf = wf*K[o] + (1.0 - wf)*K[n];
+        // Gauss linear, or Gauss upwind (the weights pos0(phi))
+        const double Kf =
+            upwindK ? (phi[f] >= 0 ? K[o] : K[n]) : wf*K[o] + (1.0 - wf)*K[n];
         if (ee >= 0)
         {
             D0 -= lower[f];
@@ -447,7 +460,7 @@ __global__ void kFluidNetForce
     const DMesh m, const int useCorr, const double alpha, const double* p,
     const double* g, const double* fc, const double* rhorAUf, const double* ghGradRhof,
     const double* pic, const double* pbc, const double* rhorAUfB, const double* ghGradRhofB,
-    double* netForce
+    double* netForce, const int rm0 = 0, const int rm1 = 0, const int rm2 = 0
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -484,8 +497,16 @@ __global__ void kFluidNetForce
             v[i] += sh*ff;
         }
     }
+    // inv(tensorField) on a 2D or 1D mesh: 1 on the diagonal of each empty
+    // direction, taken off the inverse again
+    if (rm0) T[0] += 1;
+    if (rm1) T[4] += 1;
+    if (rm2) T[8] += 1;
     double r[9];
     fluidInv3(T, r);
+    if (rm0) r[0] -= 1;
+    if (rm1) r[4] -= 1;
+    if (rm2) r[8] -= 1;
     for (int i = 0; i < 3; i++)
     {
         const double nf = r[3*i]*v[0] + r[3*i+1]*v[1] + r[3*i+2]*v[2];
@@ -600,7 +621,8 @@ __global__ void kFluidDdtH
     const double* phi, const double* phiB, const double* p, const double* pb,
     const double* rhob, double* diag, double* rowSum, double* B,
     const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr,
-    const double* h00 = nullptr, const double* K00 = nullptr
+    const double* h00 = nullptr, const double* K00 = nullptr,
+    const int upwindWork = 0
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -638,7 +660,10 @@ __global__ void kFluidDdtH
             const int f = e >= 0 ? e : ~e;
             const int o = m.own[f], n = m.nei[f];
             const double wf = m.w[f];
-            const double pf = wf*(p[o]/rho[o]) + (1.0 - wf)*(p[n]/rho[n]);
+            const double pf =
+                upwindWork
+              ? (phi[f] >= 0 ? p[o]/rho[o] : p[n]/rho[n])
+              : wf*(p[o]/rho[o]) + (1.0 - wf)*(p[n]/rho[n]);
             s += e >= 0 ? phi[f]*pf : -phi[f]*pf;
         }
         for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
