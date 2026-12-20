@@ -91,7 +91,9 @@ __global__ void kVPFaces
       + S[1]*lin(w, U0[3*o+1], U0[3*n+1])
       + S[2]*lin(w, U0[3*o+2], U0[3*n+2]);
     const double phiCorr = phi0[f] - sU0;
-    const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    // small is OpenFOAM's: the machine epsilon (doubleScalarSmall)
+    const double coeff =
+        1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 2.220446049250313e-16), 1.0);
     const double ddtCorr = coeff*rDeltaT*phiCorr;
     const double dc = m.nodc[f];
     const double snA = dc*(a[n] - a[o]);

@@ -619,7 +619,9 @@ __global__ void kFluidDdtCorr
         sU += m.Sf[3*f+j]*(wf*(rho0[o]*U0[3*o+j]) + (1.0 - wf)*(rho0[n]*U0[3*n+j]));
     }
     const double phiCorr = phi0[f] - sU;
-    const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    // small is OpenFOAM's: the machine epsilon (doubleScalarSmall)
+    const double coeff =
+        1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 2.220446049250313e-16), 1.0);
     phiHbyA[f] += rhorAUf[f]*(coeff*rDeltaT*phiCorr);
 }
 

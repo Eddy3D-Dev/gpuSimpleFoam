@@ -784,7 +784,9 @@ __global__ void kDdtCorr
         }
     }
     const double phiCorr = phi0[f] - sU;
-    const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    // small is OpenFOAM's: the machine epsilon (doubleScalarSmall)
+    const double coeff =
+        1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 2.220446049250313e-16), 1.0);
     const double corr =
         cT00 != 0
       ? (cT0*phi0[f] - cT00*phi00[f]) - (cT0*sU - cT00*sU00)
