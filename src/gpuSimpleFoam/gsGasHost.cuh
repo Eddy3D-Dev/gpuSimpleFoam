@@ -501,10 +501,14 @@ int gsGasInit
         sp->offC = alloc(nnz);
         sp->diag = alloc(std::max(nS, 1)*nC); sp->rowSum = alloc(std::max(nS, 1)*nC);
         sp->B = alloc(std::max(nS, 1)*nC);
-        sp->ring.resize(gsSolverImpl::maxBatch + 1);
+        sp->ring.resize(gsSolverImpl::nRing);
         for (double*& r : sp->ring) r = alloc(std::max(nS, 1)*nC);
         const int maxSweeps = std::max(c->YMaxIter, 1) + 3;
-        sp->accHost.assign(3*size_t(std::max(nS, 1))*(maxSweeps + 2), 0.0);
+        // one JStop state slot per specie, then the residual slots
+        sp->accHost.assign
+        (
+            size_t(std::max(nS, 1)) + 3*size_t(std::max(nS, 1))*(maxSweeps + 2), 0.0
+        );
         sp->acc = alloc(sp->accHost.size());
         sp->prevIters.assign(nS, 1);
         sp->rInit.assign(N, 0.0); sp->rFinal.assign(N, 0.0); sp->iters.assign(N, 0);

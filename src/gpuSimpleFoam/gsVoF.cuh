@@ -318,15 +318,29 @@ __global__ void kVLimInit
 }
 
 //- MULES::limiter, iteration j > 0: the cell lambdas from the sums of
-//  lambda*phiCorr
+//  lambda*phiCorr. With a tolerance (lim, see gsVoFLimiter) the iteration
+//  first looks at iteration j-1's largest change: below tol the limiter has
+//  converged, lim[0] = j records the iterations it took and the rest of
+//  them do nothing, as the host's loop broke off there. In the limiter's
+//  graph (ctl) kVLimNext has made that test.
 __global__ void kVLimCells
 (
     const DMesh m, const double* lambda, const double* phiCorr,
     const double* psiMaxn, const double* psiMinn, const double* sumPhip,
-    const double* mSumPhim, double* lamM, double* lamP
+    const double* mSumPhim, double* lamM, double* lamP,
+    double* lim, const int j, const double tol, const double* ctl
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (lim && !ctl)
+    {
+        if (lim[0] != 0) return;
+        if (lim[j] < tol)
+        {
+            if (c == 0) lim[0] = j;
+            return;
+        }
+    }
     if (c >= m.nC) return;
     double slp = 0, mslm = 0;
     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
@@ -354,15 +368,23 @@ __global__ void kVLimCells
 }
 
 //- MULES::limiter, the face lambdas, and the largest change weighted by
-//  phiCorr's residual (acc, when tol > 0)
+//  phiCorr's residual (acc, when tol > 0); nothing once the limiter has
+//  converged (lim[0] != 0, kVLimCells). In the limiter's graph (ctl) the
+//  iteration j and rDeltaT come from ctl[0..1] and acc is lim[1 + j].
 __global__ void kVLimFaces
 (
-    const DMesh m, const double rDeltaT, const double tol, const double* phiBD,
+    const DMesh m, double rDeltaT, const double tol, const double* phiBD,
     const double* phiCorr, const double* lamM, const double* lamP, double* lambda,
-    double* acc
+    double* acc, double* lim, const double* ctl
 )
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (ctl)
+    {
+        acc = lim + 1 + int(ctl[0]);
+        rDeltaT = ctl[1];
+    }
+    else if (lim && lim[0] != 0) return;
     if (i >= m.nF + m.nB) return;
     const double pc = phiCorr[i];
     const double l0 = lambda[i];
@@ -393,6 +415,43 @@ __global__ void kVLimFaces
         }
     }
 }
+
+//- The alpha step's report and limiter slots: zero, and rDeltaT in each
+//  limiter call's ctl[1] (calls of nLim slots after 3, ctl at 1 + nIter)
+__global__ void kVLimSlots
+(
+    double* s, const int n, const int nCalls, const int nLim, const int nIter,
+    const double rDeltaT
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int k = (i - 3)/nLim, o = (i - 3) - k*nLim;
+    s[i] = (i >= 3 && k < nCalls && o == 2 + nIter) ? rDeltaT : 0.0;
+}
+
+#if CUDART_VERSION >= 12040
+#define GSV_LIMITER_GRAPH 1
+//- After limiter iteration j = ctl[0] (the limiter's graph): with a
+//  tolerance, stop if its largest change is below it (lim[0] = j + 1, the
+//  iterations taken, as the host's loop broke off); stop after nIter
+__global__ void kVLimNext
+(
+    double* lim, double* ctl, const int nIter, const double tol,
+    cudaGraphConditionalHandle h
+)
+{
+    const int j = int(ctl[0]);
+    bool go = j + 1 < nIter;
+    if (tol > 0 && lim[1 + j] < tol)
+    {
+        lim[0] = j + 1;
+        go = false;
+    }
+    ctl[0] = j + 1;
+    cudaGraphSetConditional(h, go ? 1u : 0u);
+}
+#endif
 
 //- explicit: psiPhi = phiBD + lambda*phiCorr; else phiCorr *= lambda
 __global__ void kVLimApply
@@ -493,16 +552,60 @@ __global__ void kVMatCells
     sumA[c] = sa;
 }
 
-//- One Jacobi sweep of the predictor's matrix, with the sums of OpenFOAM's
-//  normalised residual of x (acc[0] |b - Ax|, acc[1] |Ax - xRef sumA| +
-//  |b - xRef sumA|) for xRef = acc[3]/nC
-__global__ void kVJacobi
+__global__ void kVSumX(const int n, const double* x, double* acc)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(acc + 3, x[i]);
+}
+
+//- The predictor's stopping test (gsVoFSolve's), made on the device as JStop
+//  makes OpenFOAM's: sweep i >= 1 reads sweep i - 1's residual and, if that
+//  iterate is accepted, copies it forward (xPrev) and records 1 + i in
+//  *state; later sweeps do nothing
+struct VStop
+{
+    double tol, relTol;
+    int minIter, maxIter;
+    double* state;
+};
+
+//- One Jacobi sweep i of the predictor's matrix, with the sums of OpenFOAM's
+//  normalised residual of its input x, in slots of 4 per sweep at acc + 4i:
+//  |b - Ax|, |Ax - xRef sumA| + |b - xRef sumA| for xRef = sum(x)/nC, -,
+//  sum(x); the output's sum goes to sweep i + 1's. The solve stops on the
+//  device (VStop).
+__global__ void kVJacobiStop
 (
     const DMesh m, const double* diag, const double* lower, const double* upper,
-    const double* src, const double* sumA, const double* x, double* xn, double* acc
+    const double* src, const double* sumA, const double* xPrev, const double* x,
+    double* xn, double* acc, int i, const VStop vs, const JRing jr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (jr.ctl)
+    {
+        i = int(jr.ctl[0]);
+        xPrev = jr.r[(i + 2) % 3];
+        x = jr.r[i % 3];
+        xn = jr.r[(i + 1) % 3];
+    }
+    if (i > 0)
+    {
+        const double st = *vs.state;
+        if (st > 0 && st < i) return;
+        const int j = i - 1;
+        const double r0 = acc[0]/(acc[1] + 1e-20);
+        const double r = acc[4*j]/(acc[4*j + 1] + 1e-20);
+        const bool done =
+            j >= vs.minIter
+         && (r < vs.tol || (vs.relTol > 0 && r < vs.relTol*r0) || j >= vs.maxIter);
+        if (done)
+        {
+            if (c < m.nC) xn[c] = xPrev[c];
+            if (c == 0) *vs.state = i;
+            return;
+        }
+    }
     if (c >= m.nC) return;
     double off = 0;
     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
@@ -511,17 +614,14 @@ __global__ void kVJacobi
         if (e >= 0) off += upper[e]*x[m.nei[e]];
         else off += lower[~e]*x[m.own[~e]];
     }
+    double* a = acc + 4*i;
     const double Ax = diag[c]*x[c] + off;
-    const double pA = (acc[3]/m.nC)*sumA[c];
-    atomicAdd(acc, fabs(src[c] - Ax));
-    atomicAdd(acc + 1, fabs(Ax - pA) + fabs(src[c] - pA));
-    xn[c] = (src[c] - off)/diag[c];
-}
-
-__global__ void kVSumX(const int n, const double* x, double* acc)
-{
-    const int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i < n) atomicAdd(acc + 3, x[i]);
+    const double pA = (a[3]/m.nC)*sumA[c];
+    atomicAdd(a, fabs(src[c] - Ax));
+    atomicAdd(a + 1, fabs(Ax - pA) + fabs(src[c] - pA));
+    const double v = (src[c] - off)/diag[c];
+    xn[c] = v;
+    atomicAdd(a + 4 + 3, v);
 }
 
 //- fvMatrix::flux(): upper x_N - lower x_P; boundary internalCoeffs x_P -
@@ -593,7 +693,15 @@ __global__ void kVFill(const int n, const double x, double* y)
     if (i < n) y[i] = x;
 }
 
-//- sum(alpha V), min, max into acc[0..2] (a report only)
+//- sum(alpha V), min, max into acc[0..2] (a report only), from 0, 1e300 and
+//  -1e300 (thread 0 of a single block, init)
+__global__ void kVStatsInit(double* acc)
+{
+    acc[0] = 0;
+    acc[1] = 1e300;
+    acc[2] = -1e300;
+}
+
 __global__ void kVStats(const DMesh m, const double* a, double* acc)
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -617,6 +725,22 @@ struct Impl
     double *psiMaxn, *psiMinn, *sumPhip, *mSumPhim, *lamM, *lamP, *acc;
     // semi-implicit predictor
     double *lower = nullptr, *upper, *ic, *bc, *diag, *src, *sumA, *xn, *a10, *ab10;
+    // its Jacobi sweeps, which stop on the device: a third iterate, the state
+    // slot and 4 residual slots per sweep (jaccHost the host's copy), the
+    // last solve's sweeps
+    double *xp = nullptr, *jacc = nullptr;
+    std::vector<double> jaccHost;
+    int prevIters = 0;
+    // an alpha step's report, read back once: the stats (3), then for each
+    // limiter call its state, each iteration's largest change, and the
+    // graph's iteration and rDeltaT (3 + nIter)
+    double* rslots = nullptr;
+    std::vector<double> rslotsHost;
+    // the limiter's loop as a graph (GSV_LIMITER_GRAPH), one per call site
+    // (phiBD, slots); a stream to capture on
+    struct LimGraph { const double* phiBD; const double* lim; cudaGraphExec_t g; };
+    std::vector<LimGraph> limGraphs;
+    cudaStream_t capture = nullptr;
     // the coupled flow (gsVoFFlow.cuh)
     Flow* flow = nullptr;
 };
@@ -650,26 +774,45 @@ void gsVoFSolve(gsv::Impl& v, gsVoFReport* rep)
 {
     const DMesh& m = v.s->m;
     using namespace gsv;
-    double r0 = 0, r = 0;
-    int it = 0;
-    for (;; it++)
-    {
-        GS_CUDA(cudaMemsetAsync(v.acc, 0, 4*sizeof(double)));
-        kVSumX<<<blocks(m.nC), TPB>>>(m.nC, v.a, v.acc);
-        kVJacobi<<<blocks(m.nC), TPB>>>
-        (
-            m, v.diag, v.lower, v.upper, v.src, v.sumA, v.a, v.xn, v.acc
-        );
-        double h[2];
-        GS_CUDA(cudaMemcpy(h, v.acc, 2*sizeof(double), cudaMemcpyDeviceToHost));
-        r = h[0]/(h[1] + 1e-20);
-        if (it == 0) r0 = r;
-        const bool done =
-            it >= v.c.solveMinIter
-         && (r < v.c.solveTol || (v.c.solveRelTol > 0 && r < v.c.solveRelTol*r0) || it >= v.c.solveMaxIter);
-        if (done) break;
-        std::swap(v.a, v.xn);
-    }
+    // sweep it accepts its input when it >= minIter and r < tol, r <
+    // relTol*r0 or it >= maxIter: the test runs on the device (VStop), so
+    // the sweeps go in batches with one look at the residuals each
+    const int maxSweep = std::max(std::max(v.c.solveMinIter, v.c.solveMaxIter), 0);
+    double* acc = v.jacc + 1;
+    double* ring[3] = {v.a, v.xn, v.xp};
+    const VStop vs{v.c.solveTol, v.c.solveRelTol, v.c.solveMinIter, v.c.solveMaxIter, v.jacc};
+    gsSolverImpl& s = *v.s;
+    jacobiSolve
+    (
+        s.jgraphs, s.jcap,
+        {v.jacc, ring[0], ring[1], ring[2], v.diag, v.lower, v.upper, v.src, v.sumA},
+        v.c.solveTol, v.c.solveRelTol, maxSweep, v.prevIters, v.jacc, v.jaccHost, 1, 4,
+        s.jsum, s.jout,
+        [&](cudaStream_t cs)
+        {
+            GS_CUDA(cudaMemsetAsync(v.jacc, 0, v.jaccHost.size()*sizeof(double), cs));
+            kVSumX<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, ring[0], acc);
+        },
+        [&](cudaStream_t cs, const int i, const double* ctl)
+        {
+            kVJacobiStop<<<blocks(m.nC), TPB, 0, cs>>>
+            (
+                m, v.diag, v.lower, v.upper, v.src, v.sumA, ring[(i + 2) % 3],
+                ring[i % 3], ring[(i + 1) % 3], acc, i, vs, JRing{ring[0], ring[1], ring[2], ctl}
+            );
+        },
+        [&](cudaStream_t, const double*, const int) {}
+    );
+    // the accepted iterate is the last working sweep's output: alpha moves
+    // round the three buffers
+    const int last = s.jout.last;
+    v.a = ring[(last + 1) % 3];
+    v.xn = ring[(last + 2) % 3];
+    v.xp = ring[last % 3];
+    const int it = s.jout.j[0];
+    v.prevIters = it;
+    const double r0 = s.jout.r0[0];
+    const double r = s.jout.rF[0];
     if (rep)
     {
         rep->solveInitial = r0;
@@ -678,37 +821,112 @@ void gsVoFSolve(gsv::Impl& v, gsVoFReport* rep)
     }
 }
 
-//- MULES::limiter's iterations after the set-up; returns the iterations
-int gsVoFLimiter(gsv::Impl& v, const double rDeltaT, const double* phiBD)
+#ifdef GSV_LIMITER_GRAPH
+//- The limiter's loop as one graph: lambda = 1, iteration 0's faces, then a
+//  WHILE node around an iteration's cells and faces, kVLimNext deciding
+//  after each whether to go on (lim: the call's slots, ctl = lim + 1 + nIter)
+cudaGraphExec_t gsVoFLimiterGraph(gsv::Impl& v, const double* phiBD, double* lim)
+{
+    for (const gsv::Impl::LimGraph& lg : v.limGraphs)
+    {
+        if (lg.phiBD == phiBD && lg.lim == lim) return lg.g;
+    }
+    const DMesh& m = v.s->m;
+    using namespace gsv;
+    const int nFB = m.nF + m.nB;
+    double* ctl = lim + 1 + v.c.nIter;
+    if (!v.capture) GS_CUDA(cudaStreamCreate(&v.capture));
+    cudaStream_t cs = v.capture;
+    const cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal;
+    cudaGraph_t g;
+    GS_CUDA(cudaGraphCreate(&g, 0));
+    cudaGraphConditionalHandle h;
+    GS_CUDA(cudaGraphConditionalHandleCreate(&h, g, 0, cudaGraphCondAssignDefault));
+    GS_CUDA(cudaStreamBeginCaptureToGraph(cs, g, nullptr, nullptr, 0, mode));
+    kVFill<<<blocks(nFB), TPB, 0, cs>>>(nFB, 1.0, v.lambda);
+    kVLimFaces<<<blocks(nFB), TPB, 0, cs>>>
+    (
+        m, 0.0, v.c.tol, phiBD, v.phiCorr, v.lamM, v.lamP, v.lambda, nullptr, lim, ctl
+    );
+    kVLimNext<<<1, 1, 0, cs>>>(lim, ctl, v.c.nIter, v.c.tol, h);
+    cudaStreamCaptureStatus st;
+    cudaGraph_t cg = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    size_t nDeps = 0;
+    GS_CUDA(cudaStreamGetCaptureInfo(cs, &st, nullptr, &cg, &deps, &nDeps));
+    cudaGraphNodeParams p = {};
+    p.type = cudaGraphNodeTypeConditional;
+    p.conditional.handle = h;
+    p.conditional.type = cudaGraphCondTypeWhile;
+    p.conditional.size = 1;
+    cudaGraphNode_t node;
+    GS_CUDA(cudaGraphAddNode(&node, cg, deps, nDeps, &p));
+    GS_CUDA(cudaStreamUpdateCaptureDependencies(cs, &node, 1, cudaStreamSetCaptureDependencies));
+    cudaGraph_t body = p.conditional.phGraph_out[0];
+    GS_CUDA(cudaStreamEndCapture(cs, &g));
+    GS_CUDA(cudaStreamBeginCaptureToGraph(cs, body, nullptr, nullptr, 0, mode));
+    kVLimCells<<<blocks(m.nC), TPB, 0, cs>>>
+    (
+        m, v.lambda, v.phiCorr, v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim,
+        v.lamM, v.lamP, lim, 0, v.c.tol, ctl
+    );
+    kVLimFaces<<<blocks(nFB), TPB, 0, cs>>>
+    (
+        m, 0.0, v.c.tol, phiBD, v.phiCorr, v.lamM, v.lamP, v.lambda, nullptr, lim, ctl
+    );
+    kVLimNext<<<1, 1, 0, cs>>>(lim, ctl, v.c.nIter, v.c.tol, h);
+    GS_CUDA(cudaStreamEndCapture(cs, &body));
+    gsv::Impl::LimGraph lg{phiBD, lim, nullptr};
+    GS_CUDA(cudaGraphInstantiate(&lg.g, g, 0));
+    GS_CUDA(cudaGraphDestroy(g));
+    v.limGraphs.push_back(lg);
+    return lg.g;
+}
+#endif
+
+//- MULES::limiter's iterations after the set-up. With a tolerance the
+//  test of each iteration's largest change runs on the device (lim: zeroed
+//  state, then one slot per iteration; kVLimCells), and the iterations it
+//  took are read with the step's report (gsVoFLimiterIters). With CUDA 12.4
+//  on the loop is one graph launch (gsVoFLimiterGraph).
+void gsVoFLimiter(gsv::Impl& v, const double rDeltaT, const double* phiBD, double* lim)
 {
     const DMesh& m = v.s->m;
     using namespace gsv;
     const int nFB = m.nF + m.nB;
+#ifdef GSV_LIMITER_GRAPH
+    if (v.c.nIter > 0)
+    {
+        GS_CUDA(cudaGraphLaunch(gsVoFLimiterGraph(v, phiBD, lim), 0));
+        return;
+    }
+#endif
+    const bool test = v.c.tol > 0;
     kVFill<<<blocks(nFB), TPB>>>(nFB, 1.0, v.lambda);
-    int j = 0;
-    for (; j < v.c.nIter; j++)
+    for (int j = 0; j < v.c.nIter; j++)
     {
         if (j > 0)
         {
             kVLimCells<<<blocks(m.nC), TPB>>>
             (
                 m, v.lambda, v.phiCorr, v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim,
-                v.lamM, v.lamP
+                v.lamM, v.lamP, test ? lim : nullptr, j, v.c.tol, nullptr
             );
         }
-        if (v.c.tol > 0) GS_CUDA(cudaMemsetAsync(v.acc, 0, sizeof(double)));
         kVLimFaces<<<blocks(nFB), TPB>>>
         (
-            m, rDeltaT, v.c.tol, phiBD, v.phiCorr, v.lamM, v.lamP, v.lambda, v.acc
+            m, rDeltaT, v.c.tol, phiBD, v.phiCorr, v.lamM, v.lamP, v.lambda,
+            test ? lim + 1 + j : v.acc, test ? lim : nullptr, nullptr
         );
-        if (v.c.tol != 0)
-        {
-            double r = 0;
-            GS_CUDA(cudaMemcpy(&r, v.acc, sizeof(double), cudaMemcpyDeviceToHost));
-            if (r < v.c.tol) { j++; break; }
-        }
     }
-    return j;
+}
+
+//- The iterations a limiter call took, from its slots (host copy): the
+//  host's loop stopped after the first iteration whose largest change was
+//  below tol (a tolerance of 0 or less: never)
+int gsVoFLimiterIters(const gsv::Impl& v, const double* lim)
+{
+    return v.c.tol > 0 && lim[0] != 0 ? int(lim[0]) : std::max(v.c.nIter, 0);
 }
 
 } // anonymous namespace
@@ -748,10 +966,19 @@ gsVoF gsVoFCreate
         v->psiMaxn = alloc(nC); v->psiMinn = alloc(nC); v->sumPhip = alloc(nC);
         v->mSumPhim = alloc(nC); v->lamM = alloc(nC); v->lamP = alloc(nC);
         v->acc = alloc(4);
+        v->rslotsHost.assign
+        (
+            3 + size_t(3 + std::max(c->nIter, 0))*std::max(c->nAlphaCorr, 0), 0.0
+        );
+        v->rslots = alloc(v->rslotsHost.size());
         if (c->MULESCorr)
         {
             v->lower = alloc(nF); v->upper = alloc(nF); v->ic = alloc(nB); v->bc = alloc(nB);
             v->diag = alloc(nC); v->src = alloc(nC); v->sumA = alloc(nC); v->xn = alloc(nC);
+            v->xp = alloc(nC);
+            const int maxSweep = std::max(std::max(c->solveMinIter, c->solveMaxIter), 0);
+            v->jaccHost.assign(1 + 4*size_t(maxSweep + 3), 0.0);
+            v->jacc = alloc(v->jaccHost.size());
             v->a10 = alloc(nC); v->ab10 = alloc(nB);
         }
         s.sync();
@@ -791,7 +1018,17 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
         const double rDeltaT = 1.0/dt;
         const int nFB = m.nF + m.nB;
         GS_CUDA(cudaMemcpyAsync(v.a0, v.a, m.nC*sizeof(double), cudaMemcpyDeviceToDevice));
-        int iters = 0;
+        // the limiter calls' slots (zero: running; the graph's rDeltaT)
+        // after the 3 stats
+        const int nLim = 3 + std::max(v.c.nIter, 0);
+        {
+            const int n = int(v.rslotsHost.size());
+            kVLimSlots<<<blocks(n), TPB>>>
+            (
+                v.rslots, n, std::max(v.c.nAlphaCorr, 0), nLim, std::max(v.c.nIter, 0), rDeltaT
+            );
+        }
+        auto lim = [&](const int k) { return v.rslots + 3 + size_t(k)*nLim; };
         if (v.c.MULESCorr)
         {
             // the upwind, implicit predictor; its flux is the matrix's
@@ -829,7 +1066,7 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
                     m, 0, rDeltaT, v.a, v.a0, v.ab, v.bFix, v.aPhiUn, v.phiCorr,
                     v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim, v.lamM, v.lamP
                 );
-                iters += gsVoFLimiter(v, rDeltaT, v.aPhiUn);
+                gsVoFLimiter(v, rDeltaT, v.aPhiUn, lim(aCorr));
                 kVLimApply<<<blocks(nFB), TPB>>>(nFB, 0, v.aPhiUn, v.lambda, v.phiCorr, v.aPhi);
                 kVCorrect<<<blocks(m.nC), TPB>>>(m, rDeltaT, v.phiCorr, v.a);
                 kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
@@ -861,7 +1098,7 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
                 m, 1, rDeltaT, v.a, v.a0, v.ab, v.bFix, v.phiBD, v.phiCorr,
                 v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim, v.lamM, v.lamP
             );
-            iters += gsVoFLimiter(v, rDeltaT, v.phiBD);
+            gsVoFLimiter(v, rDeltaT, v.phiBD, lim(aCorr));
             kVLimApply<<<blocks(nFB), TPB>>>(nFB, 1, v.phiBD, v.lambda, v.phiCorr, v.aPhi);
             kVExplicit<<<blocks(m.nC), TPB>>>(m, rDeltaT, v.aPhi, v.a0, v.a);
             // correctBoundaryConditions, then correctInterface
@@ -869,16 +1106,23 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
         }
         if (rep)
         {
-            double h[3] = {0, 1e300, -1e300};
-            GS_CUDA(cudaMemcpy(v.acc, h, 3*sizeof(double), cudaMemcpyHostToDevice));
-            kVStats<<<blocks(m.nC), TPB>>>(m, v.a, v.acc);
-            GS_CUDA(cudaMemcpy(h, v.acc, 3*sizeof(double), cudaMemcpyDeviceToHost));
+            // the stats and the limiter iterations in one copy
+            kVStatsInit<<<1, 1>>>(v.rslots);
+            kVStats<<<blocks(m.nC), TPB>>>(m, v.a, v.rslots);
+            const size_t n = 3 + size_t(nLim)*std::max(v.c.nAlphaCorr, 0);
+            GS_CUDA(cudaMemcpy(v.rslotsHost.data(), v.rslots, n*sizeof(double), cudaMemcpyDeviceToHost));
+            const double* h = v.rslotsHost.data();
+            int iters = 0;
+            for (int k = 0; k < v.c.nAlphaCorr; k++)
+            {
+                iters += gsVoFLimiterIters(v, h + 3 + size_t(k)*nLim);
+            }
             rep->volume = h[0];
             rep->alphaMin = h[1];
             rep->alphaMax = h[2];
             rep->limiterIters = iters;
         }
-        s.sync();
+        s.check();
         return 0;
     }
     catch (const std::string& e)
@@ -935,7 +1179,12 @@ int gsVoFGet(gsVoF v, double* alpha, double* alphab, double* alphaPhi, double* n
 void gsVoFDestroy(gsVoF v)
 {
     // the device arrays belong to the solver's allocation list
-    if (v) gsVoFFlowFree(v->flow);
+    if (v)
+    {
+        for (const gsv::Impl::LimGraph& lg : v->limGraphs) cudaGraphExecDestroy(lg.g);
+        if (v->capture) cudaStreamDestroy(v->capture);
+        gsVoFFlowFree(v->flow);
+    }
     delete v;
 }
 

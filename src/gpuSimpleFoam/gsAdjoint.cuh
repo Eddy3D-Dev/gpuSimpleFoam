@@ -285,7 +285,8 @@ gsAdjoint gsAdjointCreate
         a->st.U = s.track(dcopy(Ua, 3*nC));
         a->st.p = s.track(dcopy(pa, nC));
         {
-            const int nSlots = 9*(std::max(a->st.ctl.UMaxIter, 1) + 3);
+            // three JStop state slots, then the residual slots
+            const int nSlots = 3 + 9*(std::max(a->st.ctl.UMaxIter, 1) + 3);
             a->st.accU = s.track(dalloc<double>(nSlots));
             a->st.accUHost.resize(nSlots);
         }

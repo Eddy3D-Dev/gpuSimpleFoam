@@ -323,15 +323,36 @@ __global__ void kSpCells
 //  k*offStride and k*dStride (both 0: one matrix for every specie). Slots of
 //  acc, 3 per specie per sweep i: acc[3 nS i + 3k] |b - Ax|, + 1 the
 //  normalisation, + 2 sum(x); the output's sum goes to sweep i+1's slot.
+//  Each specie stops at its own sweep, on the device (JStop).
 __global__ void kJacobiResN
 (
     const DMesh m, const int nS, const int k0, const int nk,
     const double* offC, const size_t offStride,
     const double* diag, const double* rowSum, const size_t dStride,
-    const double* x, double* xNew, const double* b, double* acc, const int i
+    const double* xPrev, const double* x, double* xNew, const double* b, double* acc,
+    int i, const JStop js, const JRing jr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (jr.ctl)
+    {
+        i = int(jr.ctl[0]);
+        xPrev = jr.r[(i + 2) % 3];
+        x = jr.r[i % 3];
+        xNew = jr.r[(i + 1) % 3];
+    }
+    int mode[GS_SP_CHUNK];
+    bool idle = true;
+    for (int j = 0; j < nk; j++)
+    {
+        mode[j] = jStop(js, acc, 3*nS, k0 + j, i);
+        idle = idle && mode[j] == 2;
+    }
+    if (idle) return;
+    if (c == 0)
+    {
+        for (int j = 0; j < nk; j++) if (mode[j] == 1) js.state[k0 + j] = i;
+    }
     double v[3*GS_SP_CHUNK];
     for (int j = 0; j < 3*GS_SP_CHUNK; j++) v[j] = 0;
     const size_t nC = m.nC;
@@ -351,6 +372,11 @@ __global__ void kJacobiResN
         for (int j = 0; j < nk; j++)
         {
             const size_t k = k0 + j;
+            if (mode[j] != 0)
+            {
+                xNew[k*nC + c] = mode[j] == 1 ? xPrev[k*nC + c] : x[k*nC + c];
+                continue;
+            }
             const double d = diag[k*dStride + c];
             const double rs = rowSum[k*dStride + c];
             const double bk = b[k*nC + c];
@@ -427,7 +453,7 @@ struct State
     // the solved species' matrices (nS, or one) and right-hand sides (nS)
     double *offC, *diag, *rowSum, *B;
     size_t offStride = 0, dStride = 0;
-    std::vector<double*> ring;    // every iterate of a batch, nS*nC each
+    std::vector<double*> ring;    // the Jacobi iterates (JStop), nS*nC each
     double* acc;
     std::vector<double> accHost;
     std::vector<int> prevIters;

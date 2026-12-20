@@ -169,9 +169,12 @@ refined `hotRoomBoussinesq` (32,000 cells) gpuAMG took 0.020 s per step against 
     coalesced reads.
 - **Setup:** the aggregates are built once. Every later solve recomputes only the coarse values
   from the current matrix, in about 1.5 ms at 1M cells.
-- **On the GPU:** one CG iteration is a CUDA graph, and the host reads the residual every two
-  iterations. At 1M cells an iteration takes 1.8 ms on an RTX 4000 Ada. Its large kernels run
-  near the card's memory bandwidth.
+- **On the GPU:** with CUDA 12.4 or later a whole solve is one CUDA graph: the initial residual,
+  then a WHILE node around one CG iteration whose convergence test (every two iterations, and at
+  `maxIter`) runs on the device, so the host reads the result once per solve. The coarse values
+  and the coarsest level's dense inverse are recomputed by a second graph, on the device. At 1M
+  cells an iteration takes 1.8 ms on an RTX 4000 Ada. Its large kernels run near the card's
+  memory bandwidth.
 - **Stopping:** each solve stops on the case's `tolerance` and `relTol`, checked with OpenFOAM's
   normalised residual.
 
@@ -1330,9 +1333,11 @@ field write left out; one RTX 4000 Ada against an i9-13900 (8 cores: scotch,
 The fields after 20 steps differ from the one-core run's by 2e-4 to 4e-2 of
 their range (the 8-core run's by 1e-5 to 1e-2): at these tolerances, early in
 the transient, U is small and the solver tolerances show. On small meshes the
-GPU's fixed cost per step (about 1,400 kernel launches and a few hundred
-host synchronisations, most of them in the p_rgh solves' convergence checks)
-dominates.
+GPU's fixed cost per step dominates: kernel launches and host synchronisations,
+which the convergence checks of the solves used to multiply (about 270 launches,
+23 graph launches and 63 synchronisations per step at 2,268 cells; now 103, 9
+and 12, and 0.0039 s per step rather than 0.0057: see
+[Launch overhead](#launch-overhead-on-small-meshes)).
 
 Next: sub-cycles, `momentumPredictor yes`, turbulence, and the small-mesh
 overheads.
@@ -1664,6 +1669,52 @@ the machine. Run it with OpenFOAM 14 sourced and the solvers on PATH, on an
 otherwise idle machine (the GPU solvers' host side is sensitive to CPU load):
 
     python3 tests/bench/bench.py --cases damBreak,hotRoom --refine 1,4,8 --cores 8 --out bench.csv
+
+### Launch overhead on small meshes
+
+Below a few tens of thousands of cells a time step's arithmetic takes less time than launching its
+kernels (about 5 to 10 us each under WSL2) and waiting for the device whenever the host reads a
+residual back. The convergence tests made most of both, and now run on the device:
+
+- **Jacobi solves** (U, k, epsilon/omega, h, the species, gpuVoFFoam's alpha predictor): each sweep
+  applies OpenFOAM's stopping test to the sweep before it, a component that meets it is carried
+  forward unchanged, and with CUDA 12.4 or later the solve is one graph (a WHILE node around one
+  sweep) with one copy back. Before, the residuals came back every four sweeps and every sweep was
+  a launch.
+- **gpuAMG:** the whole solve is one graph (above); the coarse values and the coarsest inverse (in
+  the host code's arithmetic: the same inverse to the last bit) are recomputed by a second one.
+- **MULES limiter:** its tolerance test runs on the device and its iterations are one graph.
+- **Residuals** keep sum(x) on the device (one copy back, not two), and the transient steps no
+  longer wait for the device to time phases no front end prints.
+
+Every solve stops at the same sweep or iteration as before: the steady cases write the same files
+to the last bit, and the transient ones (whose reductions add in the order the GPU schedules them)
+stay within their run-to-run scatter. CUDA API calls per time step (`nsys` CUDA API summary,
+differences between two run lengths; launches are `cudaLaunchKernel`, graphs `cudaGraphLaunch`,
+synchronisations are blocking `cudaMemcpy` and `cuda*Synchronize`), and seconds per step (medians
+of five runs alternating with the build before, on a GPU shared with other work; RTX 4000 Ada,
+WSL2):
+
+| Case (solver, cells) | Launches | Graph launches | Synchronisations | s per step |
+|---|---|---|---|---|
+| `damBreakLaminar` (gpuVoFFoam, 2,268) | 266 -> 103 | 23 -> 9 | 63 -> 12 | 0.0057 -> 0.0039 |
+| `damBreakLaminar` refined (9,072) | | | | 0.0060 -> 0.0042 |
+| `hotRoomBoussinesq` (gpuFluidFoam, kEpsilon, 4,000) | 301 -> 117 | 22 -> 8 | 62 -> 15 | 0.0072 -> 0.0060 |
+| the same refined (32,000) | 455 -> 117 | 29 -> 8 | 98 -> 15 | 0.0149 -> 0.0127 |
+| the same, p_rgh with AmgX (32,000) | 1311 -> 1084 | 0 -> 4 | 311 -> 243 | 0.0256 -> 0.0262 |
+| `pitzDaily` (gpuPimpleFoam, kEpsilon, 12,225) | 254 -> 78 | 46 -> 7 | 76 -> 19 | 0.0096 -> 0.0080 |
+| `lockExchange` (gpuSpeciesFoam, 8,000) | 204 -> 89 | 22 -> 7 | 45 -> 14 | 0.0062 -> 0.0050 |
+| `pitzDailySteady` (gpuSimpleFoam, AmgX, 12,225) | 609 -> 581 | 0 -> 3 | 141 -> 136 | 0.0074 -> 0.0075 |
+| `hotRoomBoussinesqSteady` (gpuFluidFoam, AmgX, 4,000) | 309 -> 277 | 0 -> 4 | 91 -> 80 | 0.0109 -> 0.0105 |
+
+With gpuAMG the launches per step no longer grow with the iteration counts, so they are the same
+at 4,000 and 32,000 cells. Where AmgX solves the pressure, AmgX's own launches and its residual
+checks (about 190 stream synchronisations a step at 32,000 cells) remain: changing how often it
+checks would change where its solves stop. The steady SIMPLE iteration still times its phases,
+which it prints. The `damBreakLaminar`, gpuAMG `hotRoomBoussinesq` and `pitzDailySteady` times are
+from `bench.py` (`--steps 60`); the others from the stock cases (`pitzDaily` 72 steps,
+`lockExchange` 35, the AmgX `hotRoomBoussinesq` 40 at dt 1 s, `hotRoomBoussinesqSteady` 60
+iterations), the mean step time after the fifth.
 
 ## Validation
 

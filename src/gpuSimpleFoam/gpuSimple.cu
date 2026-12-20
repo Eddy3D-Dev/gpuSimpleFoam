@@ -64,10 +64,12 @@ struct gsSolverImpl
     UCoeffs u;
     double *bU, *Utmp;
     //- momentum sweeps: cell-ordered coefficients, row sums, a ring of
-    //  component buffers (every iterate of a batch is kept), the per-sweep
-    //  reduction slots and their host copy, last sweep counts
-    static const int maxBatch = 4;
-    double *offC, *rowSum, *xRing[maxBatch + 1], *accU;
+    //  component buffers (input, output and the input's predecessor, which
+    //  a sweep that finds it accepted copies forward: JStop), the stop
+    //  state and per-sweep reduction slots and their host copy, last sweep
+    //  counts
+    static const int nRing = 3;
+    double *offC, *rowSum, *xRing[nRing], *accU;
     std::vector<double> accUHost;
     int prevUIters[3];
     // pressure
@@ -84,8 +86,9 @@ struct gsSolverImpl
     int nnz;
     int *rowPtr, *colIdx, *diagPos, *upPos, *loPos;
     double* vals;
-    // reductions
+    // reductions; racc: residual()'s sum(x), unused, |b - Ax|, normFactor
     double* acc;
+    double* racc;
 
     // kEpsilon / realizableKE
     double *tk = nullptr, *teps, *tnut, *tkb, *tepsb, *tnutb, *tGk, *tgS;
@@ -99,6 +102,12 @@ struct gsSolverImpl
     int prevSIters[4] = {1, 1, 1, 1};
     bool sKrylov[4] = {false, false, false, false};   // BiCGStab from now on
     bool sUsed[4] = {false, false, false, false};     // ... in the last solve
+    //- the Jacobi solves' graphs (jacobiSolve), the stream they are captured
+    //  on, a summary's host copy
+    std::vector<JGraph> jgraphs;
+    cudaStream_t jcap = nullptr;
+    std::vector<double> jsum;
+    JOut jout;
 
     //- gsAmg (pGpuAmg): the hierarchy is built once and its values
     //  refreshed for every solve
@@ -165,6 +174,16 @@ struct gsSolverImpl
         GS_CUDA(cudaDeviceSynchronize());
     }
 
+    //- The launch-error check of sync() without waiting for the device: for
+    //  the transient steps, whose phase timings no front end prints (the
+    //  steady SIMPLE iteration prints them, and keeps sync()), so the host
+    //  can queue the next work while the device runs; the next copy back
+    //  waits as it must
+    void check()
+    {
+        GS_CUDA(cudaGetLastError());
+    }
+
     //- acc[0..1] after a reducing kernel
     void readAcc(double& a, double& b)
     {
@@ -179,22 +198,20 @@ struct gsSolverImpl
         GS_CUDA(cudaMemsetAsync(acc, 0, 2*sizeof(double)));
     }
 
-    //- OpenFOAM's normalised residual of diag/upper/lower x = b
+    //- OpenFOAM's normalised residual of diag/upper/lower x = b (sum(x)
+    //  stays on the device: one copy back)
     double residual
     (
         const double* diag, const double* upper, const double* lower,
         const double* x, const int stride, const int k, const double* b
     )
     {
-        zeroAcc();
-        kSum<<<blocks(m.nC), TPB>>>(m.nC, x, stride, k, acc);
-        double sx, dummy;
-        readAcc(sx, dummy);
-        const double xRef = sx/m.nC;
-        zeroAcc();
-        kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, xRef, acc);
-        double r, nf;
-        readAcc(r, nf);
+        GS_CUDA(cudaMemsetAsync(racc, 0, 4*sizeof(double)));
+        kSum<<<blocks(m.nC), TPB>>>(m.nC, x, stride, k, racc);
+        kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, racc, racc + 2);
+        double h[2];
+        GS_CUDA(cudaMemcpy(h, racc + 2, 2*sizeof(double), cudaMemcpyDeviceToHost));
+        const double r = h[0], nf = h[1];
         lastNf = nf + 1e-20;
         return r/(nf + 1e-20);
     }
@@ -272,94 +289,48 @@ struct gsSolverImpl
         return rFinal <= target || l1 <= num0;
     }
 
-    //- Solve the assembled scalar system (kSFix) for x to max(tol, relTol
-    //  r0): Jacobi sweeps to OpenFOAM's criterion, in batches (as for U).
-    //  Where they diverge (a matrix that is not diagonally dominant, such as
-    //  unbounded limitedLinear convection at a Courant number above 1, on
-    //  which foamRun's Gauss-Seidel still converges), BiCGStab from the same
-    //  start, and for that equation from then on.
+    //- Jacobi sweeps of tDiag/tRowSum/offC x = tB to OpenFOAM's criterion,
+    //  stopping on the device (JStop; accS holds the state slot, then the
+    //  residual slots); mode picks the sweep count the first batch is sized
+    //  from
     void sweepS
     (
         const int mode, double* x, const double tol, const double relTol,
         const int maxIter, double& rInit, double& rFinal, int& iters
     )
     {
-        const int R = maxBatch + 1;
-        GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double)));
-        kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], accS);
-        const int maxSweep = std::min(std::max(maxIter, 0), int(accSHost.size()/3) - 3);
-        int launched = 0, accepted = -1;
-        double r0 = 0, target = 0, num0 = 0, nf0 = 0;
-        bool krylov = false;
-        const int predicted = sKrylov[mode] ? 1 : 1 + prevSIters[mode];
-        while (accepted < 0 && !krylov)
-        {
-            int nb = predicted > launched ? predicted - launched : 2;
-            nb = std::min(std::min(nb, maxBatch), maxSweep + 1 - launched);
-            for (int i = launched; i < launched + nb; i++)
+        double* acc = accS + 1;
+        const int maxSweep =
+            std::min(std::max(maxIter, 0), int((accSHost.size() - 1)/3) - 3);
+        const JStop js{tol, relTol, maxSweep, accS};
+        const JRing jr{{xRing[0], xRing[1], xRing[2]}, nullptr};
+        jacobiSolve
+        (
+            jgraphs, jcap, {accS, x, xRing[0], xRing[1], xRing[2], offC, tDiag, tRowSum, tB},
+            tol, relTol, maxSweep, prevSIters[mode], accS, accSHost, 1, 3, jsum, jout,
+            [&](cudaStream_t cs)
             {
-                kJacobiRes1<<<blocks(m.nC), TPB>>>
+                GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double), cs));
+                kGatherS<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, x, xRing[0], acc);
+            },
+            [&](cudaStream_t cs, const int i, const double* ctl)
+            {
+                kJacobiRes1<<<blocks(m.nC), TPB, 0, cs>>>
                 (
-                    m, offC, tDiag, tRowSum, xRing[i % R], xRing[(i + 1) % R],
-                    tB, accS, i
+                    m, offC, tDiag, tRowSum, xRing[(i + 2) % 3], xRing[i % 3],
+                    xRing[(i + 1) % 3], tB, acc, i, js, JRing{jr.r[0], jr.r[1], jr.r[2], ctl}
                 );
-            }
-            GS_CUDA(cudaMemcpy
-            (
-                accSHost.data() + 3*launched, accS + 3*launched,
-                3*nb*sizeof(double), cudaMemcpyDeviceToHost
-            ));
-            for (int j = launched; j < launched + nb && accepted < 0 && !krylov; j++)
+            },
+            [&](cudaStream_t cs, const double* sum, const int last)
             {
-                const double num = accSHost[3*j], den = accSHost[3*j + 1];
-                const bool finite = std::isfinite(num) && std::isfinite(den);
-                const double rj = finite ? num/(den + 1e-20) : 0.0;
-                if (j == 0)
-                {
-                    if (!finite)
-                    {
-                        throw std::string("the ") + sName(mode)
-                          + " equation has a non-finite residual before its solve";
-                    }
-                    r0 = rj;
-                    target = std::max(tol, relTol*r0);
-                    num0 = num;
-                    nf0 = den;
-                }
-                if (finite && (rj <= target || (j == maxSweep && num <= num0)))
-                {
-                    accepted = j;
-                    rFinal = rj;
-                    kCopy<<<blocks(m.nC), TPB>>>(m.nC, xRing[j % R], x);
-                }
-                else if (!finite || j == maxSweep || num > 1e3*num0 || sKrylov[mode])
-                {
-                    // the sweeps diverge: x is still the start value
-                    krylov = true;
-                }
+                kJCopy<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, jr, 0, sum, last, x);
             }
-            launched += nb;
-        }
-        rInit = r0;
-        sUsed[mode] = krylov;
-        if (krylov)
-        {
-            sKrylov[mode] = true;
-            if (!krylovS(x, target, num0, nf0, maxSweep, rFinal, iters))
-            {
-                throw std::string("the ") + sName(mode)
-                  + " equation's solve diverged: its matrix is not diagonally"
-                    " dominant, and neither the Jacobi sweeps nor BiCGStab"
-                    " converged on it (unbounded central convection at a large"
-                    " Courant number does this; a bounded or upwind"
-                    " div(phi," + sName(mode) + "), or a smaller time step, avoids it)";
-            }
-        }
-        else
-        {
-            iters = accepted;
-            prevSIters[mode] = accepted;
-        }
+        );
+        rInit = jout.r0[0];
+        rFinal = jout.rF[0];
+        iters = jout.j[0];
+        prevSIters[mode] = jout.j[0];
+        sUsed[mode] = false;
     }
 
     const char* sName(const int mode) const
@@ -1508,12 +1479,13 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
             s->offC = s->track(dalloc<double>(nOff));
         }
         s->rowSum = s->track(dalloc<double>(3*nC));
-        for (int r = 0; r <= gsSolverImpl::maxBatch; r++)
+        for (int r = 0; r < gsSolverImpl::nRing; r++)
         {
             s->xRing[r] = s->track(dalloc<double>(3*nC));
         }
         {
-            const int nSlots = 9*(std::max(s->ctl.UMaxIter, 1) + 3);
+            // three JStop state slots, then the residual slots
+            const int nSlots = 3 + 9*(std::max(s->ctl.UMaxIter, 1) + 3);
             s->accU = s->track(dalloc<double>(nSlots));
             s->accUHost.resize(nSlots);
         }
@@ -1534,6 +1506,7 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
         s->pDiagFull = s->track(dalloc<double>(nC));
         s->pB = s->track(dalloc<double>(nC));
         s->acc = s->track(dalloc<double>(2));
+        s->racc = s->track(dalloc<double>(4));
 
         if (s->ctl.turbulence)
         {
@@ -1575,8 +1548,9 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
             s->sc.B = s->track(dalloc<double>(nC));
             s->sc.icS = s->track(dalloc<double>(nC));
             s->sc.bcS = s->track(dalloc<double>(nC));
+            // the JStop state slot, then the residual slots
             const int nSlots =
-                3*(std::max(std::max(s->ctl.kMaxIter, s->ctl.epsMaxIter), 1) + 3);
+                1 + 3*(std::max(std::max(s->ctl.kMaxIter, s->ctl.epsMaxIter), 1) + 3);
             s->accS = s->track(dalloc<double>(nSlots));
             s->accSHost.resize(nSlots);
         }
@@ -1634,74 +1608,50 @@ static void gsMomentumSolve(gsSolverImpl& s, gsReport* rep, const double tol, co
 {
     const DMesh& m = s.m;
     const gsControls& ctl = s.ctl;
-    const int R = gsSolverImpl::maxBatch + 1;
     for (int k = 0; k < 3; k++)
     {
         kUSource<<<blocks(m.nC), TPB>>>(m, s.u.B, s.gp, k, s.bU + size_t(k)*m.nC);
     }
-    GS_CUDA(cudaMemsetAsync(s.accU, 0, s.accUHost.size()*sizeof(double)));
-    kGatherU<<<blocks(m.nC), TPB>>>(m.nC, s.U, s.xRing[0], s.accU);
+    // the sweeps stop on the device (JStop): three state slots, then the
+    // residual slots; every component's accepted iterate is in the last
+    // working sweep's output
+    double* acc = s.accU + 3;
     {
         const int maxSweep = std::max(ctl.UMaxIter, 0);
-        int launched = 0;
-        int accepted[3] = {-1, -1, -1};
-        double r0[3] = {0, 0, 0}, target[3] = {0, 0, 0};
-        const int predicted = 1 + std::max(s.prevUIters[0], std::max(s.prevUIters[1], s.prevUIters[2]));
-        while (accepted[0] < 0 || accepted[1] < 0 || accepted[2] < 0)
-        {
-            int nb = predicted > launched ? predicted - launched : 2;
-            nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
-            for (int i = launched; i < launched + nb; i++)
+        const JStop js{tol, relTol, maxSweep, s.accU};
+        const JRing jr{{s.xRing[0], s.xRing[1], s.xRing[2]}, nullptr};
+        double* r[3] = {s.xRing[0], s.xRing[1], s.xRing[2]};
+        jacobiSolve
+        (
+            s.jgraphs, s.jcap,
+            {s.accU, s.U, r[0], r[1], r[2], s.offC, s.u.Dk, s.rowSum, s.bU},
+            tol, relTol, maxSweep,
+            std::max(s.prevUIters[0], std::max(s.prevUIters[1], s.prevUIters[2])),
+            s.accU, s.accUHost, 3, 9, s.jsum, s.jout,
+            [&](cudaStream_t cs)
             {
-                kJacobiRes3<<<blocks(m.nC), TPB>>>
+                GS_CUDA(cudaMemsetAsync(s.accU, 0, s.accUHost.size()*sizeof(double), cs));
+                kGatherU<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, s.U, r[0], acc);
+            },
+            [&](cudaStream_t cs, const int i, const double* ctlp)
+            {
+                kJacobiRes3<<<blocks(m.nC), TPB, 0, cs>>>
                 (
-                    m, s.offC, s.u.Dk, s.rowSum,
-                    s.xRing[i % R], s.xRing[(i + 1) % R], s.bU, s.accU, i
+                    m, s.offC, s.u.Dk, s.rowSum, r[(i + 2) % 3], r[i % 3], r[(i + 1) % 3],
+                    s.bU, acc, i, js, JRing{r[0], r[1], r[2], ctlp}
                 );
-            }
-            GS_CUDA(cudaMemcpy
-            (
-                s.accUHost.data() + 9*launched, s.accU + 9*launched,
-                9*nb*sizeof(double), cudaMemcpyDeviceToHost
-            ));
-            for (int k = 0; k < 3; k++)
+            },
+            [&](cudaStream_t cs, const double* sum, const int last)
             {
-                for (int j = launched; j < launched + nb && accepted[k] < 0; j++)
-                {
-                    if
-                    (
-                        !std::isfinite(s.accUHost[9*j + 3*k])
-                     || !std::isfinite(s.accUHost[9*j + 3*k + 1])
-                    )
-                    {
-                        throw std::string
-                        (
-                            "the momentum predictor's Jacobi sweeps diverged"
-                            " (non-finite residual)"
-                        );
-                    }
-                    const double rj =
-                        s.accUHost[9*j + 3*k]/(s.accUHost[9*j + 3*k + 1] + 1e-20);
-                    if (j == 0)
-                    {
-                        r0[k] = rj;
-                        target[k] = std::max(tol, relTol*r0[k]);
-                    }
-                    if (rj <= target[k] || j == maxSweep)
-                    {
-                        accepted[k] = j;
-                        rep->UFinal[k] = rj;
-                        kScatterCmpt<<<blocks(m.nC), TPB>>>(m.nC, s.xRing[j % R], s.U, k);
-                    }
-                }
+                kJCopy<<<blocks(3*m.nC), TPB, 0, cs>>>(3*m.nC, jr, 0, sum, last, s.U);
             }
-            launched += nb;
-        }
+        );
         for (int k = 0; k < 3; k++)
         {
-            rep->UInitial[k] = r0[k];
-            rep->UIters[k] = accepted[k];
-            s.prevUIters[k] = accepted[k];
+            rep->UInitial[k] = s.jout.r0[k];
+            rep->UFinal[k] = s.jout.rF[k];
+            rep->UIters[k] = s.jout.j[k];
+            s.prevUIters[k] = s.jout.j[k];
         }
     }
 }
@@ -1935,11 +1885,12 @@ int gsIterate(gsSolver sp, gsReport* rep)
         // Jacobi sweeps, counted per component as OpenFOAM's smoothSolver
         // counts them: component k stops at the first iterate whose residual
         // meets max(tolerance, relTol*initial_k).  All three are swept
-        // together; sweeps go in batches sized from the last outer
-        // iteration's counts, the batch's residuals come back in one copy,
-        // and the ring keeps every iterate of a batch, so each component's
-        // accepted iterate is copied out exactly (sweeps past it are
-        // discarded for that component).
+        // together and the test is made on the device (JStop): the sweep
+        // after a component's stopping one carries that iterate forward and
+        // later sweeps leave it alone, so the sweeps go in batches sized
+        // from the last outer iteration's counts and the residuals come
+        // back once per solve, and each component's accepted iterate is
+        // copied out exactly.
         gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
         if (ctl.limitMag)
         {
@@ -2393,7 +2344,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             kScatterB<<<blocks(s.pPending), TPB>>>(s.pPending, 1, s.pStageFaces, s.pStageVals, s.pb);
             s.pPending = 0;
         }
-        s.sync();
+        s.check();
         const auto t1 = clock::now();
 
         // ------------------------------------------------ PISO correctors
@@ -2421,7 +2372,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
                     m, ctl, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, useCorr, s.pic, s.pbc,
                     s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos
                 );
-                s.sync();
+                s.check();
                 const double r0 = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
                 if (corr == 1 && nonOrth == 0)
                 {
@@ -2455,7 +2406,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             kUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, s.gp, s.U);
             kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
         }
-        s.sync();
+        s.check();
         const auto t2 = clock::now();
 
         // the turbulence, once per step after the correctors (OpenFOAM's
@@ -2473,7 +2424,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             s.tcT = s.tcT0 = 1;
             s.tcT00 = 0;
             s.tBounded = 1;
-            s.sync();
+            s.check();
         }
         rep->tTurbulence = sec(t2, clock::now());
 
@@ -3229,6 +3180,7 @@ void gsDestroy(gsSolver s)
     delete s->fluid;
     gscDestroy(s->coupled);
     delete s->amg;
+    jacobiGraphsFree(s->jgraphs, s->jcap);
     if (s->pSlv) AMGX_solver_destroy(s->pSlv);
     if (s->pCfg) AMGX_config_destroy(s->pCfg);
     if (s->vx) AMGX_vector_destroy(s->vx);
