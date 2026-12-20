@@ -10,9 +10,12 @@
   adjointOutletPressure.  Both passes run in libgpuSimple; the fields come
   back to be written by OpenFOAM.
 
-  So far: laminar, and no porosity (lambda 0 and alphaMax 0, so alpha stays
-  zero and the solver computes the flow and its adjoint, nothing else).
-  Anything else is refused by name at start-up.
+  Laminar or RAS kEpsilon with wall functions: the turbulence is the
+  primal's, corrected once per iteration after the adjoint pass, and frozen
+  for the adjoint (it reads nuEff, as the reference solver does).  The
+  porosity alpha grows from Ua & U with lambda up to alphaMax and enters
+  both momentum equations as Sp(alpha, .).  Anything else is refused by name
+  at start-up.
 
   Copyright (C) 2026 dhanninacs
   This file is part of gpuSimpleFoam and is distributed under the GNU
@@ -35,6 +38,9 @@
 #include "addToRunTimeSelectionTable.H"
 #include "fieldMapper.H"
 #include "Residuals.H"
+#include "viscosityModel.H"
+#include "incompressibleMomentumTransportModel.H"
+#include "nutWallFunctionFvPatchScalarField.H"
 
 #include "gpuSimple.h"
 
@@ -248,23 +254,55 @@ int main(int argc, char *argv[])
     }
 
     // ------------------------------------------------------------ the model
+    // turb: the kEpsilon constants (gsControls' turbulence entries), copied
+    // into the primal's controls below
+    gsControls turb;
+    std::memset(&turb, 0, sizeof(turb));
     {
         IOdictionary mt
         (
             IOobject("momentumTransport", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
         );
         const word st = mt.lookup<word>("simulationType");
-        if (st != "laminar")
+        if (st == "RAS")
         {
-            refuse("simulationType " + st + " (laminar: no frozen turbulence yet)");
+            const dictionary& ras = mt.subDict("RAS");
+            const word model(ras.lookup("model"));
+            if (model != "kEpsilon")
+            {
+                refuse("the RAS model " + model + " (kEpsilon)");
+            }
+            if (!ras.lookupOrDefault<Switch>("turbulence", true))
+            {
+                refuse("RAS turbulence off");
+            }
+            const dictionary& kc = ras.optionalSubDict("kEpsilonCoeffs");
+            turb.turbulence = 1;
+            turb.Cmu = kc.lookupOrDefault<scalar>("Cmu", 0.09);
+            turb.C1 = kc.lookupOrDefault<scalar>("C1", 1.44);
+            turb.C2 = kc.lookupOrDefault<scalar>("C2", 1.92);
+            turb.C3 = kc.lookupOrDefault<scalar>("C3", 0);
+            turb.sigmak = kc.lookupOrDefault<scalar>("sigmak", 1.0);
+            turb.sigmaEps = kc.lookupOrDefault<scalar>("sigmaEps", 1.3);
+            turb.boundCmu = turb.Cmu;
+            turb.kMin = ras.lookupOrDefault<scalar>("kMin", small);
+            turb.nutMaxCoeff = ras.lookupOrDefault<scalar>("nutMaxCoeff", 1e5);
         }
-        const word lm = mt.optionalSubDict("laminar").lookupOrDefault<word>("model", "Stokes");
-        if (lm != "Stokes")
+        else if (st != "laminar")
         {
-            refuse("laminar model " + lm + " (Stokes)");
+            refuse("simulationType " + st + " (laminar or RAS kEpsilon)");
+        }
+        else
+        {
+            const word lm = mt.optionalSubDict("laminar").lookupOrDefault<word>("model", "Stokes");
+            if (lm != "Stokes")
+            {
+                refuse("laminar model " + lm + " (Stokes)");
+            }
         }
     }
-    scalar nu = 0;
+    const bool ras = turb.turbulence;
+    scalar nu = 0, lambda = 0, alphaMax = 0;
     {
         IOdictionary pp
         (
@@ -276,18 +314,11 @@ int main(int argc, char *argv[])
             refuse("viscosityModel " + vm + " (constant)");
         }
         nu = dimensionedScalar("nu", dimKinematicViscosity, pp).value();
-        // The porosity alpha grows by lambda (Ua & U) up to alphaMax: with
-        // both zero it stays zero, which is all this solver does so far
-        const scalar lambda = dimensionedScalar("lambda", dimless/dimKinematicViscosity, pp).value();
-        const scalar alphaMax = dimensionedScalar("alphaMax", dimless/dimTime, pp).value();
-        if (lambda != 0)
-        {
-            refuse("lambda " + Foam::name(lambda) + " (0: no porosity update yet)");
-        }
-        if (alphaMax != 0)
-        {
-            refuse("alphaMax " + Foam::name(alphaMax) + " (0: no porosity update yet)");
-        }
+        // The porosity alpha grows by lambda (Ua & U) up to alphaMax.  The
+        // reference solver re-reads lambda every iteration; here it is the
+        // start's.
+        lambda = dimensionedScalar("lambda", dimless/dimKinematicViscosity, pp).value();
+        alphaMax = dimensionedScalar("alphaMax", dimless/dimTime, pp).value();
     }
 
     // ---------------------------------------------------------- the schemes
@@ -332,11 +363,20 @@ int main(int argc, char *argv[])
         {
             refuse("laplacianSchemes " + lap + " (Gauss linear corrected or uncorrected)");
         }
-        for
-        (
-            const word k :
-            {"laplacian(nuEff,Ua)", "laplacian((1|A(U)),p)", "laplacian((1|A(Ua)),pa)"}
-        )
+        wordList lapKeys({"laplacian(nuEff,Ua)", "laplacian((1|A(U)),p)", "laplacian((1|A(Ua)),pa)"});
+        if (ras)
+        {
+            lapKeys.append("laplacian(DkEff,k)");
+            lapKeys.append("laplacian(DepsilonEff,epsilon)");
+            for (const word k : {"div(phi,k)", "div(phi,epsilon)"})
+            {
+                if (entryText(dv, k) != "bounded Gauss upwind")
+                {
+                    refuse(k + " " + entryText(dv, k) + " (bounded Gauss upwind)");
+                }
+            }
+        }
+        for (const word& k : lapKeys)
         {
             if (entryText(ld, k) != lap)
             {
@@ -381,16 +421,33 @@ int main(int argc, char *argv[])
         IOobject("phia", runTime.name(), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE),
         linearInterpolate(Ua) & mesh.Sf()
     );
-    // The porosity, written as adjointShapeOptimisationFoam writes it
+    // kEpsilon: OpenFOAM's own model reads k, epsilon and nut and gives the
+    // initial nut (validate()), the wall distances and the wall-function
+    // constants, as in gpuSimpleFoam
+    autoPtr<viscosityModel> viscosity;
+    autoPtr<incompressible::momentumTransportModel> turbulence;
+    if (ras)
+    {
+        viscosity = viscosityModel::New(mesh);
+        turbulence = incompressible::momentumTransportModel::New(U, phi, viscosity());
+        turbulence->validate();
+    }
+    // The porosity, started and written as adjointShapeOptimisationFoam does
     volScalarField alpha
     (
         IOobject("alpha", runTime.name(), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE),
-        mesh,
-        dimensionedScalar(dimless/dimTime, 0)
+        dimensionedScalar(dimless/dimKinematicViscosity, lambda)
+       *max(Ua & U, dimensionedScalar(sqr(dimVelocity), 0))
     );
-    if (gMax(mag(alpha.primitiveField())) != 0)
+    // alpha's relaxation factor; the reference solver stops without one
+    scalar alphaRelax = 1;
+    if (mesh.solution().relaxField("alpha"))
     {
-        refuse("a non-zero alpha in the start time (no porosity yet)");
+        alphaRelax = mesh.solution().fieldRelaxationFactor("alpha");
+    }
+    else if (lambda != 0 || alphaMax != 0 || gMax(mag(alpha.primitiveField())) != 0)
+    {
+        refuse("a porosity (lambda, alphaMax or alpha not zero) without relaxationFactors fields alpha");
     }
 
     // -------------------------------------------------- mesh and boundaries
@@ -428,6 +485,8 @@ int main(int argc, char *argv[])
     forAll(mesh.boundary()[inletPatch].faceCells(), i)
     {
         inletCell[mesh.boundary()[inletPatch].faceCells()[i]] = 1;
+        // zeroCells(alpha, inletCells)
+        alpha[mesh.boundary()[inletPatch].faceCells()[i]] = 0;
     }
 
     const vectorField& C = mesh.C();
@@ -435,7 +494,18 @@ int main(int argc, char *argv[])
     std::vector<int> bUaOutlet(nB, 0), bPaType(nB, GS_ZERO_GRADIENT), bPaOutlet(nB, 0);
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), bD(3*nB), bURef(3*nB, 0.0);
     std::vector<double> hUb(3*nB), hpb(nB), hUab(3*nB), hpab(nB);
-    std::vector<double> hphi(nFd + nB), hphia(nFd + nB);
+    std::vector<double> hphi(nFd + nB), hphia(nFd + nB), halphab(nB);
+    std::vector<int> bKType, bEpsType, bNutType, wallCell;
+    std::vector<double> bKRef, bEpsRef, bY, hkb, hepsb, hnutb;
+    if (ras)
+    {
+        bKType.assign(nB, GS_ZERO_GRADIENT);
+        bEpsType.assign(nB, GS_ZERO_GRADIENT);
+        bNutType.assign(nB, GS_FIXED_VALUE);
+        bKRef.assign(nB, 0); bEpsRef.assign(nB, 0); bY.assign(nB, 0);
+        hkb.assign(nB, 0); hepsb.assign(nB, 0); hnutb.assign(nB, 0);
+        wallCell.assign(nC, 0);
+    }
     bool pFixed = false, paFixed = false;
     forAll(mesh.boundary(), patchi)
     {
@@ -484,12 +554,74 @@ int main(int argc, char *argv[])
         }
         paFixed = paFixed || paType == GS_FIXED_VALUE;
 
+        if (ras)
+        {
+            // k: fixedValue, zeroGradient, kqRWallFunction; epsilon:
+            // fixedValue, zeroGradient, epsilonWallFunction; nut: calculated,
+            // nutkWallFunction; the three wall functions together
+            const fvPatchScalarField& kp = mesh.lookupObject<volScalarField>("k").boundaryField()[patchi];
+            const fvPatchScalarField& ep = mesh.lookupObject<volScalarField>("epsilon").boundaryField()[patchi];
+            const fvPatchScalarField& np = mesh.lookupObject<volScalarField>("nut").boundaryField()[patchi];
+            auto code = [&](const word& type, const word& field, const word& wallFunction)
+            {
+                if (type == "fixedValue" && field != "nut") return int(GS_FIXED_VALUE);
+                if (type == "zeroGradient" && field != "nut") return int(GS_ZERO_GRADIENT);
+                if (type == "calculated" && field == "nut") return int(GS_FIXED_VALUE);
+                if (type == wallFunction) return int(GS_WALL_FUNCTION);
+                refuse
+                (
+                    "patch " + pn + " with " + field + " " + type + " ("
+                  + (field == "nut" ? string("calculated") : string("fixedValue, zeroGradient"))
+                  + " or " + wallFunction + ")"
+                );
+                return -1;
+            };
+            const int kt = code(kp.type(), "k", "kqRWallFunction");
+            const int et = code(ep.type(), "epsilon", "epsilonWallFunction");
+            const int nt = code(np.type(), "nut", "nutkWallFunction");
+            const bool wall = nt == GS_WALL_FUNCTION;
+            if ((kt == GS_WALL_FUNCTION) != wall || (et == GS_WALL_FUNCTION) != wall)
+            {
+                refuse("patch " + pn + " without the matching k, epsilon and nut wall functions together");
+            }
+            if (wall)
+            {
+                const nutWallFunctionFvPatchScalarField& nw =
+                    refCast<const nutWallFunctionFvPatchScalarField>(np);
+                if (turb.wfKappa > 0 && (nw.Cmu() != turb.wfCmu || nw.kappa() != turb.wfKappa || nw.E() != turb.wfE))
+                {
+                    refuse("different nutkWallFunction constants on different patches");
+                }
+                turb.wfCmu = nw.Cmu();
+                turb.wfKappa = nw.kappa();
+                turb.wfE = nw.E();
+                turb.wfYPlusLam = nw.yPlusLam();
+            }
+            const scalarField* yp = wall ? &turbulence->yb()[patchi] : nullptr;
+            forAll(fvp, i)
+            {
+                const label b = b0 + i;
+                bKType[b] = kt; bEpsType[b] = et; bNutType[b] = nt;
+                bKRef[b] = kp[i];
+                bEpsRef[b] = ep[i];
+                hkb[b] = kp[i];
+                hepsb[b] = ep[i];
+                hnutb[b] = np[i];
+                if (yp)
+                {
+                    bY[b] = (*yp)[i];
+                    wallCell[fvp.faceCells()[i]] = 1;
+                }
+            }
+        }
+
         const scalarField deltas(fvp.deltaCoeffs());
         const vectorField pCf(fvp.Cf());
         forAll(fvp, i)
         {
             const label b = b0 + i;
             bCell[b] = fvp.faceCells()[i];
+            halphab[b] = alpha.boundaryField()[patchi][i];
             bUType[b] = uType;
             bPType[b] = pType;
             bUaOutlet[b] = uaOutlet;
@@ -569,10 +701,23 @@ int main(int argc, char *argv[])
     gm.bPType = bPType.data();
     gm.bD = bD.data();
     gm.bURef = bURef.data();
+    if (ras)
+    {
+        gm.bKType = bKType.data();
+        gm.bEpsType = bEpsType.data();
+        gm.bNutType = bNutType.data();
+        gm.bKRef = bKRef.data();
+        gm.bEpsRef = bEpsRef.data();
+        gm.bY = bY.data();
+        // unused by nutkWallFunction (roughness heights and constants)
+        gm.bZ0 = bY.data();
+        gm.bCs = bY.data();
+        gm.wallCell = wallCell.data();
+    }
 
     // --------------------------------------------------------- the controls
     const dictionary& simple = mesh.solution().subDict("SIMPLE");
-    scalar resU = -1, resP = -1, resUa = -1, resPa = -1;
+    scalar resU = -1, resP = -1, resUa = -1, resPa = -1, resK = -1, resEps = -1;
     bool residualControl = false;
     if (simple.found("residualControl"))
     {
@@ -584,6 +729,11 @@ int main(int argc, char *argv[])
         resP = rc.lookupOrDefault<scalar>("p", -1);
         resUa = rc.lookupOrDefault<scalar>("Ua", -1);
         resPa = rc.lookupOrDefault<scalar>("pa", -1);
+        if (ras)
+        {
+            resK = rc.lookupOrDefault<scalar>("k", -1);
+            resEps = rc.lookupOrDefault<scalar>("epsilon", -1);
+        }
     }
 
     // The two passes' controls: the primal's from U and p, the adjoint's
@@ -641,11 +791,57 @@ int main(int argc, char *argv[])
         }
         return c;
     };
-    const gsControls ctl = controls("U", "p", convU, boundedU);
+    gsControls ctl = controls("U", "p", convU, boundedU);
     const gsControls actl = controls("Ua", "pa", convUa, boundedUa);
+    if (ras)
+    {
+        // the model's constants, and k's and epsilon's solver settings
+        ctl.turbulence = 1;
+        ctl.Cmu = turb.Cmu; ctl.C1 = turb.C1; ctl.C2 = turb.C2; ctl.C3 = turb.C3;
+        ctl.sigmak = turb.sigmak; ctl.sigmaEps = turb.sigmaEps;
+        ctl.boundCmu = turb.boundCmu; ctl.kMin = turb.kMin; ctl.nutMaxCoeff = turb.nutMaxCoeff;
+        ctl.wfCmu = turb.wfCmu; ctl.wfKappa = turb.wfKappa; ctl.wfE = turb.wfE;
+        ctl.wfYPlusLam = turb.wfYPlusLam;
+        ctl.turbConvection = 1;       // bounded Gauss upwind
+        ctl.limitedLinearK = -1;
+        const dictionary& sk = mesh.solution().solverDict("k");
+        ctl.kTolerance = sk.lookupOrDefault<scalar>("tolerance", 1e-6);
+        ctl.kRelTol = sk.lookupOrDefault<scalar>("relTol", 0);
+        ctl.kMaxIter = sk.lookupOrDefault<label>("maxIter", 1000);
+        const dictionary& se = mesh.solution().solverDict("epsilon");
+        ctl.epsTolerance = se.lookupOrDefault<scalar>("tolerance", 1e-6);
+        ctl.epsRelTol = se.lookupOrDefault<scalar>("relTol", 0);
+        ctl.epsMaxIter = se.lookupOrDefault<label>("maxIter", 1000);
+        ctl.alphaK =
+            mesh.solution().relaxEquation("k") ? mesh.solution().equationRelaxationFactor("k") : 0;
+        ctl.alphaEps =
+            mesh.solution().relaxEquation("epsilon")
+          ? mesh.solution().equationRelaxationFactor("epsilon") : 0;
+        for (const word f : {"k", "epsilon"})
+        {
+            const dictionary& sd = mesh.solution().solverDict(f);
+            notice
+            (
+                "approximated",
+                f + ": the case names " + solverText(sd) + "; " + gsName + " solves " + f
+              + " with Jacobi sweeps to the case's tolerance, relTol and maxIter"
+            );
+            if (sd.lookupOrDefault<label>("minIter", 0) > 0)
+            {
+                notice("ignored", f + ": minIter (" + gsName + " stops at the tolerance)");
+            }
+        }
+    }
+    gsAdjointControls pc;
+    pc.lambda = lambda;
+    pc.alphaMax = alphaMax;
+    pc.alphaRelax = alphaRelax;
 
-    Info<< nl << gsName << ": " << nC << " cells, laminar, nu " << nu
-        << ", lambda 0, alphaMax 0 (no porosity)" << nl
+    Info<< nl << gsName << ": " << nC << " cells, "
+        << (ras ? "RAS kEpsilon with wall functions (frozen for the adjoint)" : "laminar")
+        << ", nu " << nu << nl
+        << "    porosity: lambda " << lambda << ", alphaMax " << alphaMax
+        << ", alpha relaxation " << alphaRelax << nl
         << "    primal:  div(phi,U) " << entryText(schemes.subDict("divSchemes"), "div(phi,U)").c_str()
         << ", U relaxation " << ctl.alphaU << ", p relaxation " << ctl.alphaP << nl
         << "    adjoint: div(-phi,Ua) " << entryText(schemes.subDict("divSchemes"), "div(-phi,Ua)").c_str()
@@ -674,10 +870,32 @@ int main(int argc, char *argv[])
     {
         FatalErrorInFunction << "GPU set-up failed: " << gsLastError() << exit(FatalError);
     }
+    std::vector<double> hk, heps, hnut;
+    if (ras)
+    {
+        const volScalarField& k = mesh.lookupObject<volScalarField>("k");
+        const volScalarField& eps = mesh.lookupObject<volScalarField>("epsilon");
+        const volScalarField& nut = mesh.lookupObject<volScalarField>("nut");
+        hk.assign(k.primitiveField().begin(), k.primitiveField().end());
+        heps.assign(eps.primitiveField().begin(), eps.primitiveField().end());
+        hnut.assign(nut.primitiveField().begin(), nut.primitiveField().end());
+        if
+        (
+            gsSetTurbulence
+            (
+                gs, hk.data(), heps.data(), hnut.data(), hkb.data(), hepsb.data(), hnutb.data()
+            )
+        )
+        {
+            FatalErrorInFunction << "GPU set-up failed: " << gsLastError() << exit(FatalError);
+        }
+    }
+    std::vector<double> halpha(alpha.primitiveField().begin(), alpha.primitiveField().end());
     gsAdjoint adj = gsAdjointCreate
     (
-        gs, &actl, bUaOutlet.data(), bPaType.data(), bPaOutlet.data(), inletCell.data(),
-        hUa.data(), hUab.data(), hpa.data(), hpab.data(), hphia.data()
+        gs, &actl, &pc, bUaOutlet.data(), bPaType.data(), bPaOutlet.data(), inletCell.data(),
+        hUa.data(), hUab.data(), hpa.data(), hpab.data(), hphia.data(),
+        halpha.data(), halphab.data()
     );
     if (!adj)
     {
@@ -690,7 +908,11 @@ int main(int argc, char *argv[])
         if
         (
             gsGetFields(gs, hU.data(), hp.data(), hphi.data())
-         || gsAdjointGetFields(adj, hUa.data(), hUab.data(), hpa.data(), hpab.data(), hphia.data())
+         || gsAdjointGetFields
+            (
+                adj, hUa.data(), hUab.data(), hpa.data(), hpab.data(), hphia.data(),
+                halpha.data(), halphab.data()
+            )
         )
         {
             FatalErrorInFunction << "GPU read-back failed: " << gsLastError() << exit(FatalError);
@@ -701,6 +923,7 @@ int main(int argc, char *argv[])
             Ua.primitiveFieldRef()[c] = vector(hUa[3*c], hUa[3*c+1], hUa[3*c+2]);
             p.primitiveFieldRef()[c] = hp[c];
             pa.primitiveFieldRef()[c] = hpa[c];
+            alpha.primitiveFieldRef()[c] = halpha[c];
         }
         for (label f = 0; f < nFd; f++)
         {
@@ -714,7 +937,7 @@ int main(int argc, char *argv[])
             const label b0 = fvp.start() - nFd;
             const label n = fvp.size();
             vectorField uaB(n);
-            scalarField paB(n), fB(n), faB(n);
+            scalarField paB(n), fB(n), faB(n), aB(n);
             for (label i = 0; i < n; i++)
             {
                 const label b = b0 + i;
@@ -722,7 +945,9 @@ int main(int argc, char *argv[])
                 paB[i] = hpab[b];
                 fB[i] = hphi[nFd + b];
                 faB[i] = hphia[nFd + b];
+                aB[i] = halphab[b];
             }
+            alpha.boundaryFieldRef()[patchi] == aB;
             phi.boundaryFieldRef()[patchi] == fB;
             phia.boundaryFieldRef()[patchi] == faB;
             // the outlet conditions' values, and pa's as pa.relax() left them
@@ -732,6 +957,44 @@ int main(int argc, char *argv[])
         // inletOutlet from the new flux, zero-gradient faces from the cells
         U.correctBoundaryConditions();
         p.correctBoundaryConditions();
+        if (ras)
+        {
+            // as gpuSimpleFoam's: nut's boundary values are the GPU's
+            // (calculated patches are not recomputed), epsilon's wall faces
+            // the cell values
+            if (gsGetTurbulence(gs, hk.data(), heps.data(), hnut.data()) || gsGetNutBoundary(gs, hnutb.data()))
+            {
+                FatalErrorInFunction << "GPU read-back failed: " << gsLastError() << exit(FatalError);
+            }
+            volScalarField& k = mesh.lookupObjectRef<volScalarField>("k");
+            volScalarField& eps = mesh.lookupObjectRef<volScalarField>("epsilon");
+            volScalarField& nut = mesh.lookupObjectRef<volScalarField>("nut");
+            for (label c = 0; c < nC; c++)
+            {
+                k.primitiveFieldRef()[c] = hk[c];
+                eps.primitiveFieldRef()[c] = heps[c];
+                nut.primitiveFieldRef()[c] = hnut[c];
+            }
+            k.correctBoundaryConditions();
+            forAll(mesh.boundary(), patchi)
+            {
+                const fvPatch& fvp = mesh.boundary()[patchi];
+                if (!fvp.size()) continue;
+                const label b0 = fvp.start() - nFd;
+                scalarField v(fvp.size());
+                forAll(v, i) v[i] = hnutb[b0 + i];
+                nut.boundaryFieldRef()[patchi] == v;
+                fvPatchScalarField& pf = eps.boundaryFieldRef()[patchi];
+                if (pf.type() == "epsilonWallFunction")
+                {
+                    pf == pf.patchInternalField();
+                }
+                else
+                {
+                    pf.evaluate();
+                }
+            }
+        }
     };
 
     // ------------------------------------------------------------- the loop
@@ -759,13 +1022,9 @@ int main(int argc, char *argv[])
         Info<< "Time = " << runTime.userTimeName() << nl << endl;
 
         gsReport rep, arep;
-        if (gsIterate(gs, &rep))
+        if (gsAdjointStep(adj, &rep, &arep))
         {
-            FatalErrorInFunction << "GPU primal pass failed: " << gsLastError() << exit(FatalError);
-        }
-        if (gsAdjointIterate(adj, &arep))
-        {
-            FatalErrorInFunction << "GPU adjoint pass failed: " << gsLastError() << exit(FatalError);
+            FatalErrorInFunction << "GPU iteration failed: " << gsLastError() << exit(FatalError);
         }
 
         // OpenFOAM's per-time-step store, which the residuals function
@@ -800,6 +1059,18 @@ int main(int argc, char *argv[])
         (
             mesh, SolverPerformance<scalar>(paSolver, "pa", arep.pInitial, arep.pFinal, arep.pIters)
         );
+        if (ras)
+        {
+            Residuals<scalar>::append
+            (
+                mesh,
+                SolverPerformance<scalar>("GPUJacobi", "epsilon", rep.epsInitial, rep.epsFinal, rep.epsIters)
+            );
+            Residuals<scalar>::append
+            (
+                mesh, SolverPerformance<scalar>("GPUJacobi", "k", rep.kInitial, rep.kFinal, rep.kIters)
+            );
+        }
 
         for (int k = 0; k < 3; k++)
         {
@@ -827,6 +1098,15 @@ int main(int argc, char *argv[])
             << ", No Iterations " << arep.pIters << endl;
         Info<< "Adjoint continuity errors : sum local = " << arep.contLocal
             << ", global = " << arep.contGlobal << endl;
+        if (ras)
+        {
+            Info<< "GPUJacobi:  Solving for epsilon, Initial residual = " << rep.epsInitial
+                << ", Final residual = " << rep.epsFinal
+                << ", No Iterations " << rep.epsIters << endl;
+            Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
+                << ", Final residual = " << rep.kFinal
+                << ", No Iterations " << rep.kIters << endl;
+        }
         Info<< "gpuAdjoint timing: primal " << rep.tMomentum + rep.tPressure + rep.tCorrect
             << " s (" << pSolver << " " << rep.tPSolve << " s), adjoint "
             << arep.tMomentum + arep.tPressure + arep.tCorrect
@@ -842,7 +1122,9 @@ int main(int argc, char *argv[])
                 uaMax = max(uaMax, arep.UInitial[k]);
             }
             converged =
-                (resU > 0 || resP > 0 || resUa > 0 || resPa > 0)
+                (resU > 0 || resP > 0 || resUa > 0 || resPa > 0 || resK > 0 || resEps > 0)
+             && (resK <= 0 || rep.kInitial < resK)
+             && (resEps <= 0 || rep.epsInitial < resEps)
              && (resU <= 0 || uMax < resU)
              && (resP <= 0 || rep.pInitial < resP)
              && (resUa <= 0 || uaMax < resUa)

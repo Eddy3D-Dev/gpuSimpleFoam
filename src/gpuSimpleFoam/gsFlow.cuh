@@ -422,7 +422,8 @@ __global__ void kUCells
 (
     const DMesh m, const gsControls ctl, const double* phi, const double* phiB,
     const double* U, UCoeffs u, const double rDeltaT = 0, const double* U0 = nullptr,
-    const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr
+    const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr,
+    const double* sp = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -491,6 +492,12 @@ __global__ void kUCells
             for (int i = 0; i < 3; i++) s += Cd[3*j+i]*uc[i];
             S[j] -= V*s;
         }
+    }
+
+    // fvm::Sp(sp, U): diag += V sp (gpuAdjointFoam's porosity alpha)
+    if (sp)
+    {
+        D0 += m.V[c]*sp[c];
     }
 
     // fvm::ddt(U): Euler, diag rDeltaT V, source rDeltaT V U0; backward,

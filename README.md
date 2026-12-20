@@ -1311,9 +1311,10 @@ own iteration) and then one adjoint SIMPLE pass for `Ua`, `pa` and `phia`. A cas
 with `adjointShapeOptimisationFoam` runs unchanged with `gpuAdjointFoam` in its place, within the
 limits below; anything else is refused at start-up, by name.
 
-So far it computes the flow and its adjoint and nothing else: laminar, and no porosity
-(`lambda 0` and `alphaMax 0`, so the solver's `alpha` stays zero). It writes no sensitivity:
-the reference solver has none either.
+The flow is laminar or RAS `kEpsilon`; the adjoint sees the turbulence frozen, as in the
+reference solver. The porosity `alpha` grows from `Ua & U` by `lambda` up to `alphaMax` and
+enters both momentum equations, so the legacy tutorial runs as shipped. It writes no
+sensitivity: the reference solver has none either.
 
 ```sh
 gpuAdjointFoam          # in the case directory, instead of adjointShapeOptimisationFoam
@@ -1321,42 +1322,65 @@ gpuAdjointFoam          # in the case directory, instead of adjointShapeOptimisa
 
 | | Supported so far |
 | --- | --- |
-| Solver | steady, incompressible, laminar (`Stokes`), `viscosityModel constant` |
-| Porosity | none: `lambda 0` and `alphaMax 0`, no `alpha` file with non-zero values |
+| Solver | steady, incompressible, `viscosityModel constant` |
+| Turbulence | `laminar` (`Stokes`), or RAS `kEpsilon` (coefficients from `kEpsilonCoeffs`; `kMin`, `nutMaxCoeff`), frozen for the adjoint |
+| Porosity | `lambda` and `alphaMax` of `physicalProperties` (zero for none), `alpha` read from the start time if it is there, its relaxation factor in `relaxationFactors { fields { alpha ...; } }` |
 | Run | serial, one GPU, double precision |
 | Patch types | `patch`, `wall`, `empty` (2-D cases); a patch named `inlet` must exist, as in the reference solver (the transpose convection is zeroed in its cells) |
 | `U` | `fixedValue`, `noSlip`, `zeroGradient`, `inletOutlet` |
 | `p` | `fixedValue`, `zeroGradient`; at least one `fixedValue` patch |
 | `Ua` | `fixedValue`, `noSlip`, `adjointOutletVelocity` |
 | `pa` | `zeroGradient`, `fixedValue`, `adjointOutletPressure`; at least one of the last two |
+| `k` | `fixedValue`, `zeroGradient`, `kqRWallFunction` |
+| `epsilon` | `fixedValue`, `zeroGradient`, `epsilonWallFunction` |
+| `nut` | `calculated`, `nutkWallFunction` (the three wall functions together, one `Cmu`, `kappa` and `E` for all patches) |
 | `ddtSchemes` | `steadyState` |
 | `gradSchemes` | `Gauss linear`, every entry |
 | `div(phi,U)`, `div(-phi,Ua)` | `bounded Gauss` with `upwind`, `linear` or `linearUpwind grad(U)` / `grad(Ua)`; each may differ |
+| `div(phi,k)`, `div(phi,epsilon)` | `bounded Gauss upwind` |
 | `div((nuEff*dev2(T(grad(U)))))`, the same for `Ua` | `Gauss linear` |
-| Laplacians | `Gauss linear corrected` or `uncorrected`, the same for `U`, `p`, `Ua` and `pa` |
+| Laplacians | `Gauss linear corrected` or `uncorrected`, the same for `U`, `p`, `Ua`, `pa`, `k` and `epsilon` |
 | Interpolation | `linear` |
-| `SIMPLE` | `nNonOrthogonalCorrectors`, `residualControl` for `U`, `p`, `Ua`, `pa` |
-| Relaxation | equations `U` and `Ua`, fields `p` and `pa` |
-| Linear solvers | Jacobi sweeps for `U` and `Ua`, gpuAMG (default) or AmgX (`gpuAMG no` in the `p` or `pa` solver dictionary) for `p` and `pa`, to the case's `tolerance`, `relTol` and `maxIter`; `pa` keeps its own AMG hierarchy |
-| Restart | from any written time: `phi` and `phia` are read if present, and the outlet values of `Ua` and `pa` from their files, as the reference solver reads them |
+| `SIMPLE` | `nNonOrthogonalCorrectors`, `residualControl` for `U`, `p`, `Ua`, `pa`, `k`, `epsilon` |
+| Relaxation | equations `U`, `Ua`, `k` and `epsilon`, fields `p`, `pa` and `alpha` |
+| Linear solvers | Jacobi sweeps for `U`, `Ua`, `k` and `epsilon`, gpuAMG (default) or AmgX (`gpuAMG no` in the `p` or `pa` solver dictionary) for `p` and `pa`, to the case's `tolerance`, `relTol` and `maxIter`; `pa` keeps its own AMG hierarchy |
+| Restart | from any written time: `phi`, `phia` and `alpha` are read if present, and the outlet values of `Ua` and `pa` from their files, as the reference solver reads them |
 | Function objects | executed on fields copied back every iteration; tested with `residuals` and `volFieldValue` (the volume averages of `U`, `p`, `Ua` and `pa` agree with the reference solver's to 13 digits) |
 
-**Refused, by name:** RAS or LES (`simulationType` other than `laminar`: no frozen turbulence
-yet); a non-zero `lambda` or `alphaMax`, or a non-zero `alpha` at the start time (no porosity
-update yet); `fvModels` and `fvConstraints` entries; convection without `bounded`, `limitedLinear`
-and any other convection scheme; `cellLimited` and other gradient schemes; `limited` Laplacians,
-or different ones for the four fields; time schemes other than `steadyState`; `slip`, `symmetry`
-and any other condition outside the table (the message names the patch and the field); a `p` or
+**Refused, by name:** LES, and RAS models other than `kEpsilon` (`realizableKE` and `kOmegaSST`
+included), or `turbulence off`; `limitedLinear` or anything but `bounded Gauss upwind` for `k`
+and `epsilon`; `inletOutlet`, other wall functions and any other `k`, `epsilon` or `nut`
+condition outside the table; a porosity (`lambda`, `alphaMax` or `alpha` not zero) without a
+relaxation factor for `alpha` (the reference solver stops there too); `fvModels` and
+`fvConstraints` entries; convection of `U` or `Ua` without `bounded`, `limitedLinear` and any
+other convection scheme; `cellLimited` and other gradient schemes; `limited` Laplacians, or
+different ones for the fields; time schemes other than `steadyState`; `slip`, `symmetry` and
+any other condition outside the table (the message names the patch and the field); a `p` or
 `pa` without a fixed-value patch (a pressure reference and `adjustPhi`); coupled patches
-(`cyclic`, `processor`) and `wedge`; a case without a patch named `inlet`; `-parallel`.
+(`cyclic`, `processor`) and `wedge`; a case without a patch named `inlet`; `-parallel`. The
+reference solver re-reads `lambda` every iteration; here it is read once.
 
 The adjoint pass is the primal's structure, so it runs gpuSimpleFoam's kernels on the primal's
 work arrays ([gsAdjoint.cuh](src/gpuSimpleFoam/gsAdjoint.cuh)): the momentum assembly with the
 flux negated (`div(-phi,Ua)`), the stress term, `fvMatrix::relax`, the Jacobi solve, H/A, the
 pressure equation and its solve, the flux `phia` and the corrections. New on the device are the
 transpose convection `grad(Ua) & U` (an explicit source, zero in the inlet patch's cells), the
-two outlet conditions and `pa`'s boundary relaxation. `gsIterate` and every existing kernel are
-unchanged.
+two outlet conditions, `pa`'s boundary relaxation and the porosity update. `gsIterate` gained
+two hooks that are off for every other program: an optional `fvm::Sp` coefficient in the
+momentum matrix, and leaving the turbulence correction to its caller.
+
+One iteration, in the reference solver's order:
+
+1. `alpha += relax (min(max(alpha + lambda (Ua & U), 0), alphaMax) - alpha)`, from the last
+   iteration's `U` and `Ua`, then zero in the inlet patch's cells. The boundary values follow
+   the same formula from the fields' boundary values, as the field operation does; nothing
+   reads them but a write.
+2. The primal pass, with `Sp(alpha, U)`.
+3. The adjoint pass, with `Sp(alpha, Ua)` and the effective viscosity `nu + nut` of the stress
+   term as the last iteration's turbulence correction left it, wall-function values included.
+4. `turbulence->correct()`: epsilon, k and nut from the primal's `U` and `phi`, by
+   gpuSimpleFoam's kernels. This is after the adjoint pass, not at the end of the primal pass
+   where gpuSimpleFoam has it; done there, the adjoint would read the new `nut`.
 
 Both outlet conditions change their value in `updateCoeffs()`, so where each value is read
 decides the result. As the reference solver does it:
@@ -1373,12 +1397,68 @@ decides the result. As the reference solver does it:
   the new `phi` and `U`, and `Ua`'s outlet value;
 - `Ua.correctBoundaryConditions()` at the end sets `Ua`'s outlet value again, from the new `phia`.
 
-### Validation against `adjointShapeOptimisationFoam`
+### Validation against `adjointShapeOptimisationFoam`: the tutorial as shipped
 
-The reference is the legacy solver's own `pitzDaily` tutorial (12,225 cells, `bounded Gauss
-upwind`, `Gauss linear corrected`, relaxation 0.7 for `U` and `Ua`, 0.3 for `p` and `pa`), made
-laminar (`nu 1e-5` kept) with `lambda 0` and `alphaMax 0`, and run by that solver as OpenFOAM 14
-ships it. Every tolerance is 1e-13 with `relTol 0` in both; the reference solves `p` and `pa`
+The reference is the legacy solver's `pitzDaily` tutorial as shipped (12,225 cells, RAS
+`kEpsilon` with wall functions, `lambda 1e5`, `alphaMax 200`, `bounded Gauss upwind`,
+relaxation 0.7 for `U`, `Ua`, `k` and `epsilon`, 0.3 for `p` and `pa`, 0.1 for `alpha`), from
+its own cold start, run by that solver as OpenFOAM 14 ships it. Only the linear solvers are
+changed, in both: `PCG`/`DIC` for `p` and `pa`, `PBiCGStab`/`DILU` for the others, `relTol 0`,
+and the tolerance given. Fields are written every iteration at 16 digits and compared iteration
+by iteration: the table gives the largest difference over the range of the reference field,
+over all iterations (RTX 4000 Ada, Linux).
+
+| Run | Tolerance | Iterations | U | p | Ua | pa | alpha | k | epsilon | nut |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| as shipped | 1e-15 | 50 | 2.4e-12 | 1.3e-12 | 2.3e-12 | 2.1e-12 | 4.2e-11 | 8.0e-13 | 5.8e-13 | 2.6e-12 |
+| as shipped | 1e-13 | 50 | 1.4e-11 | 3.6e-11 | 9.9e-12 | 9.0e-12 | 3.7e-9 | 2.9e-11 | 1.7e-11 | 2.1e-10 |
+| `gpuAMG no` (AmgX for `p` and `pa`) | 1e-15 | 30 | 2.4e-12 | 2.5e-12 | 4.6e-12 | 5.7e-13 | 2.7e-11 | 7.1e-13 | 5.3e-13 | 2.6e-12 |
+| `nNonOrthogonalCorrectors 1` | 1e-15 | 30 | 2.4e-12 | 8.7e-13 | 1.3e-12 | 1.3e-12 | 3.7e-11 | 8.5e-13 | 7.0e-13 | 2.7e-12 |
+| Laplacians `uncorrected` | 1e-15 | 30 | 2.4e-12 | 2.0e-12 | 2.3e-12 | 5.9e-13 | 8.2e-11 | 5.6e-13 | 6.2e-13 | 2.6e-12 |
+| `bounded Gauss linearUpwind` for `U` and `Ua` | 1e-15 | 30 | 2.3e-12 | 1.6e-12 | 1.5e-12 | 1.6e-12 | 3.0e-11 | 7.0e-13 | 8.7e-13 | 3.6e-12 |
+| `bounded Gauss linear` for `U` and `Ua` | 1e-15 | 30 | 1.6e-11 | 7.0e-13 | 5.1e-11 | 4.9e-11 | 3.2e-9 | 2.5e-12 | 1.0e-12 | 4.8e-12 |
+| `alphaMax 20`, `alpha` relaxation 0.5 | 1e-15 | 30 | 2.4e-12 | 1.3e-12 | 6.3e-12 | 1.7e-12 | 3.5e-11 | 5.7e-13 | 6.4e-13 | 2.6e-12 |
+| `lambda 0`, `alphaMax 0` (kEpsilon alone) | 1e-15 | 30 | 2.4e-12 | 1.3e-12 | 6.3e-12 | 2.5e-12 | 0 | 6.4e-13 | 6.2e-13 | 2.6e-12 |
+| laminar, the porosity as shipped | 1e-15 | 30 | 1.6e-10 | 3.2e-11 | 8.5e-12 | 7.7e-12 | 1.0e-8 | | | |
+| `lambda 1.01e5` in both | 1e-13 | 50 | 1.4e-11 | 3.6e-11 | 9.9e-12 | 9.8e-12 | 3.8e-9 | 2.9e-11 | 1.7e-11 | 2.1e-10 |
+| restart at iteration 20 from the reference's files, iterations 21 to 30 | 1e-15 | 10 | 1.6e-13 | 3.0e-13 | 1.7e-13 | 1.1e-13 | 6.5e-13 | 3.7e-14 | 2.0e-14 | 3.8e-13 |
+| `residualControl { U 0.01; p 0.1; k 0.02; epsilon 0.02; }`: both stop after iteration 57; the fields there | 1e-15 | 57 | 1.7e-13 | 2.5e-13 | 6.2e-12 | 6.5e-12 | 2.4e-11 | 2.6e-13 | 9.7e-14 | 1.0e-12 |
+| control: GPU with `nu 1.01e-5` against the reference with `nu 1e-5` | 1e-13 | 50 | 3.2e-2 | 1.1e-2 | 5.7e-2 | 1.5e-2 | 2.1e-1 | 2.2e-2 | 1.3e-1 | 1.3e-1 |
+| control: GPU with `lambda 1.01e5` against the reference with `lambda 1e5` | 1e-13 | 50 | 7.1e-6 | 1.3e-6 | 1.1e-5 | 6.7e-7 | 1.7e-3 | 1.6e-6 | 7.1e-7 | 1.5e-6 |
+| the reference against itself, `PCG`/`FDIC` and `PBiCG`/`DILU` | 1e-13 | 50 | 1.5e-12 | 5.8e-12 | 1.4e-12 | 1.1e-12 | 2.3e-10 | 2.9e-12 | 1.2e-12 | 7.7e-11 |
+| the reference at 1e-13 against itself at 1e-15 | | 50 | 2.7e-12 | 5.8e-12 | 2.6e-12 | 2.3e-12 | 5.9e-10 | 5.2e-12 | 1.7e-12 | 8.4e-11 |
+| the reference against itself, the tutorial's `GAMG` and `smoothSolver` (`GaussSeidel`) | 1e-13 | 50 | 3.6e-11 | 4.9e-11 | 3.6e-11 | 1.8e-11 | 4.0e-9 | 4.0e-11 | 4.0e-11 | 2.0e-10 |
+
+At 1e-15 every field is within 1e-10 of range in each of the 50 iterations, and the initial
+residuals of all eight solves agree with the reference's to 11.6 digits or more (10.6 at 1e-13).
+At 1e-13 `alpha` (3.7e-9) and `nut` (2.1e-10) are not, and that is the linear solves, not the
+update: the reference solver run twice at 1e-13 with different solvers or a different tolerance
+differs from itself by 2e-10 to 4e-9 in `alpha` and 8e-11 to 2e-10 in `nut` (the last three
+rows). `alpha` multiplies the differences in `Ua & U` by `lambda` times its relaxation factor,
+1e4 here: in the cell where it differs most the difference is that product to every printed
+digit (7.296e-8 from 7.296e-12 at iteration 13). The update itself is exact: each run's `alpha`
+agrees with the formula applied to its own files of the iteration before to 2.3e-14 of range
+(the reference's own files: 1.1e-14).
+
+Two rows stay above 1e-10 at 1e-15, both in `alpha` and what it amplifies: with `linear`
+convection `alpha` differs by 3.2e-9 (iteration 8, falling to 1.4e-10 by iteration 28), and in
+the laminar run with the porosity, where the adjoint grows without bound (the range of `Ua`
+reaches 4e6 by iteration 28), `alpha` differs by 1.0e-8 and `U` by 1.6e-10 at iteration 30. In
+both, `alpha` still agrees with the formula on the run's own files to 2e-13.
+
+The `lambda` control shows from iteration 13 on. Before that the two runs are the same run:
+`alpha` is zero until iteration 9, and in iterations 9 to 12 its few non-zero cells are clipped
+at `alphaMax`, where `lambda` does not enter.
+
+Neither gpuAMG nor AmgX always reaches 1e-15 for `p` and `pa`: the final residual stays near
+1e-13 in some iterations (the largest 2.2e-13 with gpuAMG, 1.8e-13 with AmgX). The GPU run is
+not bit-reproducible with gpuAMG.
+
+### Validation: laminar, no porosity
+
+The same tutorial made laminar (`nu 1e-5` kept) with `lambda 0` and `alphaMax 0`, which
+exercises the adjoint pass alone, run by the reference solver as OpenFOAM 14 ships it. Every
+tolerance is 1e-13 with `relTol 0` in both; the reference solves `p` and `pa`
 with `PCG`/`DIC` and `U` and `Ua` with `PBiCGStab`/`DILU`. Fields are written every iteration at
 16 digits and compared iteration by iteration: the table gives the largest difference over the
 range of the reference field, over all iterations (RTX 4000 Ada, Linux). The adjoint of this
@@ -1418,8 +1498,8 @@ row gave 1.5e-11 to 3.0e-11 for `U`.
 `Gauss upwind` without `bounded` is refused because it failed this check: the first five
 iterations agreed to 1e-11, then the two runs drifted apart, to 6e-6 of range by iteration 27.
 
-gpuSimpleFoam and gpuPimpleFoam are unchanged by this front end: against the build of the
-parent commit, `incompressibleFluid/pitzDailySteady` as shipped (40 iterations, gpuSimpleFoam)
+gpuSimpleFoam and gpuPimpleFoam are unchanged by this front end and by the two hooks in
+`gsIterate`: against the build of the commit before the adjoint work, `incompressibleFluid/pitzDailySteady` as shipped (40 iterations, gpuSimpleFoam)
 and `incompressibleFluid/pitzDaily` as shipped with `gpuAMG no` (39 steps to 0.005 s,
 gpuPimpleFoam) write byte-identical fields. With gpuAMG, gpuPimpleFoam's default, two runs of
 the same build already differ by 2e-7 of range at the tutorial's tolerances, and the two

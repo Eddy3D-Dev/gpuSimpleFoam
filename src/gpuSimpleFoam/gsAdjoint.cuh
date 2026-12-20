@@ -3,14 +3,21 @@
   unit), after gsSolverImpl and the flow solves.  The adjoint pass of
   OpenFOAM 14's legacy adjointShapeOptimisationFoam (the continuous adjoint
   of Othmer, de Villiers and Weller, AIAA-2007-3947, for the total-pressure
-  loss), run after each primal SIMPLE iteration (gsIterate):
+  loss).  One iteration (gsAdjointStep) is, in the reference solver's order:
 
-      UaEqn:  div(-phi, Ua) - (grad(Ua) & U) + divDevSigma(Ua) == -grad(pa)
+      alpha += relax (min(max(alpha + lambda (Ua & U), 0), alphaMax) - alpha)
+      the primal SIMPLE pass (gsIterate), with Sp(alpha, U) in UEqn
+      UaEqn:  div(-phi, Ua) - (grad(Ua) & U) + divDevSigma(Ua)
+              + Sp(alpha, Ua) == -grad(pa)
       paEqn:  laplacian(rAUa, pa) == div(phiHbyAa),  phia = phiHbyAa - flux
       pa.relax();  Ua = HbyAa - rAUa grad(pa)
+      turbulence->correct()
 
   with the outlet conditions adjointOutletVelocity and adjointOutletPressure.
-  Laminar, and no porosity (lambda 0, alphaMax 0: alpha stays zero).
+  Laminar or RAS: the turbulence is the primal's (gsSolverImpl's own
+  correction) and frozen for the adjoint, which reads nuEff as the last
+  iteration's correction left it; that is why the correction comes after the
+  adjoint pass and not at the end of gsIterate.
 
   The pass is the primal's structure, so it runs the primal's kernels on the
   primal's work arrays (the momentum coefficients, gradients, H/A, the
@@ -76,6 +83,39 @@ __global__ void kTransposeConvection
         for (int j = 0; j < 3; j++) s += G[9*c+3*i+j]*U[3*c+j];
         atc[3*c+i] = V*s;
     }
+}
+
+//- The porosity update, cells:
+//      alpha += relax (min(max(alpha + lambda (Ua & U), 0), alphaMax) - alpha)
+//  then zeroCells(alpha, inletCells)
+__global__ void kPorosity
+(
+    const DMesh m, const int* zeroCell, const double lambda, const double alphaMax,
+    const double relax, const double* Ua, const double* U, double* alpha
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double UaU = Ua[3*c]*U[3*c] + Ua[3*c+1]*U[3*c+1] + Ua[3*c+2]*U[3*c+2];
+    const double a = alpha[c];
+    const double target = fmin(fmax(a + lambda*UaU, 0.0), alphaMax);
+    alpha[c] = zeroCell[c] ? 0.0 : a + relax*(target - a);
+}
+
+//- The same on the boundary faces, from the fields' boundary values (the
+//  field operation covers the patches too; nothing reads them but a write)
+__global__ void kPorosityB
+(
+    const int nB, const double lambda, const double alphaMax, const double relax,
+    const double* Uab, const double* Ub, double* alphaB
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= nB) return;
+    const double UaU = Uab[3*b]*Ub[3*b] + Uab[3*b+1]*Ub[3*b+1] + Uab[3*b+2]*Ub[3*b+2];
+    const double a = alphaB[b];
+    const double target = fmin(fmax(a + lambda*UaU, 0.0), alphaMax);
+    alphaB[b] = a + relax*(target - a);
 }
 
 //- adjointOutletVelocity::updateCoeffs():
@@ -199,6 +239,9 @@ struct Impl
     //- Ua's and pa's condition codes (gsBc), the outlet faces of each, and
     //  the inlet patch's cells
     int *bUaType, *bPaType, *outU, *outP, *zeroCell;
+    //- the porosity (cells: also the solver's spU) and its controls
+    gsAdjointControls pc;
+    double *alpha, *alphaB;
 };
 
 } // namespace gsadj
@@ -210,9 +253,11 @@ extern "C"
 
 gsAdjoint gsAdjointCreate
 (
-    gsSolver sp, const gsControls* ctrl, const int* bUaOutlet, const int* bPaType,
+    gsSolver sp, const gsControls* ctrl, const gsAdjointControls* porosity,
+    const int* bUaOutlet, const int* bPaType,
     const int* bPaOutlet, const int* inletCell, const double* Ua, const double* UaB,
-    const double* pa, const double* paB, const double* phia
+    const double* pa, const double* paB, const double* phia,
+    const double* alpha, const double* alphaB
 )
 {
     if (!sp)
@@ -224,9 +269,9 @@ gsAdjoint gsAdjointCreate
     gsAdjointImpl* a = new gsAdjointImpl();
     try
     {
-        if (s.transient || s.coupled || s.fluid || s.energy || s.ctl.turbulence)
+        if (s.transient || s.coupled || s.fluid || s.energy || s.ctl.consistent)
         {
-            throw std::string("gsAdjointCreate: the primal must be laminar SIMPLE (gsIterate)");
+            throw std::string("gsAdjointCreate: the primal must be plain SIMPLE (gsIterate)");
         }
         const DMesh& m = s.m;
         const size_t nC = m.nC, nF = m.nF, nB = m.nB;
@@ -262,6 +307,13 @@ gsAdjoint gsAdjointCreate
         a->outU = s.track(dcopy(bUaOutlet, nB));
         a->outP = s.track(dcopy(bPaOutlet, nB));
         a->zeroCell = s.track(dcopy(inletCell, nC));
+        a->pc = *porosity;
+        a->alpha = s.track(dcopy(alpha, nC));
+        a->alphaB = s.track(dcopy(alphaB, nB));
+        // Sp(alpha, U) in the primal's momentum matrix, and the turbulence
+        // correction after the adjoint pass (gsAdjointStep)
+        s.spU = a->alpha;
+        s.deferTurbulence = true;
         kZeroGradSca<<<blocks(m.nB), TPB>>>(m, a->bPaType, a->st.p, a->pab);
 
         GS_AMGX(AMGX_matrix_create(&a->st.A, s.rsrc, AMGX_mode_dDDI));
@@ -279,7 +331,8 @@ gsAdjoint gsAdjointCreate
 }
 
 
-int gsAdjointIterate(gsAdjoint ap, gsReport* rep)
+//- The adjoint pass, on the primal's current U, phi and nuEff
+static int gsAdjointPass(gsAdjoint ap, gsReport* rep)
 {
     gsadj::Impl& a = *ap;
     gsSolverImpl& s = *a.s;
@@ -333,7 +386,10 @@ int gsAdjointIterate(gsAdjoint ap, gsReport* rep)
         kGradUBoundary<<<blocks(nB), TPB>>>(m, Ua, a.Uab, s.G, s.Gb);
         kUFaces<<<blocks(nF), TPB>>>(m, ctl, a.nphi, s.G, Ua, s.u);
         kUBFaces<<<blocks(nB), TPB>>>(m, a.nphiB, Ua, a.Uab, s.Gb, s.u);
-        kUCells<<<blocks(nC), TPB>>>(m, ctl, a.nphi, a.nphiB, Ua, s.u);
+        kUCells<<<blocks(nC), TPB>>>
+        (
+            m, ctl, a.nphi, a.nphiB, Ua, s.u, 0, nullptr, 1, 1, 0, nullptr, a.alpha
+        );
         gsadj::kAdd<<<blocks(3*nC), TPB>>>(3*nC, a.atc, s.u.B);
         kGradSca<<<blocks(nC), TPB>>>(m, pa, a.pab, s.gp);
         kCellCoeffs<<<blocks(nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
@@ -427,9 +483,58 @@ int gsAdjointIterate(gsAdjoint ap, gsReport* rep)
 }
 
 
+int gsAdjointStep(gsAdjoint ap, gsReport* rep, gsReport* arep)
+{
+    gsadj::Impl& a = *ap;
+    gsSolverImpl& s = *a.s;
+    try
+    {
+        // the porosity, from the last iteration's U and Ua
+        const DMesh& m = s.m;
+        gsadj::kPorosity<<<blocks(m.nC), TPB>>>
+        (
+            m, a.zeroCell, a.pc.lambda, a.pc.alphaMax, a.pc.alphaRelax, a.st.U, s.U, a.alpha
+        );
+        gsadj::kPorosityB<<<blocks(m.nB), TPB>>>
+        (
+            m.nB, a.pc.lambda, a.pc.alphaMax, a.pc.alphaRelax, a.Uab, s.Ub, a.alphaB
+        );
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+    if (gsIterate(a.s, rep) || gsAdjointPass(ap, arep))
+    {
+        return 1;
+    }
+    try
+    {
+        // turbulence->correct(), on the primal's U and phi; the adjoint
+        // pass above read nuEff as the last correction left it
+        if (s.ctl.turbulence)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            s.correctTurbulence(rep);
+            s.sync();
+            rep->tTurbulence =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
 int gsAdjointGetFields
 (
-    gsAdjoint a, double* Ua, double* UaB, double* pa, double* paB, double* phia
+    gsAdjoint a, double* Ua, double* UaB, double* pa, double* paB, double* phia,
+    double* alpha, double* alphaB
 )
 {
     try
@@ -445,6 +550,8 @@ int gsAdjointGetFields
             GS_CUDA(cudaMemcpy(phia, a->phia, nF*d, cudaMemcpyDeviceToHost));
             GS_CUDA(cudaMemcpy(phia + nF, a->phiaB, nB*d, cudaMemcpyDeviceToHost));
         }
+        if (alpha) GS_CUDA(cudaMemcpy(alpha, a->alpha, nC*d, cudaMemcpyDeviceToHost));
+        if (alphaB) GS_CUDA(cudaMemcpy(alphaB, a->alphaB, nB*d, cudaMemcpyDeviceToHost));
         return 0;
     }
     catch (const std::string& e)
@@ -460,6 +567,8 @@ void gsAdjointDestroy(gsAdjoint a)
     // before gsDestroy: the device arrays belong to the solver's allocation
     // list, the AmgX objects to its resources
     if (!a) return;
+    a->s->spU = nullptr;
+    a->s->deferTurbulence = false;
     delete a->st.amg;
     if (a->st.pSlv) AMGX_solver_destroy(a->st.pSlv);
     if (a->st.pCfg) AMGX_config_destroy(a->st.pCfg);
