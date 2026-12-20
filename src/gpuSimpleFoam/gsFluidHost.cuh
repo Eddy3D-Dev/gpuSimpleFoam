@@ -115,6 +115,15 @@ void gsFluidSolveH
         ));
         for (int j = launched; j < launched + nb && accepted < 0; j++)
         {
+            if
+            (
+                !std::isfinite(f.accSHost[3*j])
+             || !std::isfinite(f.accSHost[3*j + 1])
+            )
+            {
+                throw std::string("the energy equation's Jacobi sweeps diverged")
+                  + (f.c.internalE ? " (e" : " (h") + ", non-finite residual)";
+            }
             const double rj = f.accSHost[3*j]/(f.accSHost[3*j + 1] + 1e-20);
             if (j == 0)
             {
