@@ -47,7 +47,7 @@ __device__ inline FluidThermo fMix
     {
         const double Yi = Y[i*stride + c];
         const double sumY = Ys + Yi;
-        if (fabs(sumY) > 1e-15)
+        if (fabs(sumY) > 2.220446049250313e-16)   // small
         {
             rho = sumY/(Ys/rho + Yi/s.rho[i]);
             const double Y1 = Ys/sumY;
