@@ -243,8 +243,8 @@ int main(int argc, char *argv[])
         {
             refuse
             (
-                "thermoType energy " + en + " (sensibleInternalEnergy: the enthalpy"
-                " equation's -dpdt term is not on the GPU yet)"
+                "thermoType energy " + en + " with heRhoThermo (sensibleInternalEnergy,"
+                " for now; hePsiThermo takes sensibleEnthalpy)"
             );
         }
     }
