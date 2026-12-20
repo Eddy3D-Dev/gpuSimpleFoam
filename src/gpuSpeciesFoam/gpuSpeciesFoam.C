@@ -155,9 +155,13 @@ int main(int argc, char *argv[])
         IOobject("physicalProperties", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
     );
     const wordList species(phys.lookupOrDefault<wordList>("species", wordList()));
-    if (species.size() < 1)
+    if (species.size() < 2)
     {
-        refuse("physicalProperties without a species list");
+        refuse
+        (
+            "physicalProperties with " + Foam::name(species.size())
+          + " species (two or more: a default specie and at least one to solve)"
+        );
     }
     if (backward)
     {
