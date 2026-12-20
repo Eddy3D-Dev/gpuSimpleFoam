@@ -54,7 +54,7 @@ __device__ inline void atomicMinD(double* a, const double v)
 __global__ void kVBC
 (
     const DMesh m, const int* type, const double* ref, const double* phiB,
-    const double* a, double* ab, double* sn
+    const double* a, double* ab, double* sn, const int setValue = 1
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -65,17 +65,17 @@ __global__ void kVBC
     if (t == VIO)
     {
         const double vf = 1.0 - pos0(phiB[b]);
-        ab[b] = vf*ref[b] + (1.0 - vf)*(pif + 0.0/dc);
+        if (setValue) ab[b] = vf*ref[b] + (1.0 - vf)*(pif + 0.0/dc);
         sn[b] = vf*(ref[b] - pif)*dc + (1.0 - vf)*0.0;
     }
     else if (t == VFV)
     {
-        ab[b] = ref[b];
+        if (setValue) ab[b] = ref[b];
         sn[b] = dc*(ab[b] - pif);
     }
     else
     {
-        ab[b] = pif;
+        if (setValue) ab[b] = pif;
         sn[b] = 0;
     }
 }
@@ -395,6 +395,152 @@ __device__ inline double surfInt(const DMesh& m, const int c, const double* x)
     return s/m.V[c];
 }
 
+//- The semi-implicit predictor's matrix, fvm::ddt(alpha) (Euler) +
+//  fvm::div(phi, alpha) (Gauss upwind): faces
+__global__ void kVMatFaces
+(
+    const DMesh m, const int* type, const double* ref, const double* phi,
+    double* lower, double* upper, double* ic, double* bc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= m.nF + m.nB) return;
+    const double ph = phi[i];
+    if (i < m.nF)
+    {
+        const double l = -pos0(ph)*ph;
+        lower[i] = l;
+        upper[i] = l + ph;
+    }
+    else
+    {
+        // internalCoeffs = phi valueInternalCoeffs, boundaryCoeffs =
+        // -phi valueBoundaryCoeffs
+        const int b = i - m.nF;
+        double vic, vbc;
+        const int t = type[b];
+        if (t == VIO)
+        {
+            const double vf = 1.0 - pos0(ph);
+            vic = 1.0*(1.0 - vf);
+            vbc = vf*ref[b] + (1.0 - vf)*0.0/m.bDelta[b];
+        }
+        else if (t == VFV) { vic = 0; vbc = ref[b]; }
+        else { vic = 1; vbc = 0; }
+        ic[b] = ph*vic;
+        bc[b] = -ph*vbc;
+    }
+}
+
+//- ... cells: diag = rDeltaT V + negSumDiag + internalCoeffs, source =
+//  rDeltaT alpha0 V + boundaryCoeffs, and sumA for the residual's norm
+__global__ void kVMatCells
+(
+    const DMesh m, const double rDeltaT, const double* a0, const double* lower,
+    const double* upper, const double* ic, const double* bc, double* diag,
+    double* src, double* sumA
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double conv = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        if (e >= 0) conv -= lower[e]; else conv -= upper[~e];
+    }
+    double d = rDeltaT*m.V[c] + conv;
+    double s = (rDeltaT*a0[c])*m.V[c];
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        d += ic[b];
+        s += bc[b];
+    }
+    diag[c] = d;
+    src[c] = s;
+    double sa = d;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        if (e >= 0) sa += upper[e]; else sa += lower[~e];
+    }
+    sumA[c] = sa;
+}
+
+//- One Jacobi sweep of the predictor's matrix, with the sums of OpenFOAM's
+//  normalised residual of x (acc[0] |b - Ax|, acc[1] |Ax - xRef sumA| +
+//  |b - xRef sumA|) for xRef = acc[3]/nC
+__global__ void kVJacobi
+(
+    const DMesh m, const double* diag, const double* lower, const double* upper,
+    const double* src, const double* sumA, const double* x, double* xn, double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double off = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        if (e >= 0) off += upper[e]*x[m.nei[e]];
+        else off += lower[~e]*x[m.own[~e]];
+    }
+    const double Ax = diag[c]*x[c] + off;
+    const double pA = (acc[3]/m.nC)*sumA[c];
+    atomicAdd(acc, fabs(src[c] - Ax));
+    atomicAdd(acc + 1, fabs(Ax - pA) + fabs(src[c] - pA));
+    xn[c] = (src[c] - off)/diag[c];
+}
+
+__global__ void kVSumX(const int n, const double* x, double* acc)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(acc + 3, x[i]);
+}
+
+//- fvMatrix::flux(): upper x_N - lower x_P; boundary internalCoeffs x_P -
+//  boundaryCoeffs
+__global__ void kVMatFlux
+(
+    const DMesh m, const double* lower, const double* upper, const double* ic,
+    const double* bc, const double* x, double* aPhi
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= m.nF + m.nB) return;
+    if (i < m.nF)
+    {
+        aPhi[i] = upper[i]*x[m.nei[i]] - lower[i]*x[m.own[i]];
+    }
+    else
+    {
+        const int b = i - m.nF;
+        aPhi[i] = ic[b]*x[m.bCell[b]] - bc[b];
+    }
+}
+
+//- y = a - b
+__global__ void kVSub(const int n, const double* a, const double* b, double* y)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] - b[i];
+}
+
+//- y += s x
+__global__ void kVAxpy(const int n, const double s, const double* x, double* y)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) y[i] = s == 1.0 ? y[i] + x[i] : y[i] + s*x[i];
+}
+
+//- y = 0.5 y + 0.5 x
+__global__ void kVHalf(const int n, const double* x, double* y)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) y[i] = 0.5*y[i] + 0.5*x[i];
+}
+
 //- MULES::explicitSolve (Euler, rho 1, no sources)
 __global__ void kVExplicit
 (
@@ -442,6 +588,8 @@ struct Impl
     double *a, *a0, *ab, *sn, *g, *gb;    // alpha, old alpha, boundary, snGrad, grad
     double *phi, *nHatf, *aPhi, *aPhiUn, *phiBD, *phiCorr, *lambda;
     double *psiMaxn, *psiMinn, *sumPhip, *mSumPhim, *lamM, *lamP, *acc;
+    // semi-implicit predictor
+    double *lower = nullptr, *upper, *ic, *bc, *diag, *src, *sumA, *xn, *a10, *ab10;
 };
 
 } // namespace gsv
@@ -453,18 +601,54 @@ namespace
 
 //- alpha's boundary values, its gradient and the interface normal flux
 //  (alpha2 = 1 - alpha1 is implied; correctInterface)
-void gsVoFInterface(gsv::Impl& v)
+void gsVoFInterface(gsv::Impl& v, const bool evaluate = true)
 {
     const DMesh& m = v.s->m;
     using namespace gsv;
-    kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
+    kVBC<<<blocks(m.nB), TPB>>>
+    (
+        m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn, evaluate ? 1 : 0
+    );
     kVGrad<<<blocks(m.nC), TPB>>>(m, v.a, v.ab, v.g);
     kVGradB<<<blocks(m.nB), TPB>>>(m, v.g, v.sn, v.gb);
     kVNHat<<<blocks(m.nF + m.nB), TPB>>>(m, v.g, v.gb, v.c.deltaN, v.nHatf);
 }
 
+//- The predictor's Jacobi sweeps to OpenFOAM's normalised residual
+void gsVoFSolve(gsv::Impl& v, gsVoFReport* rep)
+{
+    const DMesh& m = v.s->m;
+    using namespace gsv;
+    double r0 = 0, r = 0;
+    int it = 0;
+    for (;; it++)
+    {
+        GS_CUDA(cudaMemsetAsync(v.acc, 0, 4*sizeof(double)));
+        kVSumX<<<blocks(m.nC), TPB>>>(m.nC, v.a, v.acc);
+        kVJacobi<<<blocks(m.nC), TPB>>>
+        (
+            m, v.diag, v.lower, v.upper, v.src, v.sumA, v.a, v.xn, v.acc
+        );
+        double h[2];
+        GS_CUDA(cudaMemcpy(h, v.acc, 2*sizeof(double), cudaMemcpyDeviceToHost));
+        r = h[0]/(h[1] + 1e-20);
+        if (it == 0) r0 = r;
+        const bool done =
+            it >= v.c.solveMinIter
+         && (r < v.c.solveTol || (v.c.solveRelTol > 0 && r < v.c.solveRelTol*r0) || it >= v.c.solveMaxIter);
+        if (done) break;
+        std::swap(v.a, v.xn);
+    }
+    if (rep)
+    {
+        rep->solveInitial = r0;
+        rep->solveFinal = r;
+        rep->solveIters = it;
+    }
+}
+
 //- MULES::limiter's iterations after the set-up; returns the iterations
-int gsVoFLimiter(gsv::Impl& v, const double rDeltaT)
+int gsVoFLimiter(gsv::Impl& v, const double rDeltaT, const double* phiBD)
 {
     const DMesh& m = v.s->m;
     using namespace gsv;
@@ -484,7 +668,7 @@ int gsVoFLimiter(gsv::Impl& v, const double rDeltaT)
         if (v.c.tol > 0) GS_CUDA(cudaMemsetAsync(v.acc, 0, sizeof(double)));
         kVLimFaces<<<blocks(nFB), TPB>>>
         (
-            m, rDeltaT, v.c.tol, v.phiBD, v.phiCorr, v.lamM, v.lamP, v.lambda, v.acc
+            m, rDeltaT, v.c.tol, phiBD, v.phiCorr, v.lamM, v.lamP, v.lambda, v.acc
         );
         if (v.c.tol != 0)
         {
@@ -533,6 +717,12 @@ gsVoF gsVoFCreate
         v->psiMaxn = alloc(nC); v->psiMinn = alloc(nC); v->sumPhip = alloc(nC);
         v->mSumPhim = alloc(nC); v->lamM = alloc(nC); v->lamP = alloc(nC);
         v->acc = alloc(4);
+        if (c->MULESCorr)
+        {
+            v->lower = alloc(nF); v->upper = alloc(nF); v->ic = alloc(nB); v->bc = alloc(nB);
+            v->diag = alloc(nC); v->src = alloc(nC); v->sumA = alloc(nC); v->xn = alloc(nC);
+            v->a10 = alloc(nC); v->ab10 = alloc(nB);
+        }
         s.sync();
         return v;
     }
@@ -569,14 +759,62 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
         using namespace gsv;
         const double rDeltaT = 1.0/dt;
         const int nFB = m.nF + m.nB;
-        if (v.c.MULESCorr)
-        {
-            throw std::string("gsVoFAlphaStep: MULESCorr is not implemented yet");
-        }
         GS_CUDA(cudaMemcpyAsync(v.a0, v.a, m.nC*sizeof(double), cudaMemcpyDeviceToDevice));
         int iters = 0;
+        if (v.c.MULESCorr)
+        {
+            // the upwind, implicit predictor; its flux is the matrix's
+            kVMatFaces<<<blocks(nFB), TPB>>>
+            (
+                m, v.bType, v.bRef, v.phi, v.lower, v.upper, v.ic, v.bc
+            );
+            kVMatCells<<<blocks(m.nC), TPB>>>
+            (
+                m, rDeltaT, v.a0, v.lower, v.upper, v.ic, v.bc, v.diag, v.src, v.sumA
+            );
+            gsVoFSolve(v, rep);
+            kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
+            kVMatFlux<<<blocks(nFB), TPB>>>(m, v.lower, v.upper, v.ic, v.bc, v.a, v.aPhi);
+            gsVoFInterface(v);
+        }
         for (int aCorr = 0; aCorr < v.c.nAlphaCorr; aCorr++)
         {
+            if (v.c.MULESCorr)
+            {
+                // MULES::correct of the high-order flux's difference from
+                // alphaPhi
+                kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
+                kVGrad<<<blocks(m.nC), TPB>>>(m, v.a, v.ab, v.g);
+                kVFlux<<<blocks(nFB), TPB>>>
+                (
+                    m, v.dC, v.c.cAlpha, v.a, v.ab, v.g, v.phi, v.nHatf, v.aPhiUn,
+                    nullptr, nullptr, 0
+                );
+                kVSub<<<blocks(nFB), TPB>>>(nFB, v.aPhiUn, v.aPhi, v.phiCorr);
+                GS_CUDA(cudaMemcpyAsync(v.a10, v.a, m.nC*sizeof(double), cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemcpyAsync(v.ab10, v.ab, m.nB*sizeof(double), cudaMemcpyDeviceToDevice));
+                kVLimInit<<<blocks(m.nC), TPB>>>
+                (
+                    m, 0, rDeltaT, v.a, v.a0, v.ab, v.bFix, v.aPhiUn, v.phiCorr,
+                    v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim, v.lamM, v.lamP
+                );
+                iters += gsVoFLimiter(v, rDeltaT, v.aPhiUn);
+                kVLimApply<<<blocks(nFB), TPB>>>(nFB, 0, v.aPhiUn, v.lambda, v.phiCorr, v.aPhi);
+                kVCorrect<<<blocks(m.nC), TPB>>>(m, rDeltaT, v.phiCorr, v.a);
+                kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
+                if (aCorr == 0)
+                {
+                    kVAxpy<<<blocks(nFB), TPB>>>(nFB, 1.0, v.phiCorr, v.aPhi);
+                }
+                else
+                {
+                    kVHalf<<<blocks(m.nC), TPB>>>(m.nC, v.a10, v.a);
+                    kVHalf<<<blocks(m.nB), TPB>>>(m.nB, v.ab10, v.ab);
+                    kVAxpy<<<blocks(nFB), TPB>>>(nFB, 0.5, v.phiCorr, v.aPhi);
+                }
+                gsVoFInterface(v, false);
+                continue;
+            }
             // the flux of the interfaceCompression vanLeer scheme, its upwind
             // part phiBD and the correction phiCorr
             kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
@@ -592,7 +830,7 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
                 m, 1, rDeltaT, v.a, v.a0, v.ab, v.bFix, v.phiBD, v.phiCorr,
                 v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim, v.lamM, v.lamP
             );
-            iters += gsVoFLimiter(v, rDeltaT);
+            iters += gsVoFLimiter(v, rDeltaT, v.phiBD);
             kVLimApply<<<blocks(nFB), TPB>>>(nFB, 1, v.phiBD, v.lambda, v.phiCorr, v.aPhi);
             kVExplicit<<<blocks(m.nC), TPB>>>(m, rDeltaT, v.aPhi, v.a0, v.a);
             // correctBoundaryConditions, then correctInterface
