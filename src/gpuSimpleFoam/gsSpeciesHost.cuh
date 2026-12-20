@@ -66,28 +66,29 @@ void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
         );
     }
 
+    // Jacobi sweeps that stop on the device (JStop): one state slot per
+    // specie, then the residual slots
     const int R = int(sp.ring.size());
-    const int maxBatch = R - 1;
+    const int P = std::max(nS, 1);
+    double* acc = sp.acc + P;
     GS_CUDA(cudaMemsetAsync(sp.acc, 0, sp.accHost.size()*sizeof(double)));
     for (int k = 0; k < nS; k++)
     {
         kGatherS<<<blocks(m.nC), TPB>>>
         (
-            m.nC, sp.Y + sp.specie[k]*nC, sp.ring[0] + k*nC, sp.acc + 3*k
+            m.nC, sp.Y + sp.specie[k]*nC, sp.ring[0] + k*nC, acc + 3*k
         );
     }
     const int w = 3*nS;
     const int maxSweep =
-        std::min(std::max(sp.c.YMaxIter, 0), int(sp.accHost.size()/w) - 3);
-    std::vector<int> accepted(nS, -1);
-    std::vector<double> r0(nS, 0.0), target(nS, 0.0);
-    int predicted = 1, left = nS, launched = 0;
-    for (int k = 0; k < nS; k++) predicted = std::max(predicted, 1 + sp.prevIters[k]);
-    while (left > 0)
-    {
-        int nb = predicted > launched ? predicted - launched : 2;
-        nb = std::min(std::min(nb, maxBatch), maxSweep + 1 - launched);
-        for (int i = launched; i < launched + nb; i++)
+        std::min(std::max(sp.c.YMaxIter, 0), int((sp.accHost.size() - P)/w) - 3);
+    const JStop js{sp.c.YTolerance, sp.c.YRelTol, maxSweep, sp.acc};
+    int prev = 0;
+    for (int k = 0; k < nS; k++) prev = std::max(prev, sp.prevIters[k]);
+    const int last = nS == 0 ? 0 : jacobiStopSweeps
+    (
+        sp.acc, sp.accHost, P, w, maxSweep, prev,
+        [&](const int i)
         {
             for (int k0 = 0; k0 < nS; k0 += GS_SP_CHUNK)
             {
@@ -95,40 +96,22 @@ void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
                 (
                     m, nS, k0, std::min(GS_SP_CHUNK, nS - k0),
                     sp.offC, sp.offStride, sp.diag, sp.rowSum, sp.dStride,
-                    sp.ring[i % R], sp.ring[(i + 1) % R], sp.B, sp.acc, i
+                    sp.ring[(i + R - 1) % R], sp.ring[i % R], sp.ring[(i + 1) % R],
+                    sp.B, acc, i, js
                 );
             }
         }
-        GS_CUDA(cudaMemcpy
-        (
-            sp.accHost.data() + size_t(w)*launched, sp.acc + size_t(w)*launched,
-            size_t(w)*nb*sizeof(double), cudaMemcpyDeviceToHost
-        ));
-        for (int k = 0; k < nS; k++)
-        {
-            for (int j = launched; j < launched + nb && accepted[k] < 0; j++)
-            {
-                const double rj =
-                    sp.accHost[size_t(w)*j + 3*k]/(sp.accHost[size_t(w)*j + 3*k + 1] + 1e-20);
-                if (j == 0)
-                {
-                    r0[k] = rj;
-                    target[k] = std::max(sp.c.YTolerance, sp.c.YRelTol*r0[k]);
-                }
-                if (rj <= target[k] || j == maxSweep)
-                {
-                    accepted[k] = j;
-                    left--;
-                    const int i = sp.specie[k];
-                    sp.rInit[i] = r0[k];
-                    sp.rFinal[i] = rj;
-                    sp.iters[i] = j;
-                    sp.prevIters[k] = j;
-                    kCopy<<<blocks(m.nC), TPB>>>(m.nC, sp.ring[j % R] + k*nC, sp.Y + i*nC);
-                }
-            }
-        }
-        launched += nb;
+    );
+    const double* h = sp.accHost.data() + P;
+    for (int k = 0; k < nS; k++)
+    {
+        const int j = int(sp.accHost[k]) - 1;
+        const int i = sp.specie[k];
+        sp.rInit[i] = h[3*k]/(h[3*k + 1] + 1e-20);
+        sp.rFinal[i] = h[size_t(w)*j + 3*k]/(h[size_t(w)*j + 3*k + 1] + 1e-20);
+        sp.iters[i] = j;
+        sp.prevIters[k] = j;
+        kCopy<<<blocks(m.nC), TPB>>>(m.nC, sp.ring[(last + 1) % R] + k*nC, sp.Y + i*nC);
     }
     // YiEqn.solve() ends with Yi.correctBoundaryConditions() (zeroGradient)
     for (int k = 0; k < nS; k++)
@@ -231,10 +214,14 @@ int gsSpeciesInit
         sp->dStride = sp->shared ? 0 : nC;
         sp->offC = alloc(nM*nnz); sp->diag = alloc(nM*nC); sp->rowSum = alloc(nM*nC);
         sp->B = alloc(std::max(nS, 1)*nC);
-        sp->ring.resize(gsSolverImpl::maxBatch + 1);
+        sp->ring.resize(gsSolverImpl::nRing);
         for (double*& r : sp->ring) r = alloc(std::max(nS, 1)*nC);
         const int maxSweeps = std::max(c->YMaxIter, 1) + 3;
-        sp->accHost.assign(3*size_t(std::max(nS, 1))*(maxSweeps + 2), 0.0);
+        // one JStop state slot per specie, then the residual slots
+        sp->accHost.assign
+        (
+            size_t(std::max(nS, 1)) + 3*size_t(std::max(nS, 1))*(maxSweeps + 2), 0.0
+        );
         sp->acc = alloc(sp->accHost.size());
         sp->prevIters.assign(nS, 1);
         sp->rInit.assign(N, 0.0); sp->rFinal.assign(N, 0.0); sp->iters.assign(N, 0);

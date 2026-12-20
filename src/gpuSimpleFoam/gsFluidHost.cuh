@@ -57,7 +57,7 @@ struct State
     // buoyant pressure
     double *rhorAUf, *ghGradRhof, *rhorAUfB, *ghGradRhofB, *pGradB;
     // Jacobi ring and reductions for h
-    double* ring[gsSolverImpl::maxBatch + 1];
+    double* ring[gsSolverImpl::nRing];
     double* accS;
     std::vector<double> accSHost;
     int prevIters = 1;
@@ -84,51 +84,34 @@ void gsFluidSolveH
 )
 {
     const DMesh& m = s.m;
-    const int R = gsSolverImpl::maxBatch + 1;
+    const int R = gsSolverImpl::nRing;
+    // Jacobi sweeps that stop on the device (JStop): the state slot, then
+    // the residual slots
+    double* acc = f.accS + 1;
     GS_CUDA(cudaMemsetAsync(f.accS, 0, f.accSHost.size()*sizeof(double)));
-    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, f.h, f.ring[0], f.accS);
+    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, f.h, f.ring[0], acc);
     const int maxSweep =
-        std::min(std::max(f.c.hMaxIter, 0), int(f.accSHost.size()/3) - 3);
-    int launched = 0, accepted = -1;
-    double r0 = 0, target = 0;
-    const int predicted = 1 + f.prevIters;
-    while (accepted < 0)
-    {
-        int nb = predicted > launched ? predicted - launched : 2;
-        nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
-        for (int i = launched; i < launched + nb; i++)
+        std::min(std::max(f.c.hMaxIter, 0), int((f.accSHost.size() - 1)/3) - 3);
+    const JStop js{f.c.hTolerance, f.c.hRelTol, maxSweep, f.accS};
+    const int last = jacobiStopSweeps
+    (
+        f.accS, f.accSHost, 1, 3, maxSweep, f.prevIters,
+        [&](const int i)
         {
             kJacobiRes1<<<blocks(m.nC), TPB>>>
             (
-                m, s.offC, f.hDiag, f.hRowSum, f.ring[i % R], f.ring[(i + 1) % R],
-                f.hRhs, f.accS, i
+                m, s.offC, f.hDiag, f.hRowSum, f.ring[(i + R - 1) % R], f.ring[i % R],
+                f.ring[(i + 1) % R], f.hRhs, acc, i, js
             );
         }
-        GS_CUDA(cudaMemcpy
-        (
-            f.accSHost.data() + 3*launched, f.accS + 3*launched,
-            3*nb*sizeof(double), cudaMemcpyDeviceToHost
-        ));
-        for (int j = launched; j < launched + nb && accepted < 0; j++)
-        {
-            const double rj = f.accSHost[3*j]/(f.accSHost[3*j + 1] + 1e-20);
-            if (j == 0)
-            {
-                r0 = rj;
-                target = std::max(f.c.hTolerance, f.c.hRelTol*r0);
-            }
-            if (rj <= target || j == maxSweep)
-            {
-                accepted = j;
-                rFinal = rj;
-                kCopy<<<blocks(m.nC), TPB>>>(m.nC, f.ring[j % R], f.h);
-            }
-        }
-        launched += nb;
-    }
-    rInit = r0;
-    iters = accepted;
-    f.prevIters = accepted;
+    );
+    const double* h = f.accSHost.data() + 1;
+    const int j = int(f.accSHost[0]) - 1;
+    kCopy<<<blocks(m.nC), TPB>>>(m.nC, f.ring[(last + 1) % R], f.h);
+    rInit = h[0]/(h[1] + 1e-20);
+    rFinal = h[3*j]/(h[3*j + 1] + 1e-20);
+    iters = j;
+    f.prevIters = j;
 }
 
 //- k (mode 1) or epsilon (mode 0): gsSolverImpl::solveTurbulence with the
@@ -156,50 +139,7 @@ void gsFluidSolveS
     );
     kSFix<<<blocks(m.nC), TPB>>>(m, s.sc, fix, x, s.offC, s.tDiag, s.tRowSum, s.tB);
 
-    const int R = gsSolverImpl::maxBatch + 1;
-    GS_CUDA(cudaMemsetAsync(s.accS, 0, s.accSHost.size()*sizeof(double)));
-    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, s.xRing[0], s.accS);
-    const int maxSweep = std::min(std::max(maxIter, 0), int(s.accSHost.size()/3) - 3);
-    int launched = 0, accepted = -1;
-    double r0 = 0, target = 0;
-    const int predicted = 1 + s.prevSIters[mode];
-    while (accepted < 0)
-    {
-        int nb = predicted > launched ? predicted - launched : 2;
-        nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
-        for (int i = launched; i < launched + nb; i++)
-        {
-            kJacobiRes1<<<blocks(m.nC), TPB>>>
-            (
-                m, s.offC, s.tDiag, s.tRowSum, s.xRing[i % R], s.xRing[(i + 1) % R],
-                s.tB, s.accS, i
-            );
-        }
-        GS_CUDA(cudaMemcpy
-        (
-            s.accSHost.data() + 3*launched, s.accS + 3*launched,
-            3*nb*sizeof(double), cudaMemcpyDeviceToHost
-        ));
-        for (int j = launched; j < launched + nb && accepted < 0; j++)
-        {
-            const double rj = s.accSHost[3*j]/(s.accSHost[3*j + 1] + 1e-20);
-            if (j == 0)
-            {
-                r0 = rj;
-                target = std::max(tol, relTol*r0);
-            }
-            if (rj <= target || j == maxSweep)
-            {
-                accepted = j;
-                rFinal = rj;
-                kCopy<<<blocks(m.nC), TPB>>>(m.nC, s.xRing[j % R], x);
-            }
-        }
-        launched += nb;
-    }
-    rInit = r0;
-    iters = accepted;
-    s.prevSIters[mode] = accepted;
+    s.jacobiScalar(x, tol, relTol, maxIter, mode, rInit, rFinal, iters);
     kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, s.phiB, x, xb, 0);
 }
 
@@ -309,9 +249,10 @@ int gsFluidInit
         f->hDiag = alloc(nC); f->hRowSum = alloc(nC); f->hRhs = alloc(nC);
         f->rhorAUf = alloc(nF); f->ghGradRhof = alloc(nF);
         f->rhorAUfB = alloc(nB); f->ghGradRhofB = alloc(nB); f->pGradB = alloc(nB);
-        for (int i = 0; i <= gsSolverImpl::maxBatch; i++) f->ring[i] = alloc(nC);
+        for (int i = 0; i < gsSolverImpl::nRing; i++) f->ring[i] = alloc(nC);
         const int maxSweeps = std::max(c->hMaxIter, 1) + 3;
-        f->accSHost.assign(3*size_t(maxSweeps + 2), 0.0);
+        // the JStop state slot, then the residual slots
+        f->accSHost.assign(1 + 3*size_t(maxSweeps + 2), 0.0);
         f->accS = alloc(f->accSHost.size());
 
         up(f->T, T, nC); up(f->Tb, Tb, nB); up(f->h, h, nC); up(f->hb, hb, nB);

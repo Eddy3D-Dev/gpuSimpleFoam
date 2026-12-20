@@ -492,16 +492,53 @@ __global__ void kVMatCells
     sumA[c] = sa;
 }
 
-//- One Jacobi sweep of the predictor's matrix, with the sums of OpenFOAM's
-//  normalised residual of x (acc[0] |b - Ax|, acc[1] |Ax - xRef sumA| +
-//  |b - xRef sumA|) for xRef = acc[3]/nC
-__global__ void kVJacobi
+__global__ void kVSumX(const int n, const double* x, double* acc)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(acc + 3, x[i]);
+}
+
+//- The predictor's stopping test (gsVoFSolve's), made on the device as JStop
+//  makes OpenFOAM's: sweep i >= 1 reads sweep i - 1's residual and, if that
+//  iterate is accepted, copies it forward (xPrev) and records 1 + i in
+//  *state; later sweeps do nothing
+struct VStop
+{
+    double tol, relTol;
+    int minIter, maxIter;
+    double* state;
+};
+
+//- One Jacobi sweep i of the predictor's matrix, with the sums of OpenFOAM's
+//  normalised residual of its input x, in slots of 4 per sweep at acc + 4i:
+//  |b - Ax|, |Ax - xRef sumA| + |b - xRef sumA| for xRef = sum(x)/nC, -,
+//  sum(x); the output's sum goes to sweep i + 1's. The solve stops on the
+//  device (VStop).
+__global__ void kVJacobiStop
 (
     const DMesh m, const double* diag, const double* lower, const double* upper,
-    const double* src, const double* sumA, const double* x, double* xn, double* acc
+    const double* src, const double* sumA, const double* xPrev, const double* x,
+    double* xn, double* acc, const int i, const VStop vs
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i > 0)
+    {
+        const double st = *vs.state;
+        if (st > 0 && st < i) return;
+        const int j = i - 1;
+        const double r0 = acc[0]/(acc[1] + 1e-20);
+        const double r = acc[4*j]/(acc[4*j + 1] + 1e-20);
+        const bool done =
+            j >= vs.minIter
+         && (r < vs.tol || (vs.relTol > 0 && r < vs.relTol*r0) || j >= vs.maxIter);
+        if (done)
+        {
+            if (c < m.nC) xn[c] = xPrev[c];
+            if (c == 0) *vs.state = i;
+            return;
+        }
+    }
     if (c >= m.nC) return;
     double off = 0;
     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
@@ -510,17 +547,14 @@ __global__ void kVJacobi
         if (e >= 0) off += upper[e]*x[m.nei[e]];
         else off += lower[~e]*x[m.own[~e]];
     }
+    double* a = acc + 4*i;
     const double Ax = diag[c]*x[c] + off;
-    const double pA = (acc[3]/m.nC)*sumA[c];
-    atomicAdd(acc, fabs(src[c] - Ax));
-    atomicAdd(acc + 1, fabs(Ax - pA) + fabs(src[c] - pA));
-    xn[c] = (src[c] - off)/diag[c];
-}
-
-__global__ void kVSumX(const int n, const double* x, double* acc)
-{
-    const int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i < n) atomicAdd(acc + 3, x[i]);
+    const double pA = (a[3]/m.nC)*sumA[c];
+    atomicAdd(a, fabs(src[c] - Ax));
+    atomicAdd(a + 1, fabs(Ax - pA) + fabs(src[c] - pA));
+    const double v = (src[c] - off)/diag[c];
+    xn[c] = v;
+    atomicAdd(a + 4 + 3, v);
 }
 
 //- fvMatrix::flux(): upper x_N - lower x_P; boundary internalCoeffs x_P -
@@ -616,6 +650,12 @@ struct Impl
     double *psiMaxn, *psiMinn, *sumPhip, *mSumPhim, *lamM, *lamP, *acc;
     // semi-implicit predictor
     double *lower = nullptr, *upper, *ic, *bc, *diag, *src, *sumA, *xn, *a10, *ab10;
+    // its Jacobi sweeps, which stop on the device: a third iterate, the state
+    // slot and 4 residual slots per sweep (jaccHost the host's copy), the
+    // last solve's sweeps
+    double *xp = nullptr, *jacc = nullptr;
+    std::vector<double> jaccHost;
+    int prevIters = 0;
     // the coupled flow (gsVoFFlow.cuh)
     Flow* flow = nullptr;
 };
@@ -649,26 +689,35 @@ void gsVoFSolve(gsv::Impl& v, gsVoFReport* rep)
 {
     const DMesh& m = v.s->m;
     using namespace gsv;
-    double r0 = 0, r = 0;
-    int it = 0;
-    for (;; it++)
-    {
-        GS_CUDA(cudaMemsetAsync(v.acc, 0, 4*sizeof(double)));
-        kVSumX<<<blocks(m.nC), TPB>>>(m.nC, v.a, v.acc);
-        kVJacobi<<<blocks(m.nC), TPB>>>
-        (
-            m, v.diag, v.lower, v.upper, v.src, v.sumA, v.a, v.xn, v.acc
-        );
-        double h[2];
-        GS_CUDA(cudaMemcpy(h, v.acc, 2*sizeof(double), cudaMemcpyDeviceToHost));
-        r = h[0]/(h[1] + 1e-20);
-        if (it == 0) r0 = r;
-        const bool done =
-            it >= v.c.solveMinIter
-         && (r < v.c.solveTol || (v.c.solveRelTol > 0 && r < v.c.solveRelTol*r0) || it >= v.c.solveMaxIter);
-        if (done) break;
-        std::swap(v.a, v.xn);
-    }
+    // sweep it accepts its input when it >= minIter and r < tol, r <
+    // relTol*r0 or it >= maxIter: the test runs on the device (VStop), so
+    // the sweeps go in batches with one look at the residuals each
+    const int maxSweep = std::max(std::max(v.c.solveMinIter, v.c.solveMaxIter), 0);
+    double* acc = v.jacc + 1;
+    GS_CUDA(cudaMemsetAsync(v.jacc, 0, v.jaccHost.size()*sizeof(double)));
+    kVSumX<<<blocks(m.nC), TPB>>>(m.nC, v.a, acc);
+    double* ring[3] = {v.a, v.xn, v.xp};
+    const VStop vs{v.c.solveTol, v.c.solveRelTol, v.c.solveMinIter, v.c.solveMaxIter, v.jacc};
+    const int last = jacobiStopSweeps
+    (
+        v.jacc, v.jaccHost, 1, 4, maxSweep, v.prevIters,
+        [&](const int i)
+        {
+            kVJacobiStop<<<blocks(m.nC), TPB>>>
+            (
+                m, v.diag, v.lower, v.upper, v.src, v.sumA, ring[(i + 2) % 3],
+                ring[i % 3], ring[(i + 1) % 3], acc, i, vs
+            );
+        }
+    );
+    v.a = ring[(last + 1) % 3];
+    v.xn = ring[(last + 2) % 3];
+    v.xp = ring[last % 3];
+    const double* h = v.jaccHost.data() + 1;
+    const int it = int(v.jaccHost[0]) - 1;
+    v.prevIters = it;
+    const double r0 = h[0]/(h[1] + 1e-20);
+    const double r = h[4*it]/(h[4*it + 1] + 1e-20);
     if (rep)
     {
         rep->solveInitial = r0;
@@ -751,6 +800,10 @@ gsVoF gsVoFCreate
         {
             v->lower = alloc(nF); v->upper = alloc(nF); v->ic = alloc(nB); v->bc = alloc(nB);
             v->diag = alloc(nC); v->src = alloc(nC); v->sumA = alloc(nC); v->xn = alloc(nC);
+            v->xp = alloc(nC);
+            const int maxSweep = std::max(std::max(c->solveMinIter, c->solveMaxIter), 0);
+            v->jaccHost.assign(1 + 4*size_t(maxSweep + 3), 0.0);
+            v->jacc = alloc(v->jaccHost.size());
             v->a10 = alloc(nC); v->ab10 = alloc(nB);
         }
         s.sync();

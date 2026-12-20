@@ -63,10 +63,12 @@ struct gsSolverImpl
     UCoeffs u;
     double *bU, *Utmp;
     //- momentum sweeps: cell-ordered coefficients, row sums, a ring of
-    //  component buffers (every iterate of a batch is kept), the per-sweep
-    //  reduction slots and their host copy, last sweep counts
-    static const int maxBatch = 4;
-    double *offC, *rowSum, *xRing[maxBatch + 1], *accU;
+    //  component buffers (input, output and the input's predecessor, which
+    //  a sweep that finds it accepted copies forward: JStop), the stop
+    //  state and per-sweep reduction slots and their host copy, last sweep
+    //  counts
+    static const int nRing = 3;
+    double *offC, *rowSum, *xRing[nRing], *accU;
     std::vector<double> accUHost;
     int prevUIters[3];
     // pressure
@@ -227,53 +229,46 @@ struct gsSolverImpl
             tBounded, tRDeltaT, kField ? k0 : eps0, tcT, tcT0, tcT00, kField ? k00 : eps00
         );
         kSFix<<<blocks(m.nC), TPB>>>(m, sc, fix, x, offC, tDiag, tRowSum, tB);
+        jacobiScalar(x, tol, relTol, maxIter, mode, rInit, rFinal, iters);
+        kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, x, xb, 0);
+    }
 
-        // Jacobi sweeps to OpenFOAM's criterion, in batches (as for U)
-        const int R = maxBatch + 1;
+    //- Jacobi sweeps of tDiag/tRowSum/offC x = tB to OpenFOAM's criterion,
+    //  stopping on the device (JStop; accS holds the state slot, then the
+    //  residual slots); mode picks the sweep count the first batch is sized
+    //  from
+    void jacobiScalar
+    (
+        double* x, const double tol, const double relTol, const int maxIter,
+        const int mode, double& rInit, double& rFinal, int& iters
+    )
+    {
+        const int R = nRing;
+        double* acc = accS + 1;
         GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double)));
-        kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], accS);
-        const int maxSweep = std::min(std::max(maxIter, 0), int(accSHost.size()/3) - 3);
-        int launched = 0, accepted = -1;
-        double r0 = 0, target = 0;
-        const int predicted = 1 + prevSIters[mode];
-        while (accepted < 0)
-        {
-            int nb = predicted > launched ? predicted - launched : 2;
-            nb = std::min(std::min(nb, maxBatch), maxSweep + 1 - launched);
-            for (int i = launched; i < launched + nb; i++)
+        kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], acc);
+        const int maxSweep =
+            std::min(std::max(maxIter, 0), int((accSHost.size() - 1)/3) - 3);
+        const JStop js{tol, relTol, maxSweep, accS};
+        const int last = jacobiStopSweeps
+        (
+            accS, accSHost, 1, 3, maxSweep, prevSIters[mode],
+            [&](const int i)
             {
                 kJacobiRes1<<<blocks(m.nC), TPB>>>
                 (
-                    m, offC, tDiag, tRowSum, xRing[i % R], xRing[(i + 1) % R],
-                    tB, accS, i
+                    m, offC, tDiag, tRowSum, xRing[(i + R - 1) % R], xRing[i % R],
+                    xRing[(i + 1) % R], tB, acc, i, js
                 );
             }
-            GS_CUDA(cudaMemcpy
-            (
-                accSHost.data() + 3*launched, accS + 3*launched,
-                3*nb*sizeof(double), cudaMemcpyDeviceToHost
-            ));
-            for (int j = launched; j < launched + nb && accepted < 0; j++)
-            {
-                const double rj = accSHost[3*j]/(accSHost[3*j + 1] + 1e-20);
-                if (j == 0)
-                {
-                    r0 = rj;
-                    target = std::max(tol, relTol*r0);
-                }
-                if (rj <= target || j == maxSweep)
-                {
-                    accepted = j;
-                    rFinal = rj;
-                    kCopy<<<blocks(m.nC), TPB>>>(m.nC, xRing[j % R], x);
-                }
-            }
-            launched += nb;
-        }
-        rInit = r0;
-        iters = accepted;
-        prevSIters[mode] = accepted;
-        kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, x, xb, 0);
+        );
+        const double* h = accSHost.data() + 1;
+        const int j = int(accSHost[0]) - 1;
+        kCopy<<<blocks(m.nC), TPB>>>(m.nC, xRing[(last + 1) % R], x);
+        rInit = h[0]/(h[1] + 1e-20);
+        rFinal = h[3*j]/(h[3*j + 1] + 1e-20);
+        iters = j;
+        prevSIters[mode] = j;
     }
 
     //- kOmegaSSTBase::correct()
@@ -1356,12 +1351,13 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
             s->offC = s->track(dalloc<double>(nOff));
         }
         s->rowSum = s->track(dalloc<double>(3*nC));
-        for (int r = 0; r <= gsSolverImpl::maxBatch; r++)
+        for (int r = 0; r < gsSolverImpl::nRing; r++)
         {
             s->xRing[r] = s->track(dalloc<double>(3*nC));
         }
         {
-            const int nSlots = 9*(std::max(s->ctl.UMaxIter, 1) + 3);
+            // three JStop state slots, then the residual slots
+            const int nSlots = 3 + 9*(std::max(s->ctl.UMaxIter, 1) + 3);
             s->accU = s->track(dalloc<double>(nSlots));
             s->accUHost.resize(nSlots);
         }
@@ -1418,8 +1414,9 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
             s->sc.B = s->track(dalloc<double>(nC));
             s->sc.icS = s->track(dalloc<double>(nC));
             s->sc.bcS = s->track(dalloc<double>(nC));
+            // the JStop state slot, then the residual slots
             const int nSlots =
-                3*(std::max(std::max(s->ctl.kMaxIter, s->ctl.epsMaxIter), 1) + 3);
+                1 + 3*(std::max(std::max(s->ctl.kMaxIter, s->ctl.epsMaxIter), 1) + 3);
             s->accS = s->track(dalloc<double>(nSlots));
             s->accSHost.resize(nSlots);
         }
@@ -1477,62 +1474,43 @@ static void gsMomentumSolve(gsSolverImpl& s, gsReport* rep, const double tol, co
 {
     const DMesh& m = s.m;
     const gsControls& ctl = s.ctl;
-    const int R = gsSolverImpl::maxBatch + 1;
+    const int R = gsSolverImpl::nRing;
     for (int k = 0; k < 3; k++)
     {
         kUSource<<<blocks(m.nC), TPB>>>(m, s.u.B, s.gp, k, s.bU + size_t(k)*m.nC);
     }
+    // the sweeps stop on the device (JStop): three state slots, then the
+    // residual slots
+    double* acc = s.accU + 3;
     GS_CUDA(cudaMemsetAsync(s.accU, 0, s.accUHost.size()*sizeof(double)));
-    kGatherU<<<blocks(m.nC), TPB>>>(m.nC, s.U, s.xRing[0], s.accU);
+    kGatherU<<<blocks(m.nC), TPB>>>(m.nC, s.U, s.xRing[0], acc);
     {
         const int maxSweep = std::max(ctl.UMaxIter, 0);
-        int launched = 0;
-        int accepted[3] = {-1, -1, -1};
-        double r0[3] = {0, 0, 0}, target[3] = {0, 0, 0};
-        const int predicted = 1 + std::max(s.prevUIters[0], std::max(s.prevUIters[1], s.prevUIters[2]));
-        while (accepted[0] < 0 || accepted[1] < 0 || accepted[2] < 0)
-        {
-            int nb = predicted > launched ? predicted - launched : 2;
-            nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
-            for (int i = launched; i < launched + nb; i++)
+        const JStop js{tol, relTol, maxSweep, s.accU};
+        const int last = jacobiStopSweeps
+        (
+            s.accU, s.accUHost, 3, 9, maxSweep,
+            std::max(s.prevUIters[0], std::max(s.prevUIters[1], s.prevUIters[2])),
+            [&](const int i)
             {
                 kJacobiRes3<<<blocks(m.nC), TPB>>>
                 (
-                    m, s.offC, s.u.Dk, s.rowSum,
-                    s.xRing[i % R], s.xRing[(i + 1) % R], s.bU, s.accU, i
+                    m, s.offC, s.u.Dk, s.rowSum, s.xRing[(i + R - 1) % R],
+                    s.xRing[i % R], s.xRing[(i + 1) % R], s.bU, acc, i, js
                 );
             }
-            GS_CUDA(cudaMemcpy
-            (
-                s.accUHost.data() + 9*launched, s.accU + 9*launched,
-                9*nb*sizeof(double), cudaMemcpyDeviceToHost
-            ));
-            for (int k = 0; k < 3; k++)
-            {
-                for (int j = launched; j < launched + nb && accepted[k] < 0; j++)
-                {
-                    const double rj =
-                        s.accUHost[9*j + 3*k]/(s.accUHost[9*j + 3*k + 1] + 1e-20);
-                    if (j == 0)
-                    {
-                        r0[k] = rj;
-                        target[k] = std::max(tol, relTol*r0[k]);
-                    }
-                    if (rj <= target[k] || j == maxSweep)
-                    {
-                        accepted[k] = j;
-                        rep->UFinal[k] = rj;
-                        kScatterCmpt<<<blocks(m.nC), TPB>>>(m.nC, s.xRing[j % R], s.U, k);
-                    }
-                }
-            }
-            launched += nb;
-        }
+        );
+        // every component's accepted iterate is in the last working sweep's
+        // output
+        kCopy<<<blocks(3*m.nC), TPB>>>(3*m.nC, s.xRing[(last + 1) % R], s.U);
+        const double* h = s.accUHost.data() + 3;
         for (int k = 0; k < 3; k++)
         {
-            rep->UInitial[k] = r0[k];
-            rep->UIters[k] = accepted[k];
-            s.prevUIters[k] = accepted[k];
+            const int j = int(s.accUHost[k]) - 1;
+            rep->UInitial[k] = h[3*k]/(h[3*k + 1] + 1e-20);
+            rep->UFinal[k] = h[9*j + 3*k]/(h[9*j + 3*k + 1] + 1e-20);
+            rep->UIters[k] = j;
+            s.prevUIters[k] = j;
         }
     }
 }
@@ -1763,11 +1741,12 @@ int gsIterate(gsSolver sp, gsReport* rep)
         // Jacobi sweeps, counted per component as OpenFOAM's smoothSolver
         // counts them: component k stops at the first iterate whose residual
         // meets max(tolerance, relTol*initial_k).  All three are swept
-        // together; sweeps go in batches sized from the last outer
-        // iteration's counts, the batch's residuals come back in one copy,
-        // and the ring keeps every iterate of a batch, so each component's
-        // accepted iterate is copied out exactly (sweeps past it are
-        // discarded for that component).
+        // together and the test is made on the device (JStop): the sweep
+        // after a component's stopping one carries that iterate forward and
+        // later sweeps leave it alone, so the sweeps go in batches sized
+        // from the last outer iteration's counts and the residuals come
+        // back once per solve, and each component's accepted iterate is
+        // copied out exactly.
         gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
         if (ctl.limitMag)
         {

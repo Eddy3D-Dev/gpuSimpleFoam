@@ -124,6 +124,83 @@ __device__ inline void blockAdd2(double a, double b, double* acc)
     }
 }
 
+// ------------------------------------------------- Jacobi solves that stop on
+//                                                   the device
+
+//- The stopping test of a Jacobi solve, made by the sweeps themselves.
+//  Sweep i writes the residual of its input into its slots (w per sweep,
+//  component k's at 3k: |b - Ax|, the normalisation and sum(x)); sweep i + 1
+//  reads sweep i's and applies OpenFOAM's criterion, rj <= max(tol,
+//  relTol*r0) or j == maxSweep, in the host's arithmetic. A component that
+//  meets it is accepted at sweep i: sweep i + 1 copies that iterate forward
+//  instead of sweeping it, records 1 + i in state[k] and every later sweep
+//  leaves it alone, so sweeps past the stopping one change nothing and the
+//  host can launch more than it needs without looking at the residuals.
+struct JStop
+{
+    double tol, relTol;
+    int maxSweep;
+    double* state;   //!< per component: 0 while it sweeps, then 1 + its accepted sweep
+};
+
+//- What sweep i does with component k: 0 sweep it, 1 it was accepted at
+//  sweep i - 1 (copy that iterate, xPrev), 2 it was accepted before (copy x;
+//  or nothing, when every component is)
+__device__ inline int jStop
+(
+    const JStop& js, const double* acc, const int w, const int k, const int i
+)
+{
+    if (i == 0) return 0;
+    const double st = js.state[k];
+    if (st > 0 && st < i) return 2;
+    const int j = i - 1;
+    const double r0 = acc[3*k]/(acc[3*k + 1] + 1e-20);
+    const double rj = acc[w*j + 3*k]/(acc[w*j + 3*k + 1] + 1e-20);
+    const double target = js.tol < js.relTol*r0 ? js.relTol*r0 : js.tol;
+    return (rj <= target || j == js.maxSweep) ? 1 : 0;
+}
+
+//- The host's side of a JStop solve. dBase holds P state slots (one per
+//  component) and then the residual slots, w per sweep; host is its copy.
+//  launch(i) launches sweep i (input ring[i], output ring[i + 1], xPrev
+//  ring[i - 1]). The first batch is the last solve's sweeps and a few more;
+//  the slots come back in one copy, and only if not every component was
+//  accepted is a second (larger) batch launched. Returns the last sweep
+//  that did any work: every component's accepted iterate is in its output.
+template<class Launch>
+int jacobiStopSweeps
+(
+    const double* dBase, std::vector<double>& host, const int P, const int w,
+    const int maxSweep, const int prev, Launch launch
+)
+{
+    int launched = 0;
+    int nb = std::max(prev, 0) + 3;
+    for (;;)
+    {
+        nb = std::min(nb, maxSweep + 2 - launched);
+        if (nb <= 0)
+        {
+            throw std::string("Jacobi sweeps: no component was accepted at the last sweep");
+        }
+        for (int i = launched; i < launched + nb; i++) launch(i);
+        launched += nb;
+        const size_t n =
+            std::min(host.size(), size_t(P) + size_t(w)*size_t(launched + 1));
+        GS_CUDA(cudaMemcpy(host.data(), dBase, n*sizeof(double), cudaMemcpyDeviceToHost));
+        int last = -1;
+        bool all = true;
+        for (int k = 0; k < P; k++)
+        {
+            if (host[k] > 0) last = std::max(last, int(host[k]) - 1);
+            else all = false;
+        }
+        if (all) return last + 1;
+        nb = std::max(2, launched);
+    }
+}
+
 } // anonymous namespace
 
 #endif
