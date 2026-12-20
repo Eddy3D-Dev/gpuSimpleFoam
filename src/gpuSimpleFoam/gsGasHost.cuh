@@ -33,7 +33,7 @@ void gsGasScalarWeights
         kGasGrad<<<blocks(m.nC), TPB>>>(m, x, xb, sp.gY);
         kGasLimMin<<<blocks(m.nF), TPB>>>
         (
-            m, kind, 2.0/std::max(k, 1e-15), sp.dC, s.phi, x, sp.gY, g.lim
+            m, kind, 2.0/std::max(k, 2.220446049250313e-16), sp.dC, s.phi, x, sp.gY, g.lim
         );
     }
     kGasWeights<<<blocks(m.nF), TPB>>>(m, kind, s.phi, g.lim, w);
@@ -92,7 +92,7 @@ int gsGasAdvance(gsSolver sp_, const double dt, gsReport* rep, gsFluidReport* fr
         {
             kGasLimV<<<blocks(m.nF), TPB>>>
             (
-                m, g.c.schemeU, 2.0/std::max(g.c.kU, 1e-15), sp.dC, s.phi, s.U, s.G, g.lim
+                m, g.c.schemeU, 2.0/std::max(g.c.kU, 2.220446049250313e-16), sp.dC, s.phi, s.U, s.G, g.lim
             );
         }
         kGasWeights<<<blocks(m.nF), TPB>>>(m, g.c.schemeU, s.phi, g.lim, g.wU);
@@ -125,7 +125,7 @@ int gsGasAdvance(gsSolver sp_, const double dt, gsReport* rep, gsFluidReport* fr
         const int kindY = g.c.schemeY;
         if (kindY == GS_GAS_LIMITED_LINEAR || kindY == GS_GAS_VANLEER)
         {
-            const double twoByk = 2.0/std::max(g.c.kY, 1e-15);
+            const double twoByk = 2.0/std::max(g.c.kY, 2.220446049250313e-16);
             kGasFill<<<blocks(m.nF), TPB>>>(m.nF, 1e300, g.lim);
             for (int i = 0; i < N; i++)
             {
@@ -254,20 +254,61 @@ int gsGasAdvance(gsSolver sp_, const double dt, gsReport* rep, gsFluidReport* fr
                 (
                     m, rDeltaT, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, corrected,
                     s.pic, s.pbc, f.ddtRho, g.psi, g.pStar,
-                    s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos
+                    s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos, g.pSrc
                 );
                 s.sync();
                 const double r0 = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
                 double r = r0;
                 int its = 0;
-                gsPressureSolve
-                (
-                    s, rep, r0,
-                    fin ? f.c.pTolFinal : ctl.pTolerance,
-                    fin ? f.c.pRelTolFinal : ctl.pRelTol,
-                    fin ? f.c.pMaxIterFinal : ctl.pMaxIter,
-                    r, its, tSolve, tSetup
-                );
+                const double tol = fin ? f.c.pTolFinal : ctl.pTolerance;
+                const double relTol = fin ? f.c.pRelTolFinal : ctl.pRelTol;
+                const int maxIter = fin ? f.c.pMaxIterFinal : ctl.pMaxIter;
+                if (ctl.pGpuAmg)
+                {
+                    // Solved for the correction: A dp = b - A p from dp = 0,
+                    // p += dp. The residual is taken once, from differences
+                    // of p, and the conjugate gradients then work on small
+                    // numbers down to OpenFOAM's criterion (its normFactor
+                    // is the one of the residual above); solving for p
+                    // itself stalls three orders above it, on the round-off
+                    // of 1e5 Pa.
+                    const auto ts = clock::now();
+                    const double nf = s.lastNf;
+                    const double target = std::max(tol, relTol*r0);
+                    if (!s.amg)
+                    {
+                        s.amg = new gsamg::Solver();
+                        s.amg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, s.vals);
+                        rep->pSetups++;
+                    }
+                    else
+                    {
+                        s.amg->refresh();
+                    }
+                    tSetup += sec(ts, clock::now());
+                    if (r0 > target)
+                    {
+                        kGasPResidual<<<blocks(m.nC), TPB>>>
+                        (
+                            m, rDeltaT, s.gP, s.pic, s.pb, g.psi, g.pStar, s.p, g.pSrc, g.pRes
+                        );
+                        GS_CUDA(cudaMemsetAsync(g.dp, 0, dC));
+                        s.sync();
+                        const gsamg::Result res = s.amg->solve(g.pRes, g.dp, target*nf, maxIter);
+                        if (!res.finite)
+                        {
+                            throw std::string("the pressure solve diverged (non-finite residual)");
+                        }
+                        its = res.iters;
+                        r = res.r/nf;
+                        kGasAdd<<<blocks(m.nC), TPB>>>(m.nC, g.dp, s.p);
+                    }
+                    tSolve += sec(ts, clock::now());
+                }
+                else
+                {
+                    gsPressureSolve(s, rep, r0, tol, relTol, maxIter, r, its, tSolve, tSetup);
+                }
                 if (piso < GS_FLUID_MAX_CORR)
                 {
                     if (corr == 0) frep->pInitialC[piso] = r0;
@@ -423,6 +464,7 @@ int gsGasInit
         g->yRef = coeffs(yRef, N*nB);
         g->psi = alloc(nC); g->psib = alloc(nB); g->pOld = alloc(nC);
         g->dpdt = alloc(nC); g->pStar = alloc(nC);
+        g->pSrc = alloc(nC); g->pRes = alloc(nC); g->dp = alloc(nC);
         g->lim = alloc(nF); g->w = alloc(nF); g->wK = alloc(nF); g->wU = alloc(nF);
         g->hVf = alloc(nB); g->hRef = alloc(nB); g->hGrad = alloc(nB);
 

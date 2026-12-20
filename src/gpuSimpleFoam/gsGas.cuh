@@ -65,7 +65,7 @@ __device__ inline GasThermo fGasMix
     {
         const double Yi = Y[i*stride + c];
         const double sumY = Ys + Yi;
-        if (fabs(sumY) > 1e-15)
+        if (fabs(sumY) > 2.220446049250313e-16)   // small
         {
             W = sumY/(Ys/W + Yi/s.W[i]);
             const double Y1 = Ys/sumY;
@@ -745,7 +745,8 @@ __global__ void kGasPCells
     const double* phiHbyAB, const double* fc, const int useCorr,
     const double* pic, const double* pbc, const double* ddtRho,
     const double* psi, const double* pStar,
-    double* pDiag, double* pDiagFull, double* pB, double* vals, const int* diagPos
+    double* pDiag, double* pDiagFull, double* pB, double* vals, const int* diagPos,
+    double* pSrc
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -769,6 +770,7 @@ __global__ void kGasPCells
         bc += pbc[b];
     }
     src += ddtRho[c];
+    pSrc[c] = src;
     const double a = psi[c]*(rDeltaT*m.V[c]);
     d -= a;
     src -= a*pStar[c];
@@ -776,6 +778,44 @@ __global__ void kGasPCells
     pDiagFull[c] = d + ic;
     pB[c] = src + bc;
     vals[diagPos[c]] = d + ic;
+}
+
+//- The pressure equation's residual b - A p written with differences of p
+//  only (p is 1e5 Pa and moves by fractions of a pascal: the products of the
+//  plain form lose those digits): the right-hand side before the psi and
+//  boundary terms, + rhorAUf_b|Sf|deltaCoeffs (p_c - p_b) on fixed-value
+//  faces, + psi rDeltaT V (p_c - p*_c), - the Laplacian's g (p_nb - p_c)
+__global__ void kGasPResidual
+(
+    const DMesh m, const double rDeltaT, const double* g, const double* pic,
+    const double* pb, const double* psi, const double* pStar, const double* p,
+    const double* pSrc, double* r
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double pc = p[c];
+    double v = pSrc[c];
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int f = e >= 0 ? e : ~e;
+        v -= g[f]*(p[m.cfNbr[q]] - pc);
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        v -= pic[b]*(pc - pb[b]);
+    }
+    v += psi[c]*(rDeltaT*m.V[c])*(pc - pStar[c]);
+    r[c] = v;
+}
+
+//- x += d
+__global__ void kGasAdd(const int n, const double* d, double* x)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) x[i] += d[i];
 }
 
 //- p on its boundary after the solve: zeroGradient faces take the cell's
@@ -820,6 +860,9 @@ struct State
     double *bTRef, *bPRef, *yRef;
     // psi, the old time's p, dpdt, p when the pressure equation is built
     double *psi, *psib, *pOld, *dpdt, *pStar;
+    // the pressure solve in correction form: the right-hand side before the
+    // psi and boundary terms, the residual, the correction
+    double *pSrc, *pRes, *dp;
     // faces: a limiter, and the weights of the species and energy, K and U
     double *lim, *w, *wK, *wU;
     // the energy's mixed condition per boundary face
