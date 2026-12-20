@@ -629,17 +629,29 @@ the mixture), then each time step's work runs in libgpuSimple, and OpenFOAM
 writes the fields. Anything outside the list below is refused at start-up, by
 name.
 
-So far it moves the phase fraction through a given flow (`PIMPLE { flow no; }`):
+It solves the coupled two-phase flow, or (`PIMPLE { flow no; }`) moves the phase
+fraction through a given flow. The phase fraction:
 the flux of `Gauss interfaceCompression vanLeer cAlpha`, the MULES limiter,
 explicit or semi-implicit (`MULESCorr yes`: an implicit upwind predictor solved
 on the GPU, then `MULES::correct` of the high-order flux's difference, the
 second and later correctors under-relaxed by half), and after each alpha
-corrector the interface normal flux, all in OpenFOAM's order. Every sum over a cell's faces
-runs in OpenFOAM's face order.
+corrector the interface normal flux, all in OpenFOAM's order. Then the flow:
+the mixture's density and viscosity, the mass flux `rhoPhi` and the curvature
+`K = -div(nHatf)`; the momentum matrix `fvm::ddt(rho, U) + fvm::div(rhoPhi, U)`
+plus the laminar stress, `momentumPredictor no`; and `nCorrectors` PISO
+correctors of `twoPhaseSolver::incompressiblePressureCorrector`. Each corrector
+builds `phiHbyA` with `ddtCorr` and
+`phig = (interpolate(sigma K) snGrad(alpha) - ghf snGrad(rho)) rAUf |Sf|`, solves
+`p_rgh` (AmgX or gpuAMG), and corrects `phi` and `U` with
+`reconstruct((phig + flux)/rAUf)`. It then sets `p = p_rgh + rho gh` at the
+reference level. Every sum over a cell's faces runs in OpenFOAM's face order;
+2D meshes reconstruct as OpenFOAM's `inv(tensorField)` does.
 
 | | Supported |
 |---|---|
-| Solver | `incompressibleVoF`, `PIMPLE { flow no; }` |
+| Solver | `incompressibleVoF`; the flow: laminar (`Stokes`), constant phase viscosities, constant `sigma`, `momentumPredictor no`, one outer corrector, `nCorrectors` up to 8, no non-orthogonal correctors; or `PIMPLE { flow no; }` |
+| Schemes (flow) | `div(rhoPhi,U)` `Gauss linearUpwind grad(U)`, `upwind` or `linear`; `div(((rho*nuEff)*dev2(T(grad(U)))))` `Gauss linear`; `laplacianSchemes` `Gauss linear uncorrected`; `snGradSchemes` `uncorrected`; `interpolationSchemes` `linear` |
+| Flow boundaries | walls: U `noSlip` or `fixedValue`, p_rgh `fixedFluxPressure` (closed domains, with `pRefCell`/`pRefValue`); not yet `prghTotalPressure` or `pressureInletOutletVelocity` |
 | Time | `Euler`, a fixed `deltaT` |
 | alpha | `div(phi,alpha) Gauss interfaceCompression vanLeer <cAlpha>`; `MULESCorr` yes or no (the predictor's solve: Jacobi on the GPU to the solver entry's `tolerance`, `relTol`, `maxIter`, `minIter`, whatever its `solver`); no `alphaApplyPrevCorr`; `nCorrectors` (nAlphaCorr) any; `nSubCycles 1`; MULES `nIter` and `tolerance` (or `nLimiterIter`, `MULEStolerance`); `gradSchemes` `Gauss linear` |
 | alpha boundaries | `zeroGradient`, `inletOutlet`, `fixedValue`; `empty` patches; no coupled or wedge patches; no contact angle |
@@ -677,9 +689,23 @@ different points below 1e-14. At the tutorial's own `tolerance` 1e-8 they stop
 further apart, and the fields end 7e-6 of range apart after 20 steps. The
 control (`cAlpha` 0.9) moves them by 2e-2 to 4e-2.
 
-Next: the coupled flow (mixture
-density and viscosity, surface tension, `p_rgh` with the two-phase buoyancy
-flux), then adjustable time steps with `maxAlphaCo`, and sub-cycles.
+The coupled flow: `damBreakLaminar` closed at the top (the atmosphere a wall,
+p_rgh pinned at `pRefCell 0`), from t = 0 for 20 steps of 1 ms. The tutorial's
+alpha settings and `nCorrectors 3` are kept; p_rgh is solved to 1e-13 and alpha
+to 1e-14 in both runs. Max |gpu - foamRun| relative to each field's range, at
+the last step:
+
+| alpha.water | U | p_rgh | p | phi | rho | alphaPhi.water |
+|---|---|---|---|---|---|---|
+| 2.1e-11 | 4.5e-10 | 3.6e-11 | 7.7e-11 | 4.6e-10 | 2.1e-11 | 2.7e-11 |
+
+The initial residuals of the three p_rgh correctors agree to 9-11 digits, and
+those of the alpha predictor to 11. As a control, `sigma` 0.071 in place of
+0.07 moves U by 1e-4 to 2e-4, and alpha by 2e-6 to 2e-5.
+
+Next: the open boundaries (`prghTotalPressure`, `pressureInletOutletVelocity`,
+which the stock `damBreakLaminar` uses), then adjustable time steps with
+`maxCo` and `maxAlphaCo`, sub-cycles, `momentumPredictor yes`, and turbulence.
 
 ## solver gpuAMG for any OpenFOAM solver
 
