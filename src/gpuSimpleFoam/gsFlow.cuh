@@ -581,18 +581,20 @@ __global__ void kSum(const int n, const double* x, const int stride, const int k
 }
 
 //- OpenFOAM's normalised residual pieces: acc[0] += |b - Ax|,
-//  acc[1] += |Ax - sumA xRef| + |b - sumA xRef|
+//  acc[1] += |Ax - sumA xRef| + |b - sumA xRef|, for xRef = sum(x)/nC from
+//  *xSum (kSum's), so the sum need not visit the host
 __global__ void kResidual
 (
     const DMesh m, const double* diag, const double* upper, const double* lower,
     const double* x, const int stride, const int k, const double* b,
-    const double xRef, double* acc
+    const double* xSum, double* acc
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     double r = 0, nf = 0;
     if (c < m.nC)
     {
+        const double xRef = xSum[0]/m.nC;
         const double Ax = diag[c]*x[stride*c + k] + offProduct(m, upper, lower, x, stride, k, c);
         const double sA = (diag[c] + offSum(m, upper, lower, c))*xRef;
         r = fabs(b[c] - Ax);

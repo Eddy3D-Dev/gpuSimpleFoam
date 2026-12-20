@@ -78,8 +78,9 @@ struct gsSolverImpl
     int nnz;
     int *rowPtr, *colIdx, *diagPos, *upPos, *loPos;
     double* vals;
-    // reductions
+    // reductions; racc: residual()'s sum(x), unused, |b - Ax|, normFactor
     double* acc;
+    double* racc;
 
     // kEpsilon / realizableKE
     double *tk = nullptr, *teps, *tnut, *tkb, *tepsb, *tnutb, *tGk, *tgS;
@@ -170,22 +171,20 @@ struct gsSolverImpl
         GS_CUDA(cudaMemsetAsync(acc, 0, 2*sizeof(double)));
     }
 
-    //- OpenFOAM's normalised residual of diag/upper/lower x = b
+    //- OpenFOAM's normalised residual of diag/upper/lower x = b (sum(x)
+    //  stays on the device: one copy back)
     double residual
     (
         const double* diag, const double* upper, const double* lower,
         const double* x, const int stride, const int k, const double* b
     )
     {
-        zeroAcc();
-        kSum<<<blocks(m.nC), TPB>>>(m.nC, x, stride, k, acc);
-        double sx, dummy;
-        readAcc(sx, dummy);
-        const double xRef = sx/m.nC;
-        zeroAcc();
-        kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, xRef, acc);
-        double r, nf;
-        readAcc(r, nf);
+        GS_CUDA(cudaMemsetAsync(racc, 0, 4*sizeof(double)));
+        kSum<<<blocks(m.nC), TPB>>>(m.nC, x, stride, k, racc);
+        kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, racc, racc + 2);
+        double h[2];
+        GS_CUDA(cudaMemcpy(h, racc + 2, 2*sizeof(double), cudaMemcpyDeviceToHost));
+        const double r = h[0], nf = h[1];
         lastNf = nf + 1e-20;
         return r/(nf + 1e-20);
     }
@@ -1374,6 +1373,7 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
         s->pDiagFull = s->track(dalloc<double>(nC));
         s->pB = s->track(dalloc<double>(nC));
         s->acc = s->track(dalloc<double>(2));
+        s->racc = s->track(dalloc<double>(4));
 
         if (s->ctl.turbulence)
         {
