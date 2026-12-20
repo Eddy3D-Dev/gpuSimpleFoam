@@ -4,7 +4,8 @@
 
   OpenFOAM 14's `multicomponentFluid` module for inert species in a closed
   box: heRhoThermo, multicomponentMixture (the mixture by coefficients),
-  const transport, hConst or eConst, rhoConst, sensibleInternalEnergy, laminar,
+  const transport, hConst or eConst, rhoConst, sensibleInternalEnergy (or
+  sensibleEnthalpy with hConst, with the thermo's dpdt), laminar,
   unityLewisFourier, transient (Euler or backward, PISO correctors), with the
   mass fractions' div(phi,Yi_h) Gauss multivariateIndependent and upwind or
   vanLeer per specie. The default specie is not solved (1 - the sum of the
@@ -225,6 +226,7 @@ int main(int argc, char *argv[])
 
     // --------------------------------------------------------------- thermo
     bool hConst = false;
+    bool enthalpy = false;
     {
         const dictionary& tt = phys.subDict("thermoType");
         requireWord(tt, "type", "heRhoThermo", "thermoType");
@@ -239,16 +241,21 @@ int main(int argc, char *argv[])
         requireWord(tt, "equationOfState", "rhoConst", "thermoType");
         requireWord(tt, "specie", "specie", "thermoType");
         const word en = tt.lookup<word>("energy");
-        if (en != "sensibleInternalEnergy")
+        if (en == "sensibleEnthalpy" && !hConst)
+        {
+            refuse("thermoType energy sensibleEnthalpy with eConst (with hConst only)");
+        }
+        else if (en != "sensibleInternalEnergy" && en != "sensibleEnthalpy")
         {
             refuse
             (
-                "thermoType energy " + en + " with heRhoThermo (sensibleInternalEnergy,"
-                " for now; hePsiThermo takes sensibleEnthalpy)"
+                "thermoType energy " + en + " with heRhoThermo (sensibleInternalEnergy"
+                " or sensibleEnthalpy)"
             );
         }
+        enthalpy = en == "sensibleEnthalpy";
     }
-    const word heName("e");
+    const word heName(enthalpy ? "h" : "e");
     const label N = species.size();
     const word defaultName
     (
@@ -404,7 +411,9 @@ int main(int argc, char *argv[])
         {
             refuse("div(phi,Yi_h) " + heName + " " + tableScheme(heName) + " (upwind)");
         }
+        if (!enthalpy)
         {
+            // the internal energy's pressure work; the enthalpy has -dpdt
             const string s = tableScheme("(p|rho)");
             if (s == "upwind") upwindWork = true;
             else if (s != "linear") refuse("div(phi,Yi_h) (p|rho) " + s + " (upwind or linear)");
@@ -779,7 +788,9 @@ int main(int argc, char *argv[])
     fc.Cp = sCp[0];
     fc.Tref = Tref;
     fc.hsRef = sHsRef[0];
-    fc.internalE = 1;
+    fc.internalE = enthalpy ? 0 : 1;
+    // the enthalpy's pressureWork(-dpdt), unless the thermo has dpdt no
+    fc.dpdt = enthalpy && phys.lookupOrDefault<Switch>("dpdt", true) ? 1 : 0;
     fc.rho0 = sRho[0];
     fc.T0 = 0;
     fc.beta = 0;
@@ -825,7 +836,7 @@ int main(int argc, char *argv[])
     sc.mu = sMu.data();
     sc.rPr = sRPr.data();
     sc.limiter = limiter.data();
-    sc.hConstE = hConst ? 1 : 0;
+    sc.hConstE = hConst && !enthalpy ? 1 : 0;
     sc.upwindK = upwindK ? 1 : 0;
     sc.upwindWork = upwindWork ? 1 : 0;
     {
@@ -853,12 +864,14 @@ int main(int argc, char *argv[])
         Info<< (i ? ", " : "") << species[i]
             << (i == defaultSpecie ? " default" : limiter[i] == GS_SPECIES_VANLEER ? " vanLeer" : " upwind");
     }
-    Info<< "), rhoConst, " << (hConst ? "hConst" : "eConst") << ", laminar, transient ("
+    Info<< "), rhoConst, " << (hConst ? "hConst" : "eConst")
+        << (enthalpy ? (fc.dpdt ? ", sensibleEnthalpy (dpdt yes)" : ", sensibleEnthalpy (dpdt no)") : ", sensibleInternalEnergy")
+        << ", laminar, transient ("
         << ddtScheme.c_str() << ", nCorrectors " << nCorr << "), pRefCell " << ctl.pRefCell
         << ", Laplacian " << (laplacianCorrected ? "corrected" : "uncorrected")
         << ", div(phi,U) " << (convectionU == GS_LINEAR_UPWIND ? "linearUpwind" : "upwind")
         << ", div(phi,K) " << (upwindK ? "upwind" : "linear")
-        << ", (p|rho) " << (upwindWork ? "upwind" : "linear")
+        << (enthalpy ? "" : upwindWork ? ", (p|rho) upwind" : ", (p|rho) linear")
         << nl << endl;
 
     // ------------------------------------------------------------- upload

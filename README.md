@@ -808,17 +808,18 @@ in a closed box with buoyancy (below), and ideal-gas mixtures with inlets and ou
 |---|---|
 | Time | transient, `Euler` or `backward`, one outer corrector and `nCorrectors` (1 to 8) PISO correctors, no relaxation; a fixed `deltaT` or `adjustTimeStep yes` with `maxCo` and `maxDeltaT`, as `gpuFluidFoam` |
 | Species | two or more, inert (`reactionModel none`, or no `reactionProperties`); the `defaultSpecie` is not solved: after the others, `max(1 - their sum, 0)`, each of them first clipped at 0 (`normaliseY`) |
-| Thermo | `heRhoThermo`, `multicomponentMixture` (the mixture by coefficients: `rho` by volume, `Cp`, `hsRef` and `mu` by mass fraction, `1/Pr` harmonically), `const` transport with a constant `Pr`, `hConst` or `eConst`, `rhoConst`, `sensibleInternalEnergy` |
+| Thermo | `heRhoThermo`, `multicomponentMixture` (the mixture by coefficients: `rho` by volume, `Cp`, `hsRef` and `mu` by mass fraction, `1/Pr` harmonically), `const` transport with a constant `Pr`, `hConst` or `eConst`, `rhoConst`, `sensibleInternalEnergy`, or `sensibleEnthalpy` with `hConst` (the equation's `-dpdt`, unless the thermo has `dpdt no`) |
 | Transport | laminar (`Stokes`), `unityLewisFourier` (the default): the species' diffusivity `kappa/Cp`, the energy's `kappa/Cv` |
-| `div(phi,Yi_h)` | `Gauss multivariateIndependent` with, by field name as OpenFOAM looks it up, `upwind` or `vanLeer` for each solved specie (one limiter per face per specie), `upwind` for `e`, `upwind` or `linear` for the pressure work `(p\|rho)` |
+| `div(phi,Yi_h)` | `Gauss multivariateIndependent` with, by field name as OpenFOAM looks it up, `upwind` or `vanLeer` for each solved specie (one limiter per face per specie), `upwind` for `e` or `h`, `upwind` or `linear` for the internal energy's pressure work `(p\|rho)` |
 | Other schemes | `Gauss linear` gradients; `Gauss upwind` or `Gauss linearUpwind grad(U)` for U and `Gauss linear` or `Gauss upwind` for K, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
 | Mesh | 3D, or 2D with `empty` patches |
 | Boundaries | walls and patches (a closed box): every specie `zeroGradient`, U `noSlip`, `slip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value or `zeroGradient` |
 | Pressure solver | gpuAMG (the default) or AmgX (`gpuAMG no;` in `p_rgh`) |
 
 Anything else is refused by name at start-up, before OpenFOAM builds the case: steady runs
-and other time schemes; `sensibleEnthalpy` with `rhoConst` (the ideal-gas path below has it);
-`coefficientWilkeMulticomponentMixture`, `valueMulticomponentMixture` and `pureMixture`;
+and other time schemes; `sensibleEnthalpy` with `eConst`;
+`coefficientWilkeMulticomponentMixture` (the ideal-gas path below has it),
+`valueMulticomponentMixture` and `pureMixture`;
 `perfectGas` and every other equation of state; `janaf`, `sutherland`, a `const` transport
 with `kappa`; a specie's `massFraction`; a single specie; `Fickian`, `MaxwellStefan` and any
 other thermophysical transport model; any reaction model; RAS and LES; `limitedLinear` and
@@ -891,6 +892,30 @@ digits for U, 9.8 to 11.8 for the species, 10.3 to 12.4 for e where T varies and
 second is within 1e-10 (p_rgh 1.02e-10 at the first write of the fixed-step row, 2e-12 at
 the second), and within what `foamRun` does to itself or close to it.
 
+**The enthalpy.** With `sensibleEnthalpy` (and `hConst`) the energy equation is
+`gpuFluidFoam`'s transient enthalpy: no `(p|rho)` pressure work but `-dpdt`, `dpdt =
+fvc::ddt(p)` after each corrector (unless the thermo has `dpdt no`), `hs = Cp (T - Tref) +
+hsRef + p/rho` with the mixture's `rho`, and the multivariate table's entry for `h`. The
+rows of (3) again with the enthalpy, the control sludge's `Cp` 1% larger (brine's in the
+three-specie row), the same tolerances:
+
+| Case | Steps | U | p_rgh | T | sludge | rho | phi | Control (T) | foamRun against itself |
+|---|---|---|---|---|---|---|---|---|---|
+| (3), `vanLeer` | 16 | 2.2e-12 | 1.0e-11 | 1.5e-11 | 8.6e-12 | 8.7e-12 | 2.5e-12 | 1e-5 to 5e-5 | 7.8e-11 |
+| (3), sludge `upwind` | 16 | 4.5e-12 | 1.6e-11 | 1.5e-11 | 1.8e-11 | 1.7e-11 | 5.0e-12 | 9e-6 to 4e-5 | 1.1e-10 |
+| (3) with `dpdt no` | 16 | 2.2e-12 | 1.0e-11 | 1.5e-11 | 8.6e-12 | 8.7e-12 | 2.5e-12 | 1e-5 to 5e-5 | 7.8e-11 |
+| (3) with `Euler`, `nCorrectors 3`, U `upwind`, K `linear` | 16 | 3.3e-13 | 3.7e-12 | 1.5e-11 | 7.5e-12 | 7.5e-12 | 8.5e-13 | 1e-5 to 6e-5 | 4.8e-11 |
+| (3) with the fixed 330 K floor, the moving lid and a `noSlip` wall | 16 | 2.2e-12 | 1.1e-11 | 1.5e-11 | 8.6e-12 | 8.7e-12 | 2.5e-12 | 1e-5 to 5e-5 | 7.8e-11 |
+| (3) with the third specie | 15 | 7.3e-13 | 7.2e-12 | 1.4e-11 | 7.6e-12 | 7.8e-12 | 6.7e-13 | 5e-7 to 1e-6 | 1.1e-11 |
+| (3) on the sheared 3D box | 13 | 1.1e-12 | 5.9e-12 | 3.9e-12 | 6.9e-12 | 6.8e-12 | 2.6e-12 | 4e-5 to 2e-4 | 2.9e-11 |
+
+With `rhoConst` T does not act on the flow, so T is the field that tests the enthalpy: the
+`dpdt` term moves it by 8.6e-7 of range here, and the enthalpy against the internal energy
+by 2e-4, and the GPU follows both within 1.5e-11. The initial residuals of h agree with
+`foamRun`'s to 10.6 to 12.4 digits, and the `deltaT` lines are the same. A `sensibleEnthalpy`
+with `eConst` is refused. (Rerun with the internal energy on this build, the upwind,
+smooth, (3), `eConst`, three-specie and sheared 3D rows are where they were.)
+
 **`vanLeer` beside a plateau at 1: the tutorial as shipped.** In the second row the two
 runs agree after the first step (2.8e-14 for sludge) and are 1.7e-6 apart after the second,
 where they stay, and `foamRun` is as far from itself (1.5e-6) when only its linear solvers
@@ -938,7 +963,7 @@ A case with `hePsiThermo` and no `p_rgh` field takes a second path: OpenFOAM's
 | | |
 |---|---|
 | Time | transient, `Euler`, one outer corrector and `nCorrectors` (1 to 8) PISO correctors, `momentumPredictor` yes or no, no relaxation; a fixed `deltaT` or `adjustTimeStep` |
-| Thermo | `hePsiThermo`, `multicomponentMixture`, `sutherland`, `janaf`, `perfectGas`, `sensibleEnthalpy`, with the thermo's `dpdt` yes or no |
+| Thermo | `hePsiThermo`, `multicomponentMixture` or `coefficientWilkeMulticomponentMixture` (the tutorials' mixture: Wilke's rule for mu and kappa), `sutherland`, `janaf`, `perfectGas`, `sensibleEnthalpy`, with the thermo's `dpdt` yes or no |
 | Species | two or more, inert; the `defaultSpecie` as above; species without a file take `Ydefault`'s conditions, as OpenFOAM gives them |
 | Transport | laminar (`Stokes`), `unityLewisFourier` |
 | Convection | `div(phi,Yi_h)`: `Gauss limitedLinear k`, `Gauss vanLeer` or `Gauss upwind`, one limiter for every specie and h, the smallest of theirs (`multivariateScheme`); `div(phi,U)`: `limitedLinearV k`, `vanLeerV`, `upwind`, `linear` or `linearUpwind grad(U)`; `div(phi,K)`: `limitedLinear k`, `vanLeer`, `upwind` or `linear`; U and K bounded or not |
@@ -951,8 +976,8 @@ A case with `hePsiThermo` and no `p_rgh` field takes a second path: OpenFOAM's
 | Pressure solver | gpuAMG (the default) or AmgX (`gpuAMG no;` in `p`) |
 
 Refused by name on this path: `backward` and steady runs; a `p_rgh` field (buoyancy) with
-`hePsiThermo`, and `heRhoThermo` without one; `coefficientWilkeMulticomponentMixture` (the
-mixture the tutorials ship with) and the other mixtures; any transport, thermodynamics,
+`hePsiThermo`, and `heRhoThermo` without one; `valueMulticomponentMixture` and the other
+mixtures; any transport, thermodynamics,
 equation of state or energy but the ones above; reactions; `Gauss multivariateIndependent`
 (the `rhoConst` path has it), `limitedCubic` and other limiters, a bounded `div(phi,Yi_h)`;
 limited gradients and Laplacians; RAS; other thermophysical transport models; `slip`,
@@ -991,6 +1016,16 @@ and only its `A` and `H` are used. gpuAMG solves the pressure equation for its c
 (`A dp = b - A p` from `dp = 0`), the residual written with differences of p: p is 1e5 Pa
 and moves by a pascal, and solved for p itself the true residual stalls on round-off three
 orders above the tolerance.
+
+With `coefficientWilkeMulticomponentMixture` the thermodynamics are the same mixture by
+coefficients; mu and kappa follow Wilke's rule as that class has it, per cell and per
+boundary face: mole fractions `X_i = (Y_i/W_i)/sum_k(Y_k/W_k)`, each specie's own
+sutherland `mu_i` and `kappa_i = mu_i Cv_i (1.32 + 1.77 R_i/Cv_i)` (`Cv_i = Cp_i - R_i`, `Cp_i`
+from the specie's own janaf coefficients and `Tcommon`), `phi_ij = (1 + sqrt((mu_i/mu_j)
+B_ij))^2/A_ij` with `A_ij = (4/sqrt(2)) sqrt(1 + W_i/W_j)` and `B_ij = sqrt(W_j/W_i)` built
+on the host as `transportMixtureType`'s constructor builds them, and one set of weights
+`w_i = X_i/sum_j(X_j phi_ij)` (`phi_ii = 1`) for both `mu = sum w_i mu_i` and
+`kappa = sum w_i kappa_i`, as `PsiThermo::calculate` takes them (`muCached_`).
 
 OpenFOAM's `small` is the machine epsilon (2.2e-16), not 1e-15. `ddtCorr`'s coefficient
 `1 - min(|phiCorr|/(|phi| + small), 1)` sees the difference where the flux through a face
@@ -1071,14 +1106,53 @@ and 8.4e-11 of range, and the old build from its own rerun by 2.8e-9, 1.1e-12, 1
 noise in those cases.) The `rhoConst` rows above were rerun with it: sludge `upwind`, the contrast case, three species and the sheared 3D box give
 8.1e-12, 1.5e-11, 1.4e-11 and 6.9e-12 at most, as before.
 
+**Wilke's mixture (the tutorial's own).** The same `counterFlowFlame2D`, inert, with the
+mixture as shipped (`coefficientWilkeMulticomponentMixture`), the same tolerances, digits
+and variants, plus one: (4) each specie's own `Tcommon` inside the field's range (CH4 1150 K,
+N2 900 K; the mixture's thermo keeps O2's 1000 K), which only Wilke's `kappa_i` sees. The
+control is O2's `As` 1% larger (it enters `mu_O2` and every `phi_ij` with O2).
+
+| Case | Steps | U | p | T | CH4 | O2 | N2 | rho | phi | Control | foamRun against itself |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| the tutorial's start (uniform 2000 K, N2) | 27 | 2.0e-3 | 1.5e-2 | 3.8e-3 | 2.4e-3 | 6.5e-4 | 2.4e-3 | 9.7e-3 | 5.9e-3 | 1e-3 to 1e-2 | 2.5e-2, 1.4e-2 |
+| a smooth start (1), the rest as shipped | 27 | 7.3e-11 | 8.7e-10 | 3.4e-12 | 6.4e-13 | 1.4e-12 | 9.8e-13 | 2.1e-12 | 1.1e-10 | 2e-5 to 3e-3 | 1.1e-10, 1.5e-9 |
+| (1) with each specie's own `Tcommon` (4) | 27 | 8.8e-11 | 6.8e-10 | 3.7e-12 | 1.0e-12 | 1.5e-12 | 1.1e-12 | 2.5e-12 | 1.1e-10 | 2e-5 to 3e-3 | 1.2e-10, 1.3e-9 |
+| (1) with `momentumPredictor yes` | 27 | 8.9e-11 | 6.4e-10 | 4.1e-12 | 5.9e-13 | 2.1e-12 | 1.1e-12 | 2.9e-12 | 1.2e-10 | 2e-5 to 3e-3 | 1.1e-10, 8.3e-10 |
+| (1) with `Gauss upwind` for U, Yi_h and K | 27 | 7.9e-11 | 8.1e-10 | 3.2e-12 | 1.2e-12 | 1.3e-12 | 1.2e-12 | 1.9e-12 | 1.3e-10 | 2e-5 to 3e-3 | 1.2e-10, 8.3e-10 |
+| (1) with `vanLeerV` for U, `vanLeer` for Yi_h, `linear` for K | 27 | 8.0e-11 | 7.0e-10 | 3.8e-12 | 9.6e-13 | 1.6e-12 | 1.0e-12 | 2.6e-12 | 1.2e-10 | 2e-5 to 3e-3 | 1.4e-10, 8.8e-10 |
+| (1) with `bounded Gauss linearUpwind grad(U)`, `limitedLinear 0.5` for Yi_h, `bounded Gauss limitedLinear 0.3` for K, `nCorrectors 3`, `momentumPredictor yes` | 27 | 9.0e-11 | 6.8e-10 | 2.6e-12 | 4.9e-13 | 1.3e-12 | 8.6e-13 | 1.6e-12 | 1.4e-10 | 2e-5 to 3e-3 | 1.4e-10, 1.3e-9 |
+| (1) with `dpdt no` | 27 | 8.5e-11 | 1.2e-9 | 2.9e-12 | 6.0e-13 | 1.9e-12 | 9.0e-13 | 2.3e-12 | 1.1e-10 | 3e-5 to 2e-3 | 1.2e-10, 1.1e-9 |
+| (1) with the mixture's temperature range inside the field's (2) | 27 | 3.8e-11 | 2.1e-10 | 7.0e-12 | 7.5e-13 | 2.4e-12 | 1.1e-12 | 4.8e-12 | 5.2e-11 | 6e-4 to 7e-3 | 5.4e-11, 2.1e-10 |
+| (1) with the air inlet a wall: `noSlip`, T and species `zeroGradient` | 27 | 1.4e-10 | 2.3e-9 | 4.5e-12 | 9.1e-13 | 3.8e-12 | 1.6e-12 | 4.8e-12 | 2.7e-10 | 5e-6 to 2e-4 | 2.7e-10, 1.9e-9 |
+| (1) with a `fixedValue` p outlet, U, T and species `zeroGradient` on it | 27 | 1.0e-10 | 5.6e-10 | 5.8e-13 | 1.3e-12 | 1.7e-13 | 1.4e-12 | 5.4e-13 | 1.5e-10 | 4e-6 to 3e-3 | 1.5e-10, 9.6e-10 |
+| (1) with AmgX for p (`gpuAMG no`) | 27 | 8.7e-11 | 1.0e-9 | 3.5e-12 | 7.1e-13 | 1.5e-12 | 1.0e-12 | 2.2e-12 | 1.1e-10 | 2e-5 to 3e-3 | 1.1e-10, 1.5e-9 |
+| (1) on the box sheared, `corrected` Laplacians, one non-orthogonal corrector | 27 | 6.1e-11 | 5.8e-10 | 5.3e-12 | 9.8e-13 | 1.6e-12 | 1.4e-12 | 3.7e-12 | 1.0e-10 | 4e-5 to 5e-3 | 1.1e-10, 1.2e-9 |
+| (1) in 3D (50 x 20 x 6 cells, walls front and back) | 27 | 1.7e-10 | 1.2e-9 | 2.9e-12 | 7.0e-13 | 1.4e-12 | 1.1e-12 | 1.7e-12 | 1.8e-10 | 1e-5 to 4e-3 | 1.9e-10, 1.1e-9 |
+| (1) at 1,000 Pa (3) | 30 | 6.4e-13 | 3.3e-12 | 7.2e-13 | 2.8e-13 | 5.2e-13 | 3.5e-13 | 5.5e-13 | 8.0e-13 | 8e-5 to 4e-3 | 1.1e-12, 5.0e-12 |
+| (1) with a fixed `deltaT 5e-6` | 20 | 2.9e-11 | 1.6e-10 | 2.2e-12 | 6.9e-13 | 1.2e-12 | 7.7e-13 | 1.3e-12 | 3.3e-11 | 1e-5 to 2e-3 | 3.3e-11, 1.9e-10 |
+| (1) started from its own flow at t = 2e-4 s with that `phi` | 13 | 3.2e-10 | 3.1e-9 | 5.6e-12 | 7.1e-12 | 3.6e-12 | 7.4e-12 | 5.3e-12 | 3.6e-10 | 2e-5 to 2e-3 | 3.6e-10, 4.4e-9 |
+
+T, the species and rho agree within 7.4e-12 of range in every row from the second on, U and
+p within what `foamRun` does to itself with other linear solvers (the last column), and at
+1,000 Pa (third-last row) everything within 3.3e-12: the floor is again `foamRun`'s own, at
+the last digits of 1e5 Pa. The initial residuals agree in every solve to 10.8 to 12.2
+digits for the species and h, 8.8 to 9.2 for U and 6.1 to 10.9 for p, and the logs print
+the same `deltaT` in every step. The mixing rule itself moves the fields far more than
+that: `foamRun` with `multicomponentMixture` in place of Wilke's on the smooth start is
+3e-4 to 7e-3 of range from `foamRun` with Wilke's (U 3.3e-3, T 1.1e-3, O2 1.1e-3). The
+first row is the uniform start, round-off-limited as above. The `multicomponentMixture`
+path is unchanged: S2's smooth row with it, on this build against the S2 build, is within the GPU's own
+rerun scatter (3.0e-10 of range in p against 3.7e-10). On the sheared box the GPU log prints one
+pressure line per corrector and  one per non-orthogonal pass (54 against 108), so
+those residuals are not paired.
+
 **Speed.** At the tutorial's own tolerances (inert, `multicomponentMixture`) its 4,000 cells
 take 0.67 s on the GPU and 0.63 s in `foamRun` on one core for the first 0.02 s (73
 steps); with the mesh refined four times each way (64,000 cells), 95 steps to t = 0.005 s
 take 4.4 s against 25 s. From the uniform start the two then differ as described above
 (2e-3 to 2e-2 of range).
 
-Next (the species plan's S2b and S3): `coefficientWilkeMulticomponentMixture`, then reactions
-(`laminar`, the chemistry on the device). Open on this path: `backward`, buoyancy with
+Next (the species plan's S3): reactions (`laminar`, the chemistry on the device). Open on this path: `backward`, buoyancy with
 `hePsiThermo`, RAS. The per-specie iterate ring (five buffers per solved specie) is to become
 a frozen flag per specie before large mechanisms.
 
