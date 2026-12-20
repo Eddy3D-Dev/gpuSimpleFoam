@@ -36,6 +36,36 @@
 
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+// MSVC CRT: no setenv/unsetenv or feenableexcept/fedisableexcept
+#include <float.h>
+static int setenv(const char* name, const char* value, int)
+{
+    return _putenv_s(name, value);
+}
+static int unsetenv(const char* name)
+{
+    return _putenv_s(name, "");
+}
+static unsigned int fpMask(const int e)
+{
+    return (e & FE_INVALID ? _EM_INVALID : 0u)
+         | (e & FE_DIVBYZERO ? _EM_ZERODIVIDE : 0u)
+         | (e & FE_OVERFLOW ? _EM_OVERFLOW : 0u);
+}
+static int feenableexcept(const int e)
+{
+    unsigned int c;
+    _controlfp_s(&c, 0, 0);
+    return _controlfp_s(&c, c & ~fpMask(e), _MCW_EM);
+}
+static int fedisableexcept(const int e)
+{
+    unsigned int c;
+    return _controlfp_s(&c, fpMask(e), fpMask(e));
+}
+#endif
+
 #include "gpuSimple.h"
 #include "gsCore.cuh"
 #include "gsMesh.cuh"
