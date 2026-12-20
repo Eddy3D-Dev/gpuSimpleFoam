@@ -1,6 +1,6 @@
 /*---------------------------------------------------------------------------*\
-  gpuSpeciesFoam, the ideal-gas path: hePsiThermo, multicomponentMixture,
-  sutherland, janaf, perfectGas, sensibleEnthalpy, in a case without p_rgh
+  gpuSpeciesFoam, the ideal-gas path: hePsiThermo, multicomponentMixture or
+  coefficientWilkeMulticomponentMixture, sutherland, janaf, perfectGas, sensibleEnthalpy, in a case without p_rgh
   (isothermalFluid::correctPressure), with inlets and outlets. Included by
   gpuSpeciesFoam.C after its helpers.
 
@@ -82,9 +82,19 @@ int gasMain(Time& runTime, fvMesh& mesh, const word& solverName)
     (
         IOobject("physicalProperties", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
     );
+    bool wilke = false;
     {
         const dictionary& tt = phys.subDict("thermoType");
-        requireWord(tt, "mixture", "multicomponentMixture", "thermoType");
+        const word mx = tt.lookup<word>("mixture");
+        if (mx != "multicomponentMixture" && mx != "coefficientWilkeMulticomponentMixture")
+        {
+            refuse
+            (
+                "thermoType mixture " + mx + " with hePsiThermo (multicomponentMixture"
+                " or coefficientWilkeMulticomponentMixture)"
+            );
+        }
+        wilke = mx == "coefficientWilkeMulticomponentMixture";
         requireWord(tt, "transport", "sutherland", "thermoType (hePsiThermo)");
         requireWord(tt, "thermo", "janaf", "thermoType (hePsiThermo)");
         requireWord(tt, "equationOfState", "perfectGas", "thermoType (hePsiThermo)");
@@ -655,6 +665,7 @@ int gasMain(Time& runTime, fvMesh& mesh, const word& solverName)
     gc.schemeU = schemeU; gc.kU = kU;
     gc.momentumPredictor = momentumPredictor ? 1 : 0;
     gc.dpdt = dpdt ? 1 : 0;
+    gc.wilke = wilke ? 1 : 0;
     {
         const dictionary& sy = mesh.solution().solverDict(sel("Yi"));
         gc.YTolerance = sy.lookup<scalar>("tolerance");
@@ -668,7 +679,8 @@ int gasMain(Time& runTime, fvMesh& mesh, const word& solverName)
     {
         Info<< (i ? ", " : "") << species[i] << (i == defaultSpecie ? " default" : "");
     }
-    Info<< "), hePsiThermo, janaf, sutherland, perfectGas, laminar, transient (Euler, nCorrectors "
+    Info<< "), hePsiThermo, " << (wilke ? "coefficientWilkeMulticomponentMixture" : "multicomponentMixture")
+        << ", janaf, sutherland, perfectGas, laminar, transient (Euler, nCorrectors "
         << nCorr << "), momentumPredictor " << (momentumPredictor ? "yes" : "no")
         << ", dpdt " << (dpdt ? "yes" : "no")
         << ", Laplacian " << (orthogonal ? "orthogonal" : laplacianCorrected ? "corrected" : "uncorrected")

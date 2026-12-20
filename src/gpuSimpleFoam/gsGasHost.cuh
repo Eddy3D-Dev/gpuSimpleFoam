@@ -457,6 +457,28 @@ int gsGasInit
         g->mix.Tstd = c->Tstd;
         g->mix.tol = f.c.Ttol;
         g->mix.maxIter = f.c.TmaxIter;
+        // coefficientWilkeMulticomponentMixture::transportMixtureType's
+        // constructor: M_i = specieThermos[i].W(),
+        // A_ij = (4/sqrt(2.0))*sqrt(1 + M_i/M_j), B_ij = sqrt(M_j/M_i), i != j
+        g->mix.wilke = c->wilke ? 1 : 0;
+        g->mix.A = g->mix.B = nullptr;
+        if (g->mix.wilke)
+        {
+            std::vector<double> A(size_t(N)*N, 0.0), B(size_t(N)*N, 0.0);
+            for (int i = 0; i < N; i++)
+            {
+                for (int j = 0; j < N; j++)
+                {
+                    if (i != j)
+                    {
+                        A[size_t(i)*N + j] = ((4/std::sqrt(2.0))*std::sqrt(1 + c->W[i]/c->W[j]));
+                        B[size_t(i)*N + j] = std::sqrt(c->W[j]/c->W[i]);
+                    }
+                }
+            }
+            g->mix.A = coeffs(A.data(), A.size());
+            g->mix.B = coeffs(B.data(), B.size());
+        }
 
         g->bTType = icoeffs(bTType, nB); g->bPType = icoeffs(bPType, nB);
         g->yType = icoeffs(yType, N*nB);

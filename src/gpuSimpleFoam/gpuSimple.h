@@ -721,6 +721,11 @@ typedef struct
     int dpdt;                     /* thermo dpdt (yes by default) */
     double YTolerance, YRelTol;
     int YMaxIter;
+    int wilke;                    /* 1: coefficientWilkeMulticomponentMixture
+                                     (Wilke's rule for mu and kappa from the
+                                     species' sutherland mu and kappa); 0:
+                                     multicomponentMixture (the sutherland
+                                     coefficients mixed by mass fraction) */
 } gsGasControls;
 
 /* Y, Yb as gsSpeciesInit; yType, yRef: nSpecies*nBoundaryFaces; bTType,

@@ -2,7 +2,8 @@
 // `multicomponentFluid` module with hePsiThermo)
 //
 // The kernels gpuSpeciesFoam adds for
-//   hePsiThermo, multicomponentMixture (the mixture by coefficients),
+//   hePsiThermo, multicomponentMixture (the mixture by coefficients) or
+//   coefficientWilkeMulticomponentMixture (Wilke's rule for mu and kappa),
 //   sutherland transport, janaf thermodynamics, perfectGas, sensibleEnthalpy
 // in a case without p_rgh: the mixture and the thermo update of
 // PsiThermo::calculate, the limited convection schemes (limitedLinear,
@@ -20,13 +21,17 @@
 
 //- The species' coefficients on the device (nSpecies each; hi and lo 7 per
 //  specie, already on a mass basis: the file's values times RR/molWeight, as
-//  janafThermo's constructor converts them)
+//  janafThermo's constructor converts them). With wilke set, the transport
+//  is coefficientWilkeMulticomponentMixture's: A and B its N x N matrices
+//  (row i, column j), (4/sqrt(2.0))*sqrt(1 + M_i/M_j) and sqrt(M_j/M_i)
 struct GasMix
 {
     int N;
     const double *W, *Tlow, *Thigh, *Tcommon, *hi, *lo, *As, *Ts;
     double RR, Tstd, tol;
     int maxIter;
+    int wilke;
+    const double *A, *B;
 };
 
 //- The mixture of one cell or boundary face
@@ -147,20 +152,94 @@ __device__ inline double gT(const GasThermo& t, const double h, const double T0)
     return Tnew;
 }
 
-//- psi, mu and kappa/Cp at T: perfectGas::psi = 1/(R T); sutherland's
-//  mu = As sqrt(T)/(1 + Ts/T) and kappa = mu Cv (1.32 + 1.77 R/Cv) with
-//  Cv = Cp - R; unityLewisFourier's kappa/Cp serves the energy (Cpv = Cp) and
-//  the species (DEff)
+//- sutherlandTransport::mu of specie i
+__device__ inline double gMuI(const GasMix& s, const int i, const double T)
+{
+    return s.As[i]*sqrt(T)/(1.0 + s.Ts[i]/T);
+}
+
+//- janafThermo::Cp of specie i (its own Tcommon and coefficients)
+__device__ inline double gCpI(const GasMix& s, const int i, const double T)
+{
+    const double* a = T < s.Tcommon[i] ? s.lo + 7*i : s.hi + 7*i;
+    return ((((a[4]*T + a[3])*T + a[2])*T + a[1])*T + a[0]) + 0.0;
+}
+
+//- coefficientWilkeMulticomponentMixture's transportMixture(Y, thermo) then
+//  mu(p, T) and kappa(p, T), which take the same Wilke weights (muCached_):
+//      X_i = (Y_i/W_i)/sum_k(Y_k/W_k)
+//      phi_ij = sqr(1 + sqrt((mu_i/mu_j)*B_ij))/A_ij (i != j), phi_ii = 1
+//      w_i = X_i/sum_j(X_j phi_ij)
+//      mu = sum_i w_i mu_i,  kappa = sum_i w_i kappa_i
+//  with each specie's sutherland mu_i and kappa_i = mu_i Cv_i (1.32 + 1.77
+//  R_i/Cv_i), Cv_i = Cp_i - R_i. X_j and mu_j are recomputed where needed
+//  (the same operations give the same bits) rather than stored per thread.
+__device__ inline void gWilke
+(
+    const GasMix& s, const double* Y, const size_t stride, const size_t c,
+    const double T, double& mu, double& kappa
+)
+{
+    const int N = s.N;
+    double sumX = 0;
+    for (int i = 0; i < N; i++)
+    {
+        sumX += Y[i*stride + c]/s.W[i];
+    }
+    mu = 0;
+    kappa = 0;
+    for (int i = 0; i < N; i++)
+    {
+        const double mui = gMuI(s, i, T);
+        double sumXphi = 0;
+        for (int j = 0; j < N; j++)
+        {
+            const double Xj = (Y[j*stride + c]/s.W[j])/sumX;
+            if (i != j)
+            {
+                const double r = sqrt((mui/gMuI(s, j, T))*s.B[i*N + j]);
+                const double phiij = ((1 + r)*(1 + r))/s.A[i*N + j];
+                sumXphi += Xj*phiij;
+            }
+            else
+            {
+                sumXphi += Xj;
+            }
+        }
+        const double Xi = (Y[i*stride + c]/s.W[i])/sumX;
+        const double wi = Xi/sumXphi;
+        mu += wi*mui;
+        const double Ri = s.RR/s.W[i];
+        const double Cvi = gCpI(s, i, T) - Ri;
+        const double kappai = mui*Cvi*(1.32 + 1.77*Ri/Cvi);
+        kappa += wi*kappai;
+    }
+}
+
+//- psi, mu and kappa/Cp at T: perfectGas::psi = 1/(R T); mu and kappa
+//  either the mixture's own sutherland (multicomponentMixture: mu = As
+//  sqrt(T)/(1 + Ts/T), kappa = mu Cv (1.32 + 1.77 R/Cv), Cv = Cp - R) or
+//  Wilke's (gWilke); unityLewisFourier's kappa/Cp, Cp the mixture's, serves
+//  the energy (Cpv = Cp) and the species (DEff)
 __device__ inline void gProps
 (
-    const GasThermo& t, const double T, double& psi, double& mu, double& alphahe
+    const GasMix& s, const GasThermo& t, const double* Y, const size_t stride,
+    const size_t c, const double T, double& psi, double& mu, double& alphahe
 )
 {
     psi = 1.0/(t.R*T);
-    mu = t.As*sqrt(T)/(1.0 + t.Ts/T);
     const double Cp = gCp(t, T);
-    const double Cv = Cp - t.R;
-    const double kappa = mu*Cv*(1.32 + 1.77*t.R/Cv);
+    double kappa;
+    if (s.wilke)
+    {
+        gWilke(s, Y, stride, c, T, mu, kappa);
+    }
+    else
+    {
+        mu = t.As*sqrt(T)/(1.0 + t.Ts/T);
+        const double Cv = Cp - t.R;
+        kappa = mu*Cv*(1.32 + 1.77*t.R/Cv);
+    }
     alphahe = kappa/Cp;
 }
 
@@ -174,7 +253,7 @@ __global__ void kGasProps
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     const GasThermo th = fGasMix(mix, Y, n, i);
-    gProps(th, T[i], psi[i], mu[i], alphahe[i]);
+    gProps(mix, th, Y, n, i, T[i], psi[i], mu[i], alphahe[i]);
 }
 
 //- PsiThermo::calculate(), cells
@@ -189,7 +268,7 @@ __global__ void kGasThermoCells
     const GasThermo th = fGasMix(mix, Y, n, c);
     const double Tc = gT(th, h[c], T[c]);
     T[c] = Tc;
-    gProps(th, Tc, psi[c], mu[c], alphahe[c]);
+    gProps(mix, th, Y, n, c, Tc, psi[c], mu[c], alphahe[c]);
 }
 
 //- PsiThermo::calculate(), boundary faces: where T fixes its value, h from
@@ -215,7 +294,7 @@ __global__ void kGasThermoB
     {
         Tb[b] = gT(th, hb[b], Tb[b]);
     }
-    gProps(th, Tb[b], psib[b], mub[b], alphaheb[b]);
+    gProps(mix, th, Yb, nB, b, Tb[b], psib[b], mub[b], alphaheb[b]);
 }
 
 //- The energy boundary conditions' updateCoeffs, as a mixed condition
