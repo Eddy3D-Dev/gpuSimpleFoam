@@ -747,7 +747,11 @@ __global__ void kJacobiRes3
     if (mode[0] == 2 && mode[1] == 2 && mode[2] == 2) return;
     if (c == 0)
     {
-        for (int k = 0; k < 3; k++) if (mode[k] == 1) js.state[k] = i;
+        for (int k = 0; k < 3; k++)
+        {
+            if (mode[k] == 1) js.state[k] = i;
+            if (mode[k] == 3) js.state[k] = -i;
+        }
     }
     double v[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (c < m.nC)

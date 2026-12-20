@@ -351,7 +351,11 @@ __global__ void kJacobiResN
     if (idle) return;
     if (c == 0)
     {
-        for (int j = 0; j < nk; j++) if (mode[j] == 1) js.state[k0 + j] = i;
+        for (int j = 0; j < nk; j++)
+        {
+            if (mode[j] == 1) js.state[k0 + j] = i;
+            if (mode[j] == 3) js.state[k0 + j] = -i;
+        }
     }
     double v[3*GS_SP_CHUNK];
     for (int j = 0; j < 3*GS_SP_CHUNK; j++) v[j] = 0;

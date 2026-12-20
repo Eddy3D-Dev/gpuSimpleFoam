@@ -585,6 +585,11 @@ __global__ void kJacobiRes1
     }
     const int mode = jStop(js, acc, 3, 0, i);
     if (mode == 2) return;
+    if (mode == 3)
+    {
+        if (c == 0) js.state[0] = -i;
+        return;
+    }
     if (mode == 1)
     {
         if (c < m.nC) xNew[c] = xPrev[c];
