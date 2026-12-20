@@ -37,6 +37,30 @@ __device__ inline void atomicMaxD(double* a, const double v)
     }
 }
 
+//- The Courant numbers' parts (basicFluidSolver and twoPhaseVoFSolver
+//  correctCoNum): sumPhi = fvc::surfaceSum(mag(phi)) in OpenFOAM's face
+//  order; acc[0] max sumPhi/V, acc[1] max nearInterface sumPhi/V, acc[2] sum
+//  sumPhi, acc[3] sum nearInterface sumPhi
+__global__ void kVCourant(const DMesh m, const double* phi, const double* a, double* acc)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double s = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        s += fabs(phi[e >= 0 ? e : ~e]);
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++) s += fabs(phi[m.nF + m.cbFace[q]]);
+    // interfaceProperties::nearInterface: pos0(alpha1 - 0.01) pos0(0.99 - alpha1)
+    const double near = (a[c] - 0.01 >= 0 ? 1.0 : 0.0)*(0.99 - a[c] >= 0 ? 1.0 : 0.0);
+    const double sa = near*s;
+    atomicMaxD(acc, s/m.V[c]);
+    atomicMaxD(acc + 1, sa/m.V[c]);
+    atomicAdd(acc + 2, s);
+    atomicAdd(acc + 3, sa);
+}
+
 __device__ inline void atomicMinD(double* a, const double v)
 {
     unsigned long long* p = reinterpret_cast<unsigned long long*>(a);
@@ -854,6 +878,24 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
             rep->limiterIters = iters;
         }
         s.sync();
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+int gsVoFCourant(gsVoF v, double* out)
+{
+    try
+    {
+        gsv::Impl& w = *v;
+        const DMesh& m = w.s->m;
+        GS_CUDA(cudaMemsetAsync(w.acc, 0, 4*sizeof(double)));
+        gsv::kVCourant<<<blocks(m.nC), TPB>>>(m, w.phi, w.a, w.acc);
+        GS_CUDA(cudaMemcpy(out, w.acc, 4*sizeof(double), cudaMemcpyDeviceToHost));
         return 0;
     }
     catch (const std::string& e)

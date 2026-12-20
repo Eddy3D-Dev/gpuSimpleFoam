@@ -642,6 +642,11 @@ GS_API int gsVoFAlphaStep(gsVoF v, double dt, gsVoFReport* report);
 /* alpha, its boundary values, alphaPhi and nHatf (either may be NULL) */
 GS_API int gsVoFGet(gsVoF v, double* alpha, double* alphab, double* alphaPhi, double* nHatf);
 
+/* The Courant numbers' parts from the current phi and alpha:
+   out[0] max(surfaceSum(|phi|)/V), out[1] the same near the interface
+   (0.01 <= alpha <= 0.99), out[2] and out[3] the sums of those surfaceSums */
+GS_API int gsVoFCourant(gsVoF v, double* out);
+
 GS_API void gsVoFDestroy(gsVoF v);
 
 /* The coupled flow (PIMPLE flow yes): constant phase densities and
