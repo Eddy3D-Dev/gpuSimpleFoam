@@ -73,6 +73,11 @@ struct gsSolverImpl
     double *pDiag, *pDiagFull, *pB;
     //- SIMPLEC's rAtU (ctl.consistent; else null)
     double *rAtU = nullptr;
+    //- gpuAdjointFoam (gsAdjointCreate): fvm::Sp(spU, U) in gsIterate's
+    //  momentum matrix (null: none), and the turbulence correction left to
+    //  gsAdjointStep, which makes it after the adjoint pass
+    double *spU = nullptr;
+    bool deferTurbulence = false;
     // CSR for AmgX
     int nnz;
     int *rowPtr, *colIdx, *diagPos, *upPos, *loPos;
@@ -1755,7 +1760,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
-        kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
+        kUCells<<<blocks(m.nC), TPB>>>
+        (
+            m, ctl, s.phi, s.phiB, s.U, s.u, 0, nullptr, 1, 1, 0, nullptr, s.spU
+        );
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
 
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
@@ -1878,7 +1886,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
         s.sync();
         const auto t3 = clock::now();
 
-        if (ctl.turbulence)
+        if (ctl.turbulence && !s.deferTurbulence)
         {
             s.correctTurbulence(rep);
             s.sync();
