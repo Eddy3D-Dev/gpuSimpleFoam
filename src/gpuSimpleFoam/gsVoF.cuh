@@ -1,0 +1,654 @@
+/*---------------------------------------------------------------------------*\
+  gsVoF.cuh - part of gpuSimple.cu, included once by it (one translation
+  unit), after gsSolverImpl.  The volume-of-fluid phase fraction on the GPU:
+  OpenFOAM 14's twoPhaseSolver::alphaSolve with the explicit MULES limiter
+  (Gauss interfaceCompression vanLeer, Euler), the interface normal flux
+  nHatf of interfaceProperties::calculateK, and its boundary conditions.
+
+  Every sum over a cell's faces runs in OpenFOAM's order: the internal faces
+  in ascending face index (cfFace), then the boundary faces in patch order
+  (cbFace), so the arithmetic follows foamRun's face loops.
+
+  Copyright (C) 2026 dhanninacs
+  This file is part of gpuSimpleFoam and is distributed under the GNU
+  General Public License version 3; see the LICENSE file at the root of this
+  repository.
+\*---------------------------------------------------------------------------*/
+#pragma once
+
+namespace gsv
+{
+
+//- Boundary conditions of alpha
+enum { VZG = 0, VIO = 1, VFV = 2 };   // zeroGradient, inletOutlet, fixedValue
+
+__device__ inline double pos0(const double x) { return x >= 0 ? 1.0 : 0.0; }
+__device__ inline double sgn(const double x) { return x >= 0 ? 1.0 : -1.0; }
+
+__device__ inline void atomicMaxD(double* a, const double v)
+{
+    unsigned long long* p = reinterpret_cast<unsigned long long*>(a);
+    unsigned long long old = *p;
+    while (__longlong_as_double(old) < v)
+    {
+        const unsigned long long assumed = old;
+        old = atomicCAS(p, assumed, __double_as_longlong(v));
+        if (old == assumed) break;
+    }
+}
+
+__device__ inline void atomicMinD(double* a, const double v)
+{
+    unsigned long long* p = reinterpret_cast<unsigned long long*>(a);
+    unsigned long long old = *p;
+    while (__longlong_as_double(old) > v)
+    {
+        const unsigned long long assumed = old;
+        old = atomicCAS(p, assumed, __double_as_longlong(v));
+        if (old == assumed) break;
+    }
+}
+
+//- alpha's boundary values (correctBoundaryConditions) and snGrad
+//  inletOutlet is mixed: valueFraction 1 - pos0(phi), refGrad 0
+__global__ void kVBC
+(
+    const DMesh m, const int* type, const double* ref, const double* phiB,
+    const double* a, double* ab, double* sn
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const double pif = a[m.bCell[b]];
+    const double dc = m.bDelta[b];
+    const int t = type[b];
+    if (t == VIO)
+    {
+        const double vf = 1.0 - pos0(phiB[b]);
+        ab[b] = vf*ref[b] + (1.0 - vf)*(pif + 0.0/dc);
+        sn[b] = vf*(ref[b] - pif)*dc + (1.0 - vf)*0.0;
+    }
+    else if (t == VFV)
+    {
+        ab[b] = ref[b];
+        sn[b] = dc*(ab[b] - pif);
+    }
+    else
+    {
+        ab[b] = pif;
+        sn[b] = 0;
+    }
+}
+
+//- Gauss linear gradient, as gaussGrad::gradf: face values
+//  w (P - N) + N, sums in face order, then divided by V
+__global__ void kVGrad(const DMesh m, const double* x, const double* xb, double* g)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double s0 = 0, s1 = 0, s2 = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int f = e >= 0 ? e : ~e;
+        const double xP = x[m.own[f]], xN = x[m.nei[f]];
+        const double xf = m.w[f]*(xP - xN) + xN;
+        const double a0 = m.Sf[3*f]*xf, a1 = m.Sf[3*f+1]*xf, a2 = m.Sf[3*f+2]*xf;
+        if (e >= 0) { s0 += a0; s1 += a1; s2 += a2; }
+        else        { s0 -= a0; s1 -= a1; s2 -= a2; }
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        s0 += m.bSf[3*b]*xb[b]; s1 += m.bSf[3*b+1]*xb[b]; s2 += m.bSf[3*b+2]*xb[b];
+    }
+    const double V = m.V[c];
+    g[3*c] = s0/V; g[3*c+1] = s1/V; g[3*c+2] = s2/V;
+}
+
+//- gaussGrad::correctBoundaryConditions: gb = g_P + n (snGrad - n.g_P)
+__global__ void kVGradB(const DMesh m, const double* g, const double* sn, double* gb)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const int c = m.bCell[b];
+    double n[3], gc[3];
+    for (int j = 0; j < 3; j++)
+    {
+        n[j] = m.bSf[3*b+j]/m.bMagSf[b];
+        gc[j] = g[3*c+j];
+    }
+    const double ng = n[0]*gc[0] + n[1]*gc[1] + n[2]*gc[2];
+    const double d = sn[b] - ng;
+    for (int j = 0; j < 3; j++) gb[3*b+j] = gc[j] + n[j]*d;
+}
+
+__device__ inline double nHatOf(const double g0, const double g1, const double g2,
+    const double* S, const double deltaN)
+{
+    const double mag = sqrt(g0*g0 + g1*g1 + g2*g2);
+    const double d = mag + deltaN;
+    return (g0/d)*S[0] + (g1/d)*S[1] + (g2/d)*S[2];
+}
+
+//- interfaceProperties::calculateK's nHatf: grad(alpha) interpolated
+//  linearly, over its magnitude plus deltaN, dotted with Sf (no contact
+//  angle); faces [0, nF) internal, [nF, nF + nB) boundary
+__global__ void kVNHat
+(
+    const DMesh m, const double* g, const double* gb, const double deltaN, double* nHatf
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= m.nF + m.nB) return;
+    if (i < m.nF)
+    {
+        const int P = m.own[i], N = m.nei[i];
+        const double w = m.w[i];
+        double gf[3];
+        for (int j = 0; j < 3; j++) gf[j] = w*(g[3*P+j] - g[3*N+j]) + g[3*N+j];
+        nHatf[i] = nHatOf(gf[0], gf[1], gf[2], m.Sf + 3*i, deltaN);
+    }
+    else
+    {
+        const int b = i - m.nF;
+        nHatf[i] = nHatOf(gb[3*b], gb[3*b+1], gb[3*b+2], m.bSf + 3*b, deltaN);
+    }
+}
+
+//- fvc::flux(phi, alpha, "Gauss interfaceCompression vanLeer cAlpha") and
+//  the upwind flux phiBD = upwind(phi).flux(alpha); with phiCorr = flux -
+//  phiBD (explicit MULES).  Boundary faces: alpha_b clipped to [0, 1], and
+//  phiBD the flux itself (MULES::limit sets non-coupled patches so).
+__global__ void kVFlux
+(
+    const DMesh m, const double* dC, const double cAlpha, const double* a,
+    const double* ab, const double* g, const double* phi, const double* nHatf,
+    double* aPhi, double* phiBD, double* phiCorr, const int explicitMode
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= m.nF + m.nB) return;
+    const double ph = phi[i];
+    if (i < m.nF)
+    {
+        const int P = m.own[i], N = m.nei[i];
+        const double aP = a[P], aN = a[N], w = m.w[i];
+        // vanLeer, NVDTVD r with d = C_N - C_P
+        const double gradf = aN - aP;
+        const int cu = ph > 0 ? P : N;
+        const double gradcf =
+            dC[3*i]*g[3*cu] + dC[3*i+1]*g[3*cu+1] + dC[3*i+2]*g[3*cu+2];
+        double r;
+        if (fabs(gradcf) >= 1000*fabs(gradf))
+        {
+            r = 2*1000*sgn(gradcf)*sgn(gradf) - 1;
+        }
+        else
+        {
+            r = 2*(gradcf/gradf) - 1;
+        }
+        const double lim = (r + fabs(r))/(1 + fabs(r));
+        const double wl = lim*w + (1.0 - lim)*pos0(ph);
+        const double vl = wl*(aP - aN) + aN;
+        const double vff = w*(aP - aN) + aN;
+        const double vfc = cAlpha*sgn(ph)*vff*(1 - vff)*nHatf[i]/m.magSf[i];
+        const double tv = fmin(fmax(vl + vfc, 0.0), 1.0);
+        const double f = ph*tv;
+        aPhi[i] = f;
+        if (explicitMode)
+        {
+            const double wu = pos0(ph);
+            const double bd = ph*(wu*(aP - aN) + aN);
+            phiBD[i] = bd;
+            phiCorr[i] = f - bd;
+        }
+    }
+    else
+    {
+        const double tv = fmin(fmax(ab[i - m.nF], 0.0), 1.0);
+        const double f = ph*tv;
+        aPhi[i] = f;
+        if (explicitMode)
+        {
+            phiBD[i] = f;
+            phiCorr[i] = f - f;
+        }
+    }
+}
+
+//- MULES::limiter, the per-cell set-up: SuCorr, the bounds psiMaxn and
+//  psiMinn (neighbours and fixesValue boundary values, within [0, 1]) as
+//  room for in/outflow, the sums of +/- phiCorr, and the j = 0 lambdas.
+//  explicitMode: MULES::limit (SuCorr from the old alpha and phiBD); else
+//  MULES::limitCorr (SuCorr = V rDeltaT alpha).
+__global__ void kVLimInit
+(
+    const DMesh m, const int explicitMode, const double rDeltaT, const double* a,
+    const double* a0, const double* ab, const int* bFix, const double* phiBD,
+    const double* phiCorr, double* psiMaxn, double* psiMinn, double* sumPhip,
+    double* mSumPhim, double* lamM, double* lamP
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double V = m.V[c];
+    double Su;
+    if (explicitMode)
+    {
+        Su = V*(rDeltaT*a0[c]);
+        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+        {
+            const int e = m.cfFace[q];
+            if (e >= 0) Su -= phiBD[e]; else Su += phiBD[~e];
+        }
+        for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+        {
+            Su -= phiBD[m.nF + m.cbFace[q]];
+        }
+    }
+    else
+    {
+        Su = (V*rDeltaT)*a[c];
+    }
+    double mx = 0, mn = 1, sp = 0, sm = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int f = e >= 0 ? e : ~e;
+        const double an = a[e >= 0 ? m.nei[f] : m.own[f]];
+        mx = fmax(mx, an);
+        mn = fmin(mn, an);
+        const double pc = phiCorr[f];
+        if (e >= 0)
+        {
+            if (pc > 0) sp += pc; else sm -= pc;
+        }
+        else
+        {
+            if (pc > 0) sm += pc; else sp -= pc;
+        }
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        if (bFix[b])
+        {
+            mx = fmax(mx, ab[b]);
+            mn = fmin(mn, ab[b]);
+        }
+        const double pc = phiCorr[m.nF + b];
+        if (pc > 0) sp += pc; else sm -= pc;
+    }
+    mx = fmin(mx, 1.0);
+    mn = fmax(mn, 0.0);
+    mx = V*(rDeltaT*mx) - Su;
+    mn = Su - V*(rDeltaT*mn);
+    psiMaxn[c] = mx;
+    psiMinn[c] = mn;
+    sumPhip[c] = sp;
+    mSumPhim[c] = sm;
+    lamM[c] = fmax(fmin(mx/(sm + 1e-150), 1.0), 0.0);
+    lamP[c] = fmax(fmin(mn/(sp + 1e-150), 1.0), 0.0);
+}
+
+//- MULES::limiter, iteration j > 0: the cell lambdas from the sums of
+//  lambda*phiCorr
+__global__ void kVLimCells
+(
+    const DMesh m, const double* lambda, const double* phiCorr,
+    const double* psiMaxn, const double* psiMinn, const double* sumPhip,
+    const double* mSumPhim, double* lamM, double* lamP
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double slp = 0, mslm = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int f = e >= 0 ? e : ~e;
+        const double lpc = lambda[f]*phiCorr[f];
+        if (e >= 0)
+        {
+            if (lpc > 0) slp += lpc; else mslm -= lpc;
+        }
+        else
+        {
+            if (lpc > 0) mslm += lpc; else slp -= lpc;
+        }
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int i = m.nF + m.cbFace[q];
+        const double lpc = lambda[i]*phiCorr[i];
+        if (lpc > 0) slp += lpc; else mslm -= lpc;
+    }
+    lamM[c] = fmax(fmin((slp + psiMaxn[c])/(mSumPhim[c] + 1e-150), 1.0), 0.0);
+    lamP[c] = fmax(fmin((mslm + psiMinn[c])/(sumPhip[c] + 1e-150), 1.0), 0.0);
+}
+
+//- MULES::limiter, the face lambdas, and the largest change weighted by
+//  phiCorr's residual (acc, when tol > 0)
+__global__ void kVLimFaces
+(
+    const DMesh m, const double rDeltaT, const double tol, const double* phiBD,
+    const double* phiCorr, const double* lamM, const double* lamP, double* lambda,
+    double* acc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= m.nF + m.nB) return;
+    const double pc = phiCorr[i];
+    const double l0 = lambda[i];
+    if (i < m.nF)
+    {
+        const int P = m.own[i], N = m.nei[i];
+        const double l = pc > 0 ? fmin(lamP[P], lamM[N]) : fmin(lamM[P], lamP[N]);
+        lambda[i] = l;
+        if (tol > 0)
+        {
+            const double res = fabs(pc)/fmin(m.V[P]*rDeltaT, m.V[N]*rDeltaT);
+            if (res > tol) atomicMaxD(acc, fabs(l - l0)*res);
+        }
+    }
+    else
+    {
+        const int b = i - m.nF;
+        if ((phiBD[i] + pc) > 1e-15*1e-15)
+        {
+            const int c = m.bCell[b];
+            const double l = pc > 0 ? lamP[c] : lamM[c];
+            lambda[i] = l;
+            if (tol > 0)
+            {
+                const double res = fabs(pc)/(m.V[c]*rDeltaT);
+                if (res > tol) atomicMaxD(acc, fabs(l - l0)*res);
+            }
+        }
+    }
+}
+
+//- explicit: psiPhi = phiBD + lambda*phiCorr; else phiCorr *= lambda
+__global__ void kVLimApply
+(
+    const int n, const int explicitMode, const double* phiBD, const double* lambda,
+    double* phiCorr, double* aPhi
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (explicitMode) aPhi[i] = phiBD[i] + lambda[i]*phiCorr[i];
+    else phiCorr[i] = phiCorr[i]*lambda[i];
+}
+
+//- fvc::surfaceIntegrate of a face field (internal then boundary), / V
+__device__ inline double surfInt(const DMesh& m, const int c, const double* x)
+{
+    double s = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        if (e >= 0) s += x[e]; else s -= x[~e];
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++) s += x[m.nF + m.cbFace[q]];
+    return s/m.V[c];
+}
+
+//- MULES::explicitSolve (Euler, rho 1, no sources)
+__global__ void kVExplicit
+(
+    const DMesh m, const double rDeltaT, const double* aPhi, const double* a0, double* a
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double div = surfInt(m, c, aPhi);
+    a[c] = (a0[c]*rDeltaT - div)/rDeltaT;
+}
+
+//- MULES::correct (Euler, rho 1, Sp 0)
+__global__ void kVCorrect(const DMesh m, const double rDeltaT, const double* phiCorr, double* a)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double div = surfInt(m, c, phiCorr);
+    a[c] = (rDeltaT*a[c] - div)/rDeltaT;
+}
+
+__global__ void kVFill(const int n, const double x, double* y)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) y[i] = x;
+}
+
+//- sum(alpha V), min, max into acc[0..2] (a report only)
+__global__ void kVStats(const DMesh m, const double* a, double* acc)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    atomicAdd(acc, a[c]*m.V[c]);
+    atomicMinD(acc + 1, a[c]);
+    atomicMaxD(acc + 2, a[c]);
+}
+
+struct Impl
+{
+    gsSolverImpl* s = nullptr;
+    gsVoFControls c;
+    double* dC = nullptr;                 // C_N - C_P per internal face
+    int *bType = nullptr, *bFix = nullptr;
+    double *bRef = nullptr;
+    double *a, *a0, *ab, *sn, *g, *gb;    // alpha, old alpha, boundary, snGrad, grad
+    double *phi, *nHatf, *aPhi, *aPhiUn, *phiBD, *phiCorr, *lambda;
+    double *psiMaxn, *psiMinn, *sumPhip, *mSumPhim, *lamM, *lamP, *acc;
+};
+
+} // namespace gsv
+
+struct gsVoFImpl : gsv::Impl {};
+
+namespace
+{
+
+//- alpha's boundary values, its gradient and the interface normal flux
+//  (alpha2 = 1 - alpha1 is implied; correctInterface)
+void gsVoFInterface(gsv::Impl& v)
+{
+    const DMesh& m = v.s->m;
+    using namespace gsv;
+    kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
+    kVGrad<<<blocks(m.nC), TPB>>>(m, v.a, v.ab, v.g);
+    kVGradB<<<blocks(m.nB), TPB>>>(m, v.g, v.sn, v.gb);
+    kVNHat<<<blocks(m.nF + m.nB), TPB>>>(m, v.g, v.gb, v.c.deltaN, v.nHatf);
+}
+
+//- MULES::limiter's iterations after the set-up; returns the iterations
+int gsVoFLimiter(gsv::Impl& v, const double rDeltaT)
+{
+    const DMesh& m = v.s->m;
+    using namespace gsv;
+    const int nFB = m.nF + m.nB;
+    kVFill<<<blocks(nFB), TPB>>>(nFB, 1.0, v.lambda);
+    int j = 0;
+    for (; j < v.c.nIter; j++)
+    {
+        if (j > 0)
+        {
+            kVLimCells<<<blocks(m.nC), TPB>>>
+            (
+                m, v.lambda, v.phiCorr, v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim,
+                v.lamM, v.lamP
+            );
+        }
+        if (v.c.tol > 0) GS_CUDA(cudaMemsetAsync(v.acc, 0, sizeof(double)));
+        kVLimFaces<<<blocks(nFB), TPB>>>
+        (
+            m, rDeltaT, v.c.tol, v.phiBD, v.phiCorr, v.lamM, v.lamP, v.lambda, v.acc
+        );
+        if (v.c.tol != 0)
+        {
+            double r = 0;
+            GS_CUDA(cudaMemcpy(&r, v.acc, sizeof(double), cudaMemcpyDeviceToHost));
+            if (r < v.c.tol) { j++; break; }
+        }
+    }
+    return j;
+}
+
+} // anonymous namespace
+
+extern "C"
+{
+
+gsVoF gsVoFCreate
+(
+    gsSolver sp, const gsVoFControls* c, const int* bType, const int* bFix,
+    const double* bRef, const double* dC, const double* alpha, const double* alphab,
+    const double* phi, const double* nHatf, const double* alphaPhi
+)
+{
+    gsVoFImpl* v = nullptr;
+    try
+    {
+        gsSolverImpl& s = *sp;
+        const DMesh& m = s.m;
+        v = new gsVoFImpl();
+        v->s = &s;
+        v->c = *c;
+        const size_t nC = m.nC, nB = m.nB, nF = m.nF, nFB = nF + nB;
+        auto alloc = [&s](const size_t n) { return s.track(dalloc<double>(n)); };
+        v->bType = s.track(dcopy(bType, nB));
+        v->bFix = s.track(dcopy(bFix, nB));
+        v->bRef = s.track(dcopy(bRef, nB));
+        v->dC = s.track(dcopy(dC, 3*nF));
+        v->a = s.track(dcopy(alpha, nC));
+        v->ab = s.track(dcopy(alphab, nB));
+        v->phi = s.track(dcopy(phi, nFB));
+        v->nHatf = s.track(dcopy(nHatf, nFB));
+        v->aPhi = s.track(dcopy(alphaPhi, nFB));
+        v->a0 = alloc(nC); v->sn = alloc(nB); v->g = alloc(3*nC); v->gb = alloc(3*nB);
+        v->aPhiUn = alloc(nFB); v->phiBD = alloc(nFB); v->phiCorr = alloc(nFB);
+        v->lambda = alloc(nFB);
+        v->psiMaxn = alloc(nC); v->psiMinn = alloc(nC); v->sumPhip = alloc(nC);
+        v->mSumPhim = alloc(nC); v->lamM = alloc(nC); v->lamP = alloc(nC);
+        v->acc = alloc(4);
+        s.sync();
+        return v;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        delete v;
+        return nullptr;
+    }
+}
+
+int gsVoFSetPhi(gsVoF v, const double* phi)
+{
+    try
+    {
+        const DMesh& m = v->s->m;
+        GS_CUDA(cudaMemcpy(v->phi, phi, (m.nF + m.nB)*sizeof(double), cudaMemcpyHostToDevice));
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
+{
+    try
+    {
+        gsv::Impl& v = *vp;
+        gsSolverImpl& s = *v.s;
+        const DMesh& m = s.m;
+        using namespace gsv;
+        const double rDeltaT = 1.0/dt;
+        const int nFB = m.nF + m.nB;
+        if (v.c.MULESCorr)
+        {
+            throw std::string("gsVoFAlphaStep: MULESCorr is not implemented yet");
+        }
+        GS_CUDA(cudaMemcpyAsync(v.a0, v.a, m.nC*sizeof(double), cudaMemcpyDeviceToDevice));
+        int iters = 0;
+        for (int aCorr = 0; aCorr < v.c.nAlphaCorr; aCorr++)
+        {
+            // the flux of the interfaceCompression vanLeer scheme, its upwind
+            // part phiBD and the correction phiCorr
+            kVBC<<<blocks(m.nB), TPB>>>(m, v.bType, v.bRef, v.phi + m.nF, v.a, v.ab, v.sn);
+            kVGrad<<<blocks(m.nC), TPB>>>(m, v.a, v.ab, v.g);
+            kVFlux<<<blocks(nFB), TPB>>>
+            (
+                m, v.dC, v.c.cAlpha, v.a, v.ab, v.g, v.phi, v.nHatf, v.aPhi,
+                v.phiBD, v.phiCorr, 1
+            );
+            // MULES::explicitSolve: limit, then the explicit update
+            kVLimInit<<<blocks(m.nC), TPB>>>
+            (
+                m, 1, rDeltaT, v.a, v.a0, v.ab, v.bFix, v.phiBD, v.phiCorr,
+                v.psiMaxn, v.psiMinn, v.sumPhip, v.mSumPhim, v.lamM, v.lamP
+            );
+            iters += gsVoFLimiter(v, rDeltaT);
+            kVLimApply<<<blocks(nFB), TPB>>>(nFB, 1, v.phiBD, v.lambda, v.phiCorr, v.aPhi);
+            kVExplicit<<<blocks(m.nC), TPB>>>(m, rDeltaT, v.aPhi, v.a0, v.a);
+            // correctBoundaryConditions, then correctInterface
+            gsVoFInterface(v);
+        }
+        if (rep)
+        {
+            double h[3] = {0, 1e300, -1e300};
+            GS_CUDA(cudaMemcpy(v.acc, h, 3*sizeof(double), cudaMemcpyHostToDevice));
+            kVStats<<<blocks(m.nC), TPB>>>(m, v.a, v.acc);
+            GS_CUDA(cudaMemcpy(h, v.acc, 3*sizeof(double), cudaMemcpyDeviceToHost));
+            rep->volume = h[0];
+            rep->alphaMin = h[1];
+            rep->alphaMax = h[2];
+            rep->limiterIters = iters;
+        }
+        s.sync();
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+int gsVoFGet(gsVoF v, double* alpha, double* alphab, double* alphaPhi, double* nHatf)
+{
+    try
+    {
+        const DMesh& m = v->s->m;
+        const size_t nFB = m.nF + m.nB;
+        v->s->sync();
+        GS_CUDA(cudaMemcpy(alpha, v->a, m.nC*sizeof(double), cudaMemcpyDeviceToHost));
+        GS_CUDA(cudaMemcpy(alphab, v->ab, m.nB*sizeof(double), cudaMemcpyDeviceToHost));
+        if (alphaPhi)
+        {
+            GS_CUDA(cudaMemcpy(alphaPhi, v->aPhi, nFB*sizeof(double), cudaMemcpyDeviceToHost));
+        }
+        if (nHatf)
+        {
+            GS_CUDA(cudaMemcpy(nHatf, v->nHatf, nFB*sizeof(double), cudaMemcpyDeviceToHost));
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+void gsVoFDestroy(gsVoF v)
+{
+    // the device arrays belong to the solver's allocation list
+    delete v;
+}
+
+} // extern "C"

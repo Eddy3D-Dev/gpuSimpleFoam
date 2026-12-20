@@ -582,6 +582,59 @@ GS_API int gsFluidGetTurbulence
     gsSolver s, double* alphat, double* alphatB, double* kB, double* epsB, double* nutB
 );
 
+/* ---------------------------------------------------- gpuVoFFoam: VoF */
+
+/* alpha's boundary conditions */
+enum
+{
+    GS_VOF_ZERO_GRADIENT = 0,
+    GS_VOF_INLET_OUTLET = 1,   /* inletValue in bRef */
+    GS_VOF_FIXED_VALUE = 2     /* the value in bRef */
+};
+
+typedef struct
+{
+    double cAlpha;        /* interfaceCompression coefficient */
+    double deltaN;        /* interfaceProperties: 1e-8/cbrt(average(V)) */
+    int nIter;            /* MULES limiter iterations */
+    double tol;           /* MULES tolerance (0: all nIter) */
+    int nAlphaCorr;       /* alpha correctors */
+    int MULESCorr;        /* semi-implicit MULES (not yet) */
+} gsVoFControls;
+
+typedef struct
+{
+    double volume;        /* sum(alpha V) */
+    double alphaMin, alphaMax;
+    int limiterIters;     /* summed over the correctors */
+} gsVoFReport;
+
+typedef struct gsVoFImpl* gsVoF;
+
+/* The phase fraction on solver s's mesh. Per boundary face: bType, bFix
+   (1 where alpha's patch fixesValue()), bRef; dC = C_N - C_P per internal
+   face (3 each); alpha (nCells), alphab (nBoundaryFaces); phi, nHatf and
+   alphaPhi on nInternalFaces + nBoundaryFaces. NULL on failure. */
+GS_API gsVoF gsVoFCreate
+(
+    gsSolver s, const gsVoFControls* c, const int* bType, const int* bFix,
+    const double* bRef, const double* dC, const double* alpha, const double* alphab,
+    const double* phi, const double* nHatf, const double* alphaPhi
+);
+
+/* A new volumetric flux phi (nInternalFaces + nBoundaryFaces) */
+GS_API int gsVoFSetPhi(gsVoF v, const double* phi);
+
+/* twoPhaseSolver::alphaSolve for one Euler time step of length dt:
+   explicit MULES, nAlphaCorr correctors, each followed by the interface's
+   nHatf */
+GS_API int gsVoFAlphaStep(gsVoF v, double dt, gsVoFReport* report);
+
+/* alpha, its boundary values, alphaPhi and nHatf (either may be NULL) */
+GS_API int gsVoFGet(gsVoF v, double* alpha, double* alphab, double* alphaPhi, double* nHatf);
+
+GS_API void gsVoFDestroy(gsVoF v);
+
 #ifdef __cplusplus
 }
 #endif
