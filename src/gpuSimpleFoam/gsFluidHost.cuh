@@ -51,6 +51,10 @@ struct State
     // where it is taken again (they differ in a run's first step only)
     double *rho00 = nullptr, *U00, *phi00, *h00, *K00, *k00, *eps00;
     DdtCoeffs dcA = DdtCoeffs{1, 1, 0}, dcB = DdtCoeffs{1, 1, 0};
+    // transient enthalpy: dpdt = fvc::ddt(p), and p's old levels, which
+    // OpenFOAM makes when that ddt is first taken (pOldMade)
+    double *dpdt = nullptr, *pOld = nullptr, *pOld2 = nullptr;
+    bool pOldMade = false;
     double totalV = 0;            // the domain's volume
     // RAS: the thermo's nu = mu/rho, alphat, alphaEff = kappa/Cp + alphat
     double *nu = nullptr, *nub, *alphat, *alphatb, *aEff, *aEffb;
@@ -68,7 +72,7 @@ struct State
     gss::State* sp = nullptr;
     int upwindK = 0, upwindWork = 0;
     int rm[3] = {0, 0, 0};
-    ~State() { delete sp; }
+    ~State() { if (sp) delete sp->gas; delete sp; }
 };
 
 } // namespace gsf
@@ -332,6 +336,15 @@ int gsFluidInit
             f->rho0 = alloc(nC); f->U0 = alloc(3*nC); f->phi0 = alloc(nF + 1);
             f->h0 = alloc(nC); f->K0 = alloc(nC); f->k0 = alloc(nC); f->eps0 = alloc(nC);
             f->ddtRho = alloc(nC);
+            if (c->dpdt)
+            {
+                if (c->internalE)
+                {
+                    throw std::string("gsFluidInit: dpdt is the enthalpy equation's");
+                }
+                f->dpdt = alloc(nC); f->pOld = alloc(nC);
+                if (c->backward) f->pOld2 = alloc(nC);
+            }
             if (c->backward)
             {
                 f->rho00 = alloc(nC); f->U00 = alloc(3*nC); f->phi00 = alloc(nF + 1);
@@ -462,6 +475,12 @@ int gsFluidAdvance
             {
                 gsSpeciesOldTime(s, f, bdf);
             }
+            if (f.dpdt && f.pOldMade)
+            {
+                // storeOldTimes for p, once its ddt has been taken
+                if (bdf) GS_CUDA(cudaMemcpyAsync(f.pOld2, f.pOld, dC, cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemcpyAsync(f.pOld, f.pA, dC, cudaMemcpyDeviceToDevice));
+            }
             if (bdf && !f.stepped)
             {
                 GS_CUDA(cudaMemcpyAsync(f.rho00, f.rho0, dC, cudaMemcpyDeviceToDevice));
@@ -556,7 +575,7 @@ int gsFluidAdvance
             (
                 m, rDeltaT, f.rho, f.rho0, f.h0, f.K, f.K0, f.c.internalE,
                 s.phi, s.phiB, f.pA, f.pAb, f.rhob, f.hDiag, f.hRowSum, f.hRhs,
-                f.dcA, f.rho00, f.h00, f.K00, f.upwindWork
+                f.dcA, f.rho00, f.h00, f.K00, f.upwindWork, tr ? f.dpdt : nullptr
             );
         }
         gsFluidSolveH(s, f, frep->hInitial, frep->hFinal, frep->hIters);
@@ -741,6 +760,28 @@ int gsFluidAdvance
         {
             GS_CUDA(cudaMemcpyAsync(f.rho, f.rhoT, size_t(m.nC)*sizeof(double), cudaMemcpyDeviceToDevice));
             GS_CUDA(cudaMemcpyAsync(f.rhob, f.rhoTb, size_t(m.nB)*sizeof(double), cudaMemcpyDeviceToDevice));
+        }
+        if (tr && f.dpdt)
+        {
+            // dpdt = fvc::ddt(p). This is the only ddt taken of p, so p's
+            // old levels are made here, the first time, as copies of the p
+            // just corrected: dpdt is zero after a run's first corrector,
+            // and backward has both levels (its full coefficients) from the
+            // second on.
+            if (!f.pOldMade)
+            {
+                GS_CUDA(cudaMemcpyAsync(f.pOld, f.pA, dC, cudaMemcpyDeviceToDevice));
+                if (bdf) GS_CUDA(cudaMemcpyAsync(f.pOld2, f.pA, dC, cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemsetAsync(f.dpdt, 0, dC));
+                f.pOldMade = true;
+            }
+            else
+            {
+                kFluidDpdt<<<blocks(m.nC), TPB>>>
+                (
+                    m.nC, rDeltaT, bdf ? f.dcB : DdtCoeffs{1, 1, 0}, f.pA, f.pOld, f.pOld2, f.dpdt
+                );
+            }
         }
         } // pressure correctors
         s.sync();
