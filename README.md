@@ -28,7 +28,8 @@ cases.
 | | Supported |
 | --- | --- |
 | Solver | steady (`ddt steadyState`), incompressible, SIMPLE: `foamRun -solver incompressibleFluid`; or coupled p-U with a `COUPLED` dictionary ([below](#coupled-p-u-on-the-gpu-experimental)); or a `foamMultiRun` conjugate case, unchanged ([below](#foammultirun-cases-unchanged)) |
-| Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
+| Run | serial, one GPU, double precision. No `-parallel` |
+| SIMPLEC | `SIMPLE { consistent yes; }`, as `foamRun` ([below](#simplec-consistent-yes)), with `snGrad(p)` `corrected`, `uncorrected` or `limited [corrected] <coefficient>`. Steady segregated runs only: gpuPimpleFoam refuses `PIMPLE consistent yes`, and coupled mode does not read it |
 | Viscosity | `viscosityModel constant`; in a `foamMultiRun` fluid, `transport const` with `equationOfState rhoConst` |
 | Turbulence | `laminar` (`Stokes`); RAS `kEpsilon`, `realizableKE` or `kOmegaSST` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs` / `kOmegaSSTCoeffs`, `F3` included; `kMin`, `nutMaxCoeff`) |
 | Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`, `empty` (2-D cases), translational `cyclic` (in the fluid); `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not rotational `cyclic`, `wedge`, `cyclicAMI` or `processor` |
@@ -1410,8 +1411,9 @@ Most of an iteration is the pressure solve (about 0.006 s); momentum and turbule
 ### Benchmark harness
 
 `tests/bench/bench.py` times the GPU solvers against `foamRun` on refined
-tutorial meshes: `pitzDailySteady` (gpuSimpleFoam; plain SIMPLE for both, as
-gpuSimpleFoam has no SIMPLEC yet), `hotRoomBoussinesq` (gpuFluidFoam) and
+tutorial meshes: `pitzDailySteady` (gpuSimpleFoam; plain SIMPLE with p 0.3,
+U 0.7 for both, the set-up from before gpuSimpleFoam had SIMPLEC),
+`hotRoomBoussinesq` (gpuFluidFoam) and
 `damBreakLaminar` (gpuVoFFoam). Each tutorial's blocks are refined k times in
 each meshed direction, transient cases keep their Courant number (dt / k),
 and each run takes a fixed number of steps on the GPU and with `foamRun` on 1
@@ -1431,6 +1433,53 @@ The GPU path is checked against `foamRun` with every linear system solved tightl
 | Laminar duct-type cases, 32k cells | U to 1.5e-10 relative, same iteration count |
 | Laminar wind case with symmetry, `inletOutlet`, `cellLimited` gradients and porosity | U to 2e-10, p to 4e-11 |
 | RANS kEpsilon porous wind case, 3 iterations from a developed state | U, p, k, epsilon and nut all to 2e-10 |
+| `incompressibleFluid/pitzDailySteady` with SIMPLEC, 20 iterations from a developed state ([below](#simplec-consistent-yes)) | U 2.0e-12, p 3.1e-12, phi 8.2e-13, k 2.6e-11, epsilon 1.2e-11, nut 1.6e-10 |
+
+### SIMPLEC (`consistent yes`)
+
+With `SIMPLE { consistent yes; }` the pressure corrector is OpenFOAM 14's
+`incompressibleFluid::correctPressure`, line by line:
+
+- `rAtU = 1/max(1/rAU - H1, 0.1/rAU)`. `H1` is `fvMatrix::H1`: minus the sum of the row's
+  off-diagonal coefficients over the cell volume, zero-gradient on boundaries as `rAU` is. U's
+  relaxation is in the matrix before `A` is taken, so it enters through `rAU` only.
+- `phiHbyA += interpolate(rAtU - rAU)*snGrad(p)*magSf`, after the flux of `HbyA` is taken, with
+  `snGradSchemes`' `snGrad(p)` and the p from before the solve; on a boundary face `snGrad(p)` is
+  the patch's own (zero unless p is fixed there).
+- `HbyA -= (rAU - rAtU)*grad(p)`, then `rAtU` in the Laplacian and in `U = HbyA - rAtU*grad(p)`.
+- p is relaxed only if `relaxationFactors` names it, as `p.relax()` does in `foamRun`; the
+  tutorial names none.
+
+Checked on `incompressibleFluid/pitzDailySteady` (12,225 cells, kEpsilon, `linearUpwind`, U
+relaxation 0.9) restarted from `foamRun`'s iteration 200, with every tolerance 1e-13 and
+`relTol 0` in both. Largest difference from `foamRun` over the range of the field:
+
+| Run | Iterations | U | p | phi | k | epsilon | nut |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| as shipped (`snGrad(p)` `corrected`) | 5 | 4.0e-13 | 1.9e-12 | 2.9e-13 | 4.8e-13 | 3.2e-13 | 1.5e-11 |
+| the same | 20 | 2.0e-12 | 3.1e-12 | 8.2e-13 | 2.6e-11 | 1.2e-11 | 1.6e-10 |
+| `snGrad(p)` `uncorrected` | 5 | 4.1e-13 | 1.8e-12 | 3.0e-13 | 1.2e-11 | 5.6e-13 | 4.2e-11 |
+| `snGrad(p)` `limited 0.5` | 5 | 4.0e-13 | 1.9e-12 | 2.9e-13 | 4.8e-13 | 3.0e-13 | 1.5e-11 |
+| p relaxation 0.7, `nNonOrthogonalCorrectors 2` | 5 | 3.8e-13 | 2.1e-12 | 2.8e-13 | 4.8e-13 | 3.5e-13 | 1.5e-11 |
+| control: GPU with U relaxation 0.89 for 0.9 | 5 | 2.4e-3 | 3.6e-3 | 1.4e-3 | 1.4e-3 | 5.1e-4 | 5.1e-3 |
+| control: `foamRun` with `snGrad(p)` `uncorrected`, against `foamRun` as shipped | 5 | 1.0e-2 | 4.2e-3 | 1.7e-3 | 2.5e-3 | 1.4e-3 | 2.9e-3 |
+
+The initial residuals of the first of those iterations, `foamRun` then the GPU: Ux
+0.001586447484594185 and 0.00158644748459417, Uy 0.0133768209948694 and 0.01337682099486941,
+p 0.01074624206787638 and 0.01074624206788848. From the tutorial's own start, U, p and phi
+agree to 1.7e-13 after the first iteration; k, epsilon and nut do not on this tutorial's cold
+start, with or without `consistent` (k 0.5 of its range after one iteration), so the checks
+above start from a developed state.
+
+The tutorial as shipped (`residualControl` p 1e-2, U 1e-3, the case's `relTol 0.1`) converges
+in 285 iterations and 6.2 s with `foamRun` on one core of an i9-13900, and in 329 iterations and
+2.6 s with gpuSimpleFoam on an RTX 4000 Ada (wall time of the whole run, start-up and writing
+included). The two stop on different iterations with different linear solvers, and the fields
+they stop at differ by 5e-3 (U) to 4e-2 (nut) of their range.
+
+With `consistent no` the fields are byte-identical to the build before SIMPLEC: this tutorial
+with p 0.3 and U 0.7 to convergence (867 iterations), and as shipped otherwise for 15
+iterations.
 
 ## License
 

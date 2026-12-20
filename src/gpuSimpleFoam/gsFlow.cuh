@@ -882,6 +882,88 @@ __global__ void kPBFaces
     }
 }
 
+//- SIMPLEC (SIMPLE consistent yes), OpenFOAM 14 correctPressure.C:
+//      rAtU = 1.0/max(1.0/rAU - UEqn.H1(), 0.1/rAU)
+//  fvMatrix::H1 is lduMatrix::H1 over V: minus the sum of the row's
+//  off-diagonal coefficients (the owner's upper, the neighbour's lower), of
+//  the matrix as assembled, so relaxation enters through rAU only.  Boundary
+//  coefficients enter for coupled patches alone; a translational cyclic's
+//  faces are internal faces here, so they are in the sum.  H1 is
+//  extrapolatedCalculated, as A is: on a boundary face rAtU is the cell's.
+__global__ void kRAtU(const DMesh m, const UCoeffs u, double* rAtU)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double rAU = u.rAU[c];
+    const double H1 = -offSum(m, u.upper, u.lower, c)/m.V[c];
+    rAtU[c] = 1.0/fmax(1.0/rAU - H1, 0.1/rAU);
+}
+
+//- phiHbyA += interpolate(rAtU - rAU)*snGrad(p)*|Sf| on internal faces, with
+//  snGradSchemes' snGrad(p): nonOrthDeltaCoeffs (pN - pO), plus the
+//  correction nonOrthCorrectionVectors & interpolate(grad(p)) (corrected),
+//  scaled by limitedSnGrad's limiter (limited)
+__global__ void kConsistentFaces
+(
+    const DMesh m, const gsControls ctl, const double* rAU, const double* rAtU,
+    const double* gp, const double* p, double* phiHbyA
+)
+{
+    const int f = blockIdx.x*blockDim.x + threadIdx.x;
+    if (f >= m.nF) return;
+    const int o = m.own[f], n = m.nei[f];
+    const double wf = m.w[f];
+    double sn = m.nodc[f]*(p[n] - p[o]);
+    if (ctl.snGradPCorrected)
+    {
+        double s = 0;
+        for (int j = 0; j < 3; j++)
+        {
+            s += m.corr[3*f+j]*(wf*gp[3*o+j] + (1.0 - wf)*gp[3*n+j]);
+        }
+        if (ctl.snGradPCorrected == 2)
+        {
+            const double lim = fmin
+            (
+                ctl.snGradPLimit*fabs(sn)
+               /((1.0 - ctl.snGradPLimit)*fabs(s) + 2.220446049250313e-16),
+                1.0
+            );
+            s *= lim;
+        }
+        sn += s;
+    }
+    const double d = wf*(rAtU[o] - rAU[o]) + (1.0 - wf)*(rAtU[n] - rAU[n]);
+    phiHbyA[f] += d*sn*m.magSf[f];
+}
+
+//- The same on boundary faces: rAtU - rAU is the cell's, snGrad(p) the
+//  patch field's own (deltaCoeffs (p_b - p_c) on a fixed value, zero on
+//  zero-gradient and symmetry faces); the correction vectors are zero there
+__global__ void kConsistentBFaces
+(
+    const DMesh m, const double* rAU, const double* rAtU, const double* p,
+    const double* pb, double* phiHbyAB
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB || m.bPType[b] != GS_FIXED_VALUE) return;
+    const int c = m.bCell[b];
+    phiHbyAB[b] += (rAtU[c] - rAU[c])*(m.bDelta[b]*(pb[b] - p[c]))*m.bMagSf[b];
+}
+
+//- HbyA -= (rAU - rAtU)*grad(p)
+__global__ void kConsistentHbyA
+(
+    const int n, const double* rAU, const double* rAtU, const double* gp, double* HbyA
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    const double d = rAU[c] - rAtU[c];
+    for (int k = 0; k < 3; k++) HbyA[3*c+k] -= d*gp[3*c+k];
+}
+
 //- Non-orthogonal correction flux of the pressure Laplacian on internal faces
 __global__ void kPCorr
 (

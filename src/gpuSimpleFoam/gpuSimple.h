@@ -196,6 +196,13 @@ typedef struct
     double alphaK, alphaEps;
     double kTolerance, kRelTol, epsTolerance, epsRelTol;
     int kMaxIter, epsMaxIter;
+
+    /* SIMPLEC (SIMPLE consistent yes), gsIterate only */
+    int consistent;               /* 1: rAtU = 1/max(1/rAU - H1, 0.1/rAU) in
+                                     the pressure corrector */
+    int snGradPCorrected;         /* snGrad(p) of the consistent flux:
+                                     0 uncorrected, 1 corrected, 2 limited */
+    double snGradPLimit;          /* limited coefficient (0..1) */
 } gsControls;
 
 typedef struct

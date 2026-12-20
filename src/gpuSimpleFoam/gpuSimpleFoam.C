@@ -1230,9 +1230,72 @@ void solveRegion
             }
         }
     }
-    if (!coupledMode && simple.lookupOrDefault<Switch>("consistent", false))
+    if (!coupledMode && !transient && simple.lookupOrDefault<Switch>("consistent", false))
     {
-        refuse("SIMPLE consistent yes (SIMPLEC)");
+        // SIMPLEC, as OpenFOAM 14's incompressibleFluid::correctPressure:
+        // rAtU = 1/max(1/rAU - H1, 0.1/rAU) in the Laplacian and U's
+        // correction, phiHbyA += interpolate(rAtU - rAU)*snGrad(p)*magSf
+        ctl.consistent = 1;
+
+        // The Laplacian of p is then looked up under rAtU's name (or
+        // OpenFOAM's filtered form of it), else the default
+        const dictionary& ld = schemes.subDict("laplacianSchemes");
+        word key("default");
+        for
+        (
+            const char* k :
+            {
+                "laplacian((1|max(((1|(1|A(U)))-H(1)),(0.1|(1|A(U))))),p)",
+                "laplacian((1|max(((1|(1|A(U)))-H(1)),(0|(1|A(U))))),p)"
+            }
+        )
+        {
+            if (ld.found(k))
+            {
+                key = k;
+                break;
+            }
+        }
+        if (entryText(ld, key) != entryText(ld, "laplacian(nuEff,U)"))
+        {
+            refuse
+            (
+                "different Laplacian schemes for U and p (with consistent yes p's is "
+              + (key == "default" ? string("the default") : string(key)) + ")"
+            );
+        }
+
+        // fvc::snGrad(p) of the consistent flux
+        const string sn = entryText(schemes.subDict("snGradSchemes"), "snGrad(p)");
+        if (sn == "corrected") ctl.snGradPCorrected = 1;
+        else if (sn == "uncorrected") ctl.snGradPCorrected = 0;
+        else
+        {
+            IStringStream is(sn);
+            const word limited(is);
+            if (limited != "limited")
+            {
+                refuse("snGrad scheme '" + sn + "' for snGrad(p) (consistent yes)");
+            }
+            token tk(is);
+            if (tk.isWord() && tk.wordToken() == "corrected")
+            {
+                is >> ctl.snGradPLimit;
+            }
+            else if (tk.isNumber())
+            {
+                ctl.snGradPLimit = tk.number();
+            }
+            else
+            {
+                refuse("snGrad scheme '" + sn + "' (limited [corrected] <coefficient>)");
+            }
+            if (ctl.snGradPLimit < 0 || ctl.snGradPLimit > 1)
+            {
+                refuse("the snGrad(p) limiter coefficient (0..1)");
+            }
+            ctl.snGradPCorrected = 2;
+        }
     }
     if (!coupledMode && !transient)
     {
@@ -2133,6 +2196,7 @@ void solveRegion
         << ", Laplacian "
         << (ctl.laplacianCorrected == 2 ? "limited" : ctl.laplacianCorrected ? "corrected" : "uncorrected")
         << ", relaxation U " << ctl.alphaU << " p " << ctl.alphaP
+        << (ctl.consistent ? ", SIMPLEC (consistent)" : "")
         << ", pRefCell " << ctl.pRefCell
         << (ctl.turbulence
               ? (ctl.realizable ? ", RAS realizableKE with wall functions"
