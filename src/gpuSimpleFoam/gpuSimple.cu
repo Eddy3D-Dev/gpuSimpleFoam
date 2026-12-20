@@ -42,6 +42,8 @@
 #include "gsKEpsilon.cuh"
 #include "gsKOmegaSST.cuh"
 #include "gsFluid.cuh"
+#include "gsSpecies.cuh"
+#include "gsGas.cuh"
 #include "gsFluidTurb.cuh"
 
 
@@ -73,6 +75,11 @@ struct gsSolverImpl
     double *pDiag, *pDiagFull, *pB;
     //- SIMPLEC's rAtU (ctl.consistent; else null)
     double *rAtU = nullptr;
+    //- gpuAdjointFoam (gsAdjointCreate): fvm::Sp(spU, U) in gsIterate's
+    //  momentum matrix (null: none), and the turbulence correction left to
+    //  gsAdjointStep, which makes it after the adjoint pass
+    double *spU = nullptr;
+    bool deferTurbulence = false;
     // CSR for AmgX
     int nnz;
     int *rowPtr, *colIdx, *diagPos, *upPos, *loPos;
@@ -86,9 +93,12 @@ struct gsSolverImpl
     double *tCmu, *tC1, *tMagS;   // realizableKE
     double *sGbyNu = nullptr, *sS2 = nullptr, *sF1 = nullptr, *sF23 = nullptr;
     double *sCD = nullptr, *sGk3 = nullptr, *sGw3 = nullptr, *sF1B = nullptr;   // kOmegaSST
+    double *sF23B = nullptr;
     SCoeffs sc;
     std::vector<double> accSHost;
     int prevSIters[4] = {1, 1, 1, 1};
+    bool sKrylov[4] = {false, false, false, false};   // BiCGStab from now on
+    bool sUsed[4] = {false, false, false, false};     // ... in the last solve
 
     //- gsAmg (pGpuAmg): the hierarchy is built once and its values
     //  refreshed for every solve
@@ -189,6 +199,174 @@ struct gsSolverImpl
         return r/(nf + 1e-20);
     }
 
+    //- BiCGStab (diagonal right preconditioner) on the assembled scalar
+    //  system (offC, tDiag, tB) from x, to target in OpenFOAM's normalised
+    //  residual with the normalisation nf0 of the start; restarted from the
+    //  true residual.  False if it broke down or ended above the starting
+    //  residual num0.
+    bool krylovS
+    (
+        double* x, const double target, const double num0, const double nf0,
+        const int maxIter, double& rFinal, int& iters
+    )
+    {
+        const int n = m.nC;
+        const int g = blocks(n);
+        double *r = xRing[0], *rh = r + n, *p = r + 2*size_t(n);
+        double *v = xRing[1], *sv = v + n, *t = v + 2*size_t(n);
+        double *ph = xRing[2], *sh = ph + n;
+        double h[2] = {0, 0};
+        const auto zero = [&]
+        {
+            GS_CUDA(cudaMemsetAsync(accS, 0, 2*sizeof(double)));
+        };
+        const auto read = [&]
+        {
+            GS_CUDA(cudaMemcpy(h, accS, 2*sizeof(double), cudaMemcpyDeviceToHost));
+            return std::isfinite(h[0]) && std::isfinite(h[1]);
+        };
+        int it = 0;
+        double l1 = 0;
+        for (int restart = 0; ; restart++)
+        {
+            zero();
+            kKInit<<<g, TPB>>>(m, offC, tDiag, x, tB, r, rh, p, v, accS);
+            if (!read()) return false;
+            l1 = h[0];
+            if (l1 <= target*(nf0 + 1e-20) || it >= maxIter || restart == 8) break;
+            double rho = 1, alpha = 1, omega = 1;
+            bool first = true;
+            while (it < maxIter)
+            {
+                zero();
+                kKDot<<<g, TPB>>>(n, rh, r, accS);
+                if (!read()) return false;
+                const double rhoN = h[0];
+                if (rhoN == 0) break;
+                const double beta = first ? 0.0 : (rhoN/rho)*(alpha/omega);
+                if (!std::isfinite(beta)) break;
+                kKP<<<g, TPB>>>(n, r, v, beta, omega, p);
+                kKMul<<<g, TPB>>>(m, offC, tDiag, p, ph, v);
+                zero();
+                kKDot<<<g, TPB>>>(n, rh, v, accS);
+                if (!read()) return false;
+                if (h[0] == 0) break;
+                alpha = rhoN/h[0];
+                kKAxpy<<<g, TPB>>>(n, r, -alpha, v, sv);
+                kKMul<<<g, TPB>>>(m, offC, tDiag, sv, sh, t);
+                zero();
+                kKDot<<<g, TPB>>>(n, sv, t, accS);
+                if (!read()) return false;
+                omega = h[1] > 0 ? h[0]/h[1] : 0.0;
+                zero();
+                kKX<<<g, TPB>>>(n, alpha, ph, omega, sh, sv, t, x, r, accS);
+                if (!read()) return false;
+                rho = rhoN;
+                first = false;
+                it++;
+                if (h[0] <= target*(nf0 + 1e-20) || omega == 0) break;
+            }
+        }
+        rFinal = l1/(nf0 + 1e-20);
+        iters = it;
+        return rFinal <= target || l1 <= num0;
+    }
+
+    //- Solve the assembled scalar system (kSFix) for x to max(tol, relTol
+    //  r0): Jacobi sweeps to OpenFOAM's criterion, in batches (as for U).
+    //  Where they diverge (a matrix that is not diagonally dominant, such as
+    //  unbounded limitedLinear convection at a Courant number above 1, on
+    //  which foamRun's Gauss-Seidel still converges), BiCGStab from the same
+    //  start, and for that equation from then on.
+    void sweepS
+    (
+        const int mode, double* x, const double tol, const double relTol,
+        const int maxIter, double& rInit, double& rFinal, int& iters
+    )
+    {
+        const int R = maxBatch + 1;
+        GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double)));
+        kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], accS);
+        const int maxSweep = std::min(std::max(maxIter, 0), int(accSHost.size()/3) - 3);
+        int launched = 0, accepted = -1;
+        double r0 = 0, target = 0, num0 = 0, nf0 = 0;
+        bool krylov = false;
+        const int predicted = sKrylov[mode] ? 1 : 1 + prevSIters[mode];
+        while (accepted < 0 && !krylov)
+        {
+            int nb = predicted > launched ? predicted - launched : 2;
+            nb = std::min(std::min(nb, maxBatch), maxSweep + 1 - launched);
+            for (int i = launched; i < launched + nb; i++)
+            {
+                kJacobiRes1<<<blocks(m.nC), TPB>>>
+                (
+                    m, offC, tDiag, tRowSum, xRing[i % R], xRing[(i + 1) % R],
+                    tB, accS, i
+                );
+            }
+            GS_CUDA(cudaMemcpy
+            (
+                accSHost.data() + 3*launched, accS + 3*launched,
+                3*nb*sizeof(double), cudaMemcpyDeviceToHost
+            ));
+            for (int j = launched; j < launched + nb && accepted < 0 && !krylov; j++)
+            {
+                const double num = accSHost[3*j], den = accSHost[3*j + 1];
+                const bool finite = std::isfinite(num) && std::isfinite(den);
+                const double rj = finite ? num/(den + 1e-20) : 0.0;
+                if (j == 0)
+                {
+                    if (!finite)
+                    {
+                        throw std::string("the ") + sName(mode)
+                          + " equation has a non-finite residual before its solve";
+                    }
+                    r0 = rj;
+                    target = std::max(tol, relTol*r0);
+                    num0 = num;
+                    nf0 = den;
+                }
+                if (finite && (rj <= target || (j == maxSweep && num <= num0)))
+                {
+                    accepted = j;
+                    rFinal = rj;
+                    kCopy<<<blocks(m.nC), TPB>>>(m.nC, xRing[j % R], x);
+                }
+                else if (!finite || j == maxSweep || num > 1e3*num0 || sKrylov[mode])
+                {
+                    // the sweeps diverge: x is still the start value
+                    krylov = true;
+                }
+            }
+            launched += nb;
+        }
+        rInit = r0;
+        sUsed[mode] = krylov;
+        if (krylov)
+        {
+            sKrylov[mode] = true;
+            if (!krylovS(x, target, num0, nf0, maxSweep, rFinal, iters))
+            {
+                throw std::string("the ") + sName(mode)
+                  + " equation's solve diverged: its matrix is not diagonally"
+                    " dominant, and neither the Jacobi sweeps nor BiCGStab"
+                    " converged on it (unbounded central convection at a large"
+                    " Courant number does this; a bounded or upwind"
+                    " div(phi," + sName(mode) + "), or a smaller time step, avoids it)";
+            }
+        }
+        else
+        {
+            iters = accepted;
+            prevSIters[mode] = accepted;
+        }
+    }
+
+    const char* sName(const int mode) const
+    {
+        return mode == 1 || mode == 3 ? "k" : mode == 2 ? "omega" : "epsilon";
+    }
+
     //- Assemble, relax and solve the k (mode 1) or epsilon (mode 0)
     //  equation; x and xb are updated (boundaries evaluated)
     void solveTurbulence
@@ -213,7 +391,16 @@ struct gsSolverImpl
             kGamma<<<blocks(m.nC), TPB>>>(m.nC, tnut, sigma, ctl.nu, tGam);
             kGamma<<<blocks(m.nB), TPB>>>(m.nB, tnutb, sigma, ctl.nu, tGamB);
         }
-        kGradSca<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
+        if (ctl.turbConvection)
+        {
+            kGradSca<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
+        }
+        else
+        {
+            // limitedLinear reads the sign of this gradient where the field
+            // is uniform: foamRun's round-off, bit for bit
+            kGradScaExact<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
+        }
         if (gradLimit > 0)
         {
             kLimitGradSca<<<blocks(m.nC), TPB>>>(m, gradLimit, x, xb, tgS);
@@ -229,51 +416,7 @@ struct gsSolverImpl
         );
         kSFix<<<blocks(m.nC), TPB>>>(m, sc, fix, x, offC, tDiag, tRowSum, tB);
 
-        // Jacobi sweeps to OpenFOAM's criterion, in batches (as for U)
-        const int R = maxBatch + 1;
-        GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double)));
-        kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], accS);
-        const int maxSweep = std::min(std::max(maxIter, 0), int(accSHost.size()/3) - 3);
-        int launched = 0, accepted = -1;
-        double r0 = 0, target = 0;
-        const int predicted = 1 + prevSIters[mode];
-        while (accepted < 0)
-        {
-            int nb = predicted > launched ? predicted - launched : 2;
-            nb = std::min(std::min(nb, maxBatch), maxSweep + 1 - launched);
-            for (int i = launched; i < launched + nb; i++)
-            {
-                kJacobiRes1<<<blocks(m.nC), TPB>>>
-                (
-                    m, offC, tDiag, tRowSum, xRing[i % R], xRing[(i + 1) % R],
-                    tB, accS, i
-                );
-            }
-            GS_CUDA(cudaMemcpy
-            (
-                accSHost.data() + 3*launched, accS + 3*launched,
-                3*nb*sizeof(double), cudaMemcpyDeviceToHost
-            ));
-            for (int j = launched; j < launched + nb && accepted < 0; j++)
-            {
-                const double rj = accSHost[3*j]/(accSHost[3*j + 1] + 1e-20);
-                if (j == 0)
-                {
-                    r0 = rj;
-                    target = std::max(tol, relTol*r0);
-                }
-                if (rj <= target || j == maxSweep)
-                {
-                    accepted = j;
-                    rFinal = rj;
-                    kCopy<<<blocks(m.nC), TPB>>>(m.nC, xRing[j % R], x);
-                }
-            }
-            launched += nb;
-        }
-        rInit = r0;
-        iters = accepted;
-        prevSIters[mode] = accepted;
+        sweepS(mode, x, tol, relTol, maxIter, rInit, rFinal, iters);
         kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, x, xb, 0);
     }
 
@@ -304,6 +447,7 @@ struct gsSolverImpl
         }
         kSSTBlend<<<blocks(m.nC), TPB>>>(m.nC, ctl, m.yCell, tk, teps, sGk3, sGw3, sCD, sF1, sF23);
         kSSTF1B<<<blocks(m.nB), TPB>>>(m, ctl, tk, tkb, teps, tepsb, sGk3, sGw3, sF1B);
+        kSSTF23B<<<blocks(m.nB), TPB>>>(m, ctl, tkb, tepsb, sF23B);
 
         solveTurbulence
         (
@@ -329,9 +473,12 @@ struct gsSolverImpl
         kBoundEps<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps);
         kBoundEpsB<<<blocks(m.nB), TPB>>>(m, ctl, phiB, tkb, tepsb);
 
+        rep->epsSolver = sUsed[2];
+        rep->kSolver = sUsed[3];
+
         // correctNut(S2, F23)
         kNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps, tCmu, tnut, u.nuC, sF23, sS2);
-        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, G);
+        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, G, sF23B);
     }
 
     //- kEpsilon::correct(), after the pressure-velocity corrector
@@ -375,6 +522,8 @@ struct gsSolverImpl
             ctl.kRelTol, ctl.kMaxIter,
             rep->kInitial, rep->kFinal, rep->kIters
         );
+        rep->epsSolver = sUsed[0];
+        rep->kSolver = sUsed[1];
         kBoundMin<<<blocks(m.nC), TPB>>>(m, ctl.kMin, tk, tkb, tTmp);
         kCopy<<<blocks(m.nC), TPB>>>(m.nC, tTmp, tk);
         kEvalS<<<blocks(m.nB), TPB>>>(m, m.bKType, m.bKRef, phiB, tk, tkb, 2);
@@ -387,7 +536,7 @@ struct gsSolverImpl
             kRealizable<<<blocks(m.nC), TPB>>>(m, ctl, G, tk, teps, tCmu, tC1, tMagS);
         }
         kNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps, tCmu, tnut, u.nuC, nullptr, nullptr);
-        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, nullptr);
+        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, nullptr, nullptr);
     }
 };
 
@@ -411,6 +560,7 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
     m.corr = s.track(dcopy(h.nonOrthCorrectionVectors, 3*size_t(m.nF)));
     m.dO = s.track(dcopy(h.dOwner, 3*size_t(m.nF)));
     m.dN = s.track(dcopy(h.dNeighbour, 3*size_t(m.nF)));
+    m.dC = s.track(dcopy(h.dCell, 3*size_t(m.nF)));
     m.V = s.track(dcopy(h.V, m.nC));
     m.bCell = s.track(dcopy(h.bCell, m.nB));
     m.bSf = s.track(dcopy(h.bSf, 3*size_t(m.nB)));
@@ -418,6 +568,7 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
     m.bDelta = s.track(dcopy(h.bDeltaCoeffs, m.nB));
     m.bUType = s.track(dcopy(h.bUType, m.nB));
     m.bPType = s.track(dcopy(h.bPType, m.nB));
+    m.bUSlip = h.bUSlip ? s.track(dcopy(h.bUSlip, m.nB)) : nullptr;
     m.bD = s.track(dcopy(h.bD, 3*size_t(m.nB)));
     m.bURef = s.track(dcopy(h.bURef, 3*size_t(m.nB)));
     m.porCell = h.porCell ? s.track(dcopy(h.porCell, m.nC)) : nullptr;
@@ -1406,6 +1557,7 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
                 s->sGk3 = s->track(dalloc<double>(3*nC));
                 s->sGw3 = s->track(dalloc<double>(3*nC));
                 s->sF1B = s->track(dalloc<double>(nB));
+                s->sF23B = s->track(dalloc<double>(nB));
             }
             s->tgS = s->track(dalloc<double>(3*nC));
             s->tGam = s->track(dalloc<double>(nC));
@@ -1516,6 +1668,18 @@ static void gsMomentumSolve(gsSolverImpl& s, gsReport* rep, const double tol, co
             {
                 for (int j = launched; j < launched + nb && accepted[k] < 0; j++)
                 {
+                    if
+                    (
+                        !std::isfinite(s.accUHost[9*j + 3*k])
+                     || !std::isfinite(s.accUHost[9*j + 3*k + 1])
+                    )
+                    {
+                        throw std::string
+                        (
+                            "the momentum predictor's Jacobi sweeps diverged"
+                            " (non-finite residual)"
+                        );
+                    }
                     const double rj =
                         s.accUHost[9*j + 3*k]/(s.accUHost[9*j + 3*k + 1] + 1e-20);
                     if (j == 0)
@@ -1755,7 +1919,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
-        kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
+        kUCells<<<blocks(m.nC), TPB>>>
+        (
+            m, ctl, s.phi, s.phiB, s.U, s.u, 0, nullptr, 1, 1, 0, nullptr, s.spU
+        );
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
 
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
@@ -1878,7 +2045,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
         s.sync();
         const auto t3 = clock::now();
 
-        if (ctl.turbulence)
+        if (ctl.turbulence && !s.deferTurbulence)
         {
             s.correctTurbulence(rep);
             s.sync();
@@ -2176,6 +2343,27 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             cT00 = dt*dt/(dt0*(dt + dt0));
             cT0 = cT + cT00;
         }
+        // ddtCorr's coefficients. backwardDdtScheme::deltaT0_(U) is great
+        // only until U has two old levels, and fvm::ddt(U) above makes the
+        // second (a copy of the first). So in a run's first step ddtCorr,
+        // taken after it, already has backward's coefficients, with U_00 =
+        // U_0 and phi_00 = phi_0: coefft (phi_0 - Sf.interpolate(U_0)), 1.5
+        // times Euler's at a constant step. It is zero when phi_0 is U_0's
+        // flux (a start without a phi file), and not on a restart from one.
+        double cC0 = cT0, cC00 = cT00;
+        const double *U00c = s.U00, *phi00c = s.phi00;
+        if (s.tc.backward && s.nOld == 1)
+        {
+            if (!(dt0 > 0))
+            {
+                throw std::string("backward needs the previous time step");
+            }
+            const double c = 1 + dt/(dt + dt0);
+            cC00 = dt*dt/(dt0*(dt + dt0));
+            cC0 = c + cC00;
+            U00c = s.U0;
+            phi00c = s.phi0;
+        }
 
         // ------------------------------------------------ momentum matrix
         // fvm::ddt(U) + fvm::div(phi, U) - laplacian(nu, U), with phi the
@@ -2215,7 +2403,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             const bool finalCorr = corr == s.tc.nCorr;
             kHbyA<<<blocks(m.nC), TPB>>>(m, s.u, s.U, s.HbyA);
             kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
-            kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA, cT0, cT00, s.U00, s.phi00);
+            kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA, cC0, cC00, U00c, phi00c);
             kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
             kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 
@@ -3026,8 +3214,11 @@ int gsEnergyGetFields(gsSolver sp, double* T, double* Tb, double* Ts, double* Tw
 } // extern "C"
 
 #include "gsFluidHost.cuh"
+#include "gsSpeciesHost.cuh"
 #include "gsVoF.cuh"
 #include "gsVoFFlow.cuh"
+#include "gsGasHost.cuh"
+#include "gsAdjoint.cuh"
 
 extern "C" {
 

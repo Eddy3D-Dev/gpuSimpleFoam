@@ -189,7 +189,9 @@ __global__ void kFTSCells
     const int bounded, const double* phi, const double* phiB, const double* x,
     const double* k, const double* eps, const double* Gk,
     const double* rho, const double* rhob, SCoeffs sc,
-    const double rDeltaT = 0, const double* rho0 = nullptr, const double* x0 = nullptr
+    const double rDeltaT = 0, const double* rho0 = nullptr, const double* x0 = nullptr,
+    const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr,
+    const double* x00 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -231,8 +233,13 @@ __global__ void kFTSCells
     if (bounded) D0 -= netPhi;
 
     const double V = m.V[c];
-    // fvm::ddt(alpha, rho, x), Euler
-    if (rDeltaT > 0)
+    // fvm::ddt(alpha, rho, x), Euler or backward
+    if (rDeltaT > 0 && dc.cT00 != 0)
+    {
+        D0 += (dc.cT*rDeltaT)*rho[c]*V;
+        S += rDeltaT*V*(dc.cT0*rho0[c]*x0[c] - dc.cT00*rho00[c]*x00[c]);
+    }
+    else if (rDeltaT > 0)
     {
         D0 += rDeltaT*rho[c]*V;
         S += rDeltaT*rho0[c]*x0[c]*V;

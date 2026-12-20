@@ -1762,6 +1762,9 @@ void solveRegion
 
     std::vector<int> owner(nFd), neighbour(nFd);
     std::vector<double> Sf(3*nFd), corr(3*nFd), dO(3*nFd), dN(3*nFd);
+    // C[neighbour] - C[owner] as LimitedScheme takes it (not dO - dN, which
+    // differs from it in the last bits)
+    std::vector<double> dC(3*nFd);
     std::vector<double> fWeights(nFd), fMagSf(nFd), fNonOrthDelta(nFd);
     const vectorField& C = mesh.C();
     const vectorField& Cf = mesh.Cf();
@@ -1779,6 +1782,7 @@ void solveRegion
             corr[3*f+j] = corrVec[f][j];
             dO[3*f+j] = Cf[f][j] - C[owner[f]][j];
             dN[3*f+j] = Cf[f][j] - C[neighbour[f]][j];
+            dC[3*f+j] = C[neighbour[f]][j] - C[owner[f]][j];
         }
     }
     {
@@ -1830,6 +1834,7 @@ void solveRegion
                     corr[3*f+j] = paCorr[i][j];
                     dO[3*f+j] = paCf[i][j] - C[a][j];
                     dN[3*f+j] = pbCf[i][j] - C[b][j];
+                    dC[3*f+j] = dO[3*f+j] - dN[3*f+j];
                 }
             }
         }
@@ -1901,7 +1906,7 @@ void solveRegion
         wallCell.assign(nC, 0);
     }
 
-    std::vector<int> bCell(nB), bUType(nB), bPType(nB);
+    std::vector<int> bCell(nB), bUType(nB), bPType(nB), bUSlip(nB, 0);
     // patches whose fixed value changes with time (gpuPimpleFoam)
     DynamicList<label> uVarying, pVarying;
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
@@ -2136,6 +2141,9 @@ void solveRegion
             const label b = b0 + i;
             bCell[b] = fvp.faceCells()[i];
             bUType[b] = uType;
+            // slip on a wall or a plain patch: basicSymmetry's coefficients
+            // without the symmetry constraint's patch field on grad(U)
+            bUSlip[b] = U.boundaryField()[patchi].type() == "slip" ? 1 : 0;
             bPType[b] = pType;
             bMagSf[b] = fvp.magSf()[i];
             bDelta[b] = deltas[i];
@@ -2163,6 +2171,7 @@ void solveRegion
     gm.nonOrthCorrectionVectors = corr.data();
     gm.dOwner = dO.data();
     gm.dNeighbour = dN.data();
+    gm.dCell = dC.data();
     const scalarField& cellV = mesh.V();
     gm.V = cellV.cdata();
     gm.bCell = bCell.data();
@@ -2170,6 +2179,7 @@ void solveRegion
     gm.bMagSf = bMagSf.data();
     gm.bDeltaCoeffs = bDelta.data();
     gm.bUType = bUType.data();
+    gm.bUSlip = bUSlip.data();
     gm.bPType = bPType.data();
     gm.bD = bD.data();
     gm.bURef = bURef.data();
@@ -3031,18 +3041,18 @@ void solveRegion
                     mesh,
                     SolverPerformance<scalar>
                     (
-                        "GPUJacobi", eName, trep.epsInitial, trep.epsFinal, trep.epsIters
+                        gsScalarSolverName(trep.epsSolver), eName, trep.epsInitial, trep.epsFinal, trep.epsIters
                     )
                 );
                 Residuals<scalar>::append
                 (
                     mesh,
-                    SolverPerformance<scalar>("GPUJacobi", "k", trep.kInitial, trep.kFinal, trep.kIters)
+                    SolverPerformance<scalar>(gsScalarSolverName(trep.kSolver), "k", trep.kInitial, trep.kFinal, trep.kIters)
                 );
-                Info<< "GPUJacobi:  Solving for " << eName << ", Initial residual = " << trep.epsInitial
+                Info<< gsScalarSolverName(trep.epsSolver) << ":  Solving for " << eName << ", Initial residual = " << trep.epsInitial
                     << ", Final residual = " << trep.epsFinal
                     << ", No Iterations " << trep.epsIters << endl;
-                Info<< "GPUJacobi:  Solving for k, Initial residual = " << trep.kInitial
+                Info<< gsScalarSolverName(trep.kSolver) << ":  Solving for k, Initial residual = " << trep.kInitial
                     << ", Final residual = " << trep.kFinal
                     << ", No Iterations " << trep.kIters << endl;
                 kPrev = trep.kInitial;
@@ -3489,15 +3499,15 @@ void solveRegion
                 const word en(ctl.sst ? "omega" : "epsilon");
                 Residuals<scalar>::append
                 (
-                    mesh, SolverPerformance<scalar>("GPUJacobi", en, rep.epsInitial, rep.epsFinal, rep.epsIters)
+                    mesh, SolverPerformance<scalar>(gsScalarSolverName(rep.epsSolver), en, rep.epsInitial, rep.epsFinal, rep.epsIters)
                 );
                 Residuals<scalar>::append
                 (
-                    mesh, SolverPerformance<scalar>("GPUJacobi", "k", rep.kInitial, rep.kFinal, rep.kIters)
+                    mesh, SolverPerformance<scalar>(gsScalarSolverName(rep.kSolver), "k", rep.kInitial, rep.kFinal, rep.kIters)
                 );
-                Info<< "GPUJacobi:  Solving for " << en << ", Initial residual = " << rep.epsInitial
+                Info<< gsScalarSolverName(rep.epsSolver) << ":  Solving for " << en << ", Initial residual = " << rep.epsInitial
                     << ", Final residual = " << rep.epsFinal << ", No Iterations " << rep.epsIters << endl;
-                Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
+                Info<< gsScalarSolverName(rep.kSolver) << ":  Solving for k, Initial residual = " << rep.kInitial
                     << ", Final residual = " << rep.kFinal << ", No Iterations " << rep.kIters << endl;
             }
             Info<< pName << ":  Solving for p (" << tcs.nCorr << " correctors), Initial residual = "
@@ -3588,13 +3598,13 @@ void solveRegion
                 mesh,
                 SolverPerformance<scalar>
                 (
-                    "GPUJacobi", word(ctl.sst ? "omega" : "epsilon"), rep.epsInitial, rep.epsFinal, rep.epsIters
+                    gsScalarSolverName(rep.epsSolver), word(ctl.sst ? "omega" : "epsilon"), rep.epsInitial, rep.epsFinal, rep.epsIters
                 )
             );
             Residuals<scalar>::append
             (
                 mesh,
-                SolverPerformance<scalar>("GPUJacobi", "k", rep.kInitial, rep.kFinal, rep.kIters)
+                SolverPerformance<scalar>(gsScalarSolverName(rep.kSolver), "k", rep.kInitial, rep.kFinal, rep.kIters)
             );
         }
 
@@ -3610,10 +3620,10 @@ void solveRegion
             << ", No Iterations " << rep.pIters << endl;
         if (ctl.turbulence)
         {
-            Info<< "GPUJacobi:  Solving for " << word(ctl.sst ? "omega" : "epsilon") << ", Initial residual = " << rep.epsInitial
+            Info<< gsScalarSolverName(rep.epsSolver) << ":  Solving for " << word(ctl.sst ? "omega" : "epsilon") << ", Initial residual = " << rep.epsInitial
                 << ", Final residual = " << rep.epsFinal
                 << ", No Iterations " << rep.epsIters << endl;
-            Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
+            Info<< gsScalarSolverName(rep.kSolver) << ":  Solving for k, Initial residual = " << rep.kInitial
                 << ", Final residual = " << rep.kFinal
                 << ", No Iterations " << rep.kIters << endl;
         }

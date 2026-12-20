@@ -90,6 +90,7 @@ typedef struct
     const double* nonOrthCorrectionVectors;  /* 3*nInternalFaces */
     const double* dOwner;         /* Cf - C[owner], 3*nInternalFaces */
     const double* dNeighbour;     /* Cf - C[neighbour], 3*nInternalFaces */
+    const double* dCell;          /* C[neighbour] - C[owner], 3*nInternalFaces */
     const double* V;              /* nCells */
 
     const int* bCell;             /* nBoundaryFaces: the face's cell */
@@ -135,6 +136,13 @@ typedef struct
                                      (NULL otherwise) */
     const double* yBound;         /* kOmegaSST: wall distance per boundary
                                      face (NULL otherwise) */
+    const int* bUSlip;            /* nBoundaryFaces: 1 where a GS_SYMMETRY
+                                     face of U is a slip condition on a
+                                     patch that is not a symmetry
+                                     constraint (a wall, a plain patch):
+                                     grad(U)'s patch field is then the
+                                     calculated one, without the symmetry
+                                     reflection. NULL: none */
 } gsMesh;
 
 typedef struct
@@ -218,8 +226,15 @@ typedef struct
     double tPSetup;               /* AMG setup/resetup, part of tPSolve */
     double kInitial, kFinal, epsInitial, epsFinal;
     int kIters, epsIters;
+    int kSolver, epsSolver;       /* 0 Jacobi, 1 BiCGStab (where Jacobi diverges) */
     double tTurbulence;
 } gsReport;
+
+/* The name of a k, epsilon or omega solve's solver for the log */
+static inline const char* gsScalarSolverName(const int solver)
+{
+    return solver ? "GPUBiCGStab" : "GPUJacobi";
+}
 
 typedef struct gsSolverImpl* gsSolver;
 
@@ -539,10 +554,15 @@ typedef struct
                                      Cv and hsRef esRef; the energy equation
                                      takes the pressure work div(phi, p/rho) */
     int turbBounded;              /* div(phi,k), div(phi,epsilon) bounded */
-    int transient;                /* Euler time steps (gsFluidStep), PISO */
+    int transient;                /* time steps (gsFluidStep), PISO */
+    int backward;                 /* ddt backward (else Euler) */
     int nCorr;                    /* PIMPLE nCorrectors (transient) */
     double pTolFinal, pRelTolFinal;   /* p_rghFinal, for the last corrector */
     int pMaxIterFinal;
+    int dpdt;                     /* transient sensibleEnthalpy with the
+                                     thermo's dpdt (yes by default): the
+                                     enthalpy equation takes -dpdt, dpdt =
+                                     fvc::ddt(p) after each corrector */
 } gsFluidControls;
 
 typedef struct
@@ -550,9 +570,15 @@ typedef struct
     double hInitial, hFinal;
     int hIters;
     double tEnergy;
-    double pInitial2, pFinal2;    /* transient: the second pressure corrector */
+    double pInitial2, pFinal2;    /* transient: the last pressure corrector
+                                     after the first */
     int pIters2;
+    /* transient: every pressure corrector (the first GS_FLUID_MAX_CORR) */
+    double pInitialC[8], pFinalC[8];
+    int pItersC[8];
 } gsFluidReport;
+
+#define GS_FLUID_MAX_CORR 8
 
 /* Cells (nCells), boundary faces (nBoundaryFaces), ghf on every face
    (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: 1 where T
@@ -569,11 +595,21 @@ GS_API int gsFluidInit
 /* One SIMPLE iteration: momentum, energy, buoyant pressure corrector */
 GS_API int gsFluidIterate(gsSolver s, gsReport* report, gsFluidReport* fluid);
 
-/* One Euler time step of length dt (gsFluidControls.transient): the
+/* One time step of length dt (gsFluidControls.transient): the
    density, momentum, energy, nCorr buoyant pressure correctors (each with
    ddtCorr and fvc::ddt(rho), then the density), turbulence, rho =
-   thermo.rho(); the fields at the start are the old time's. */
-GS_API int gsFluidStep(gsSolver s, double dt, gsReport* report, gsFluidReport* fluid);
+   thermo.rho(); the fields at the start are the old time's. dt0 is
+   Time::deltaT0Value() (backward; unused by Euler). A run's first step takes
+   OpenFOAM's first-step form of backward: Euler where a field's ddt is taken
+   for the first time, and backward's coefficients with the level before the
+   old one equal to the old one wherever the same field's ddt is taken again
+   (fvc::ddt(rho) in the pressure equation, ddtCorr, the density after it). */
+GS_API int gsFluidStep(gsSolver s, double dt, double dt0, gsReport* report, gsFluidReport* fluid);
+
+/* The compressible Courant number's parts from the current phi and rho
+   (basicFluidSolver::correctCoNum(rho, phi)), sumPhi being
+   surfaceSum(|phi|)/rho: out[0] = max(sumPhi/V), out[1] = sum(sumPhi). */
+GS_API int gsFluidCourant(gsSolver s, double* out);
 
 /* phi: nInternalFaces + nBoundaryFaces (mass flux) */
 GS_API int gsFluidGetFields
@@ -588,6 +624,147 @@ GS_API int gsFluidGetTurbulence
 (
     gsSolver s, double* alphat, double* alphatB, double* kB, double* epsB, double* nutB
 );
+
+/* ------------------------------------------- gpuSpeciesFoam: species */
+
+/* gpuSpeciesFoam: OpenFOAM 14's multicomponentFluid module (foamRun -solver
+   multicomponentFluid) with inert species: heRhoThermo, multicomponentMixture
+   (the coefficient mixture), const transport, hConst or eConst, rhoConst,
+   sensibleInternalEnergy, unityLewisFourier, transient. gsCreate, gsSetFields
+   and gsFluidInit as for gpuFluidFoam (transient, internalE 1, Boussinesq
+   with beta 0, any specie's coefficients: the mixture replaces them), then
+   gsSpeciesInit; gsFluidStep then also solves the mass fractions, before the
+   energy equation. */
+
+/* div(phi,Yi) of multivariateIndependent, per specie */
+enum
+{
+    GS_SPECIES_UPWIND = 0,
+    GS_SPECIES_VANLEER = 1
+};
+
+typedef struct
+{
+    int nSpecies;                 /* with the default specie */
+    int defaultSpecie;            /* not solved: 1 - the sum of the others */
+    /* per specie (nSpecies each) */
+    const double* rho;            /* rhoConst */
+    const double* Cp;             /* hConst Cp, or eConst Cv */
+    const double* hsRef;          /* hConst hsRef, or eConst esRef */
+    const double* mu;             /* constTransport mu */
+    const double* rPr;            /* constTransport 1/Pr */
+    const int* limiter;           /* GS_SPECIES_UPWIND or GS_SPECIES_VANLEER */
+    int hConstE;                  /* hConst with internal energy: es = hs - p/rho */
+    int upwindK;                  /* fvc::div(phi,K) Gauss upwind (0: linear) */
+    int upwindWork;               /* fvcDiv(phi, p/rho) upwind (0: linear) */
+    int rm[3];                    /* 1: a direction without faces (2D), as
+                                     inv(tensorField) finds from cell 0 */
+    double YTolerance, YRelTol;   /* the Yi solver */
+    int YMaxIter;
+} gsSpeciesControls;
+
+/* Y: nSpecies*nCells, specie i in cell c at Y[i*nCells + c]; Yb the same on
+   the boundary faces (every specie zeroGradient); dC: C_neighbour - C_owner of
+   every internal face (3 each), the limiter's d. */
+GS_API int gsSpeciesInit
+(
+    gsSolver s, const gsSpeciesControls* c, const double* Y, const double* Yb,
+    const double* dC
+);
+
+GS_API int gsSpeciesGetFields(gsSolver s, double* Y, double* Yb);
+
+/* The last step's Yi solves, per specie (nSpecies each; the default
+   specie's entries are left alone) */
+GS_API int gsSpeciesGetReport(gsSolver s, double* initial, double* final, int* iters);
+
+/* gpuSpeciesFoam, the ideal-gas path: hePsiThermo, multicomponentMixture,
+   sutherland, janaf, perfectGas, sensibleEnthalpy, no buoyancy (a case with
+   p, not p_rgh), Euler. gsCreate (p is the absolute pressure; U's
+   pressureInletOutletVelocity faces GS_VOF_PIOV), gsSetFields with the mass
+   flux, gsFluidInit (transient, not backward, internalE 0; rho = p*psi; gh,
+   ghf and netForce are not read), then gsGasInit; gsGasStep takes the steps
+   and gsFluidGetFields returns p in its prgh arguments. */
+
+/* T, species and p boundary conditions per face */
+enum
+{
+    GS_GAS_T_ZERO_GRADIENT = 0,
+    GS_GAS_T_FIXED = 1,
+    GS_GAS_T_INLET_OUTLET = 2     /* inletValue in bTRef */
+};
+enum
+{
+    GS_GAS_Y_ZERO_GRADIENT = 0,
+    GS_GAS_Y_FIXED = 1,           /* the value in yRef */
+    GS_GAS_Y_INLET_OUTLET = 2     /* inletValue in yRef */
+};
+enum
+{
+    GS_GAS_P_ZERO_GRADIENT = 0,
+    GS_GAS_P_FIXED = 1,
+    GS_GAS_P_TOTAL = 2            /* totalPressure with rho (psi none), p0 in bPRef */
+};
+/* convection schemes */
+enum
+{
+    GS_GAS_UPWIND = 0,
+    GS_GAS_LIMITED_LINEAR = 1,    /* limitedLinear k (U: limitedLinearV k) */
+    GS_GAS_VANLEER = 2,
+    GS_GAS_LINEAR = 3,
+    GS_GAS_LINEAR_UPWIND = 4      /* U only: linearUpwind grad(U) */
+};
+
+typedef struct
+{
+    int nSpecies;
+    int defaultSpecie;
+    /* per specie (nSpecies each; the Cp coefficients 7 per specie, on a mass
+       basis: the file's values times RR/molWeight) */
+    const double* W;              /* molWeight */
+    const double* Tlow;
+    const double* Thigh;
+    const double* Tcommon;
+    const double* highCp;
+    const double* lowCp;
+    const double* As;
+    const double* Ts;
+    double RR, Tstd;              /* OpenFOAM's constants */
+    int schemeY;                  /* div(phi,Yi_h): upwind, limitedLinear or
+                                     vanLeer, one limiter for the species and h */
+    double kY;                    /* limitedLinear's coefficient */
+    int schemeK;                  /* div(phi,K): upwind, linear, limitedLinear, vanLeer */
+    double kK;
+    int boundedK;
+    int schemeU;                  /* div(phi,U): upwind, linear, linearUpwind,
+                                     limitedLinear (V) */
+    double kU;
+    int momentumPredictor;        /* 0: the matrix is assembled, not solved */
+    int dpdt;                     /* thermo dpdt (yes by default) */
+    double YTolerance, YRelTol;
+    int YMaxIter;
+    int wilke;                    /* 1: coefficientWilkeMulticomponentMixture
+                                     (Wilke's rule for mu and kappa from the
+                                     species' sutherland mu and kappa); 0:
+                                     multicomponentMixture (the sutherland
+                                     coefficients mixed by mass fraction) */
+} gsGasControls;
+
+/* Y, Yb as gsSpeciesInit; yType, yRef: nSpecies*nBoundaryFaces; bTType,
+   bTRef, bPType, bPRef: nBoundaryFaces; dC: C_neighbour - C_owner per
+   internal face */
+GS_API int gsGasInit
+(
+    gsSolver s, const gsGasControls* c, const double* Y, const double* Yb,
+    const int* yType, const double* yRef, const int* bTType, const double* bTRef,
+    const int* bPType, const double* bPRef, const double* dC
+);
+
+/* One time step (Euler) of multicomponentFluid without buoyancy: the
+   density, the momentum matrix (solved if momentumPredictor), the mass
+   fractions, the enthalpy with dpdt, the thermo, nCorr pressure correctors,
+   rho = p*psi */
+GS_API int gsGasStep(gsSolver s, double dt, gsReport* report, gsFluidReport* fluid);
 
 /* ---------------------------------------------------- gpuVoFFoam: VoF */
 
@@ -697,6 +874,63 @@ GS_API int gsVoFGetFlow
     gsVoF v, double* U, double* Ub, double* prgh, double* prghB, double* phi,
     double* p, double* pb, double* rho, double* rhob
 );
+
+/* ------------------------------------------- gpuAdjointFoam: the adjoint */
+
+/* OpenFOAM 14's legacy adjointShapeOptimisationFoam: per iteration the
+   porosity update, the primal SIMPLE pass (gsIterate, laminar or RAS, with
+   Sp(alpha, U)), one adjoint SIMPLE pass for Ua, pa and phia with the outlet
+   conditions adjointOutletVelocity and adjointOutletPressure and the
+   primal's nuEff frozen, then the turbulence correction.  ctrl holds
+   the adjoint's own settings, read as gsIterate reads the primal's:
+   convection and bounded (div(-phi,Ua)), laplacianCorrected, nNonOrthCorr,
+   alphaU (Ua's equation relaxation), alphaP (pa's field relaxation), nu, the
+   U and p tolerances (Ua's and pa's), pGpuAmg and the AmgX set-up controls;
+   pRefCell must be -1 (pa has a fixed-value face).
+   Per boundary face: bUaOutlet 1 on adjointOutletVelocity faces (every
+   other Ua face is a fixed value), bPaType (gsBc: GS_FIXED_VALUE, also on
+   adjointOutletPressure faces, or GS_ZERO_GRADIENT), bPaOutlet 1 on
+   adjointOutletPressure faces.  inletCell: 1 in the cells of the inlet
+   patch (nCells), where the transpose convection is zeroed.  Ua 3*nCells,
+   UaB 3*nBoundaryFaces, pa nCells, paB nBoundaryFaces, phia nInternalFaces
+   + nBoundaryFaces, alpha nCells, alphaB nBoundaryFaces, as read.  After
+   it, gsIterate on this solver takes Sp(alpha, U) and leaves the turbulence
+   correction to gsAdjointStep.  NULL on failure. */
+typedef struct gsAdjointImpl* gsAdjoint;
+
+/* The porosity alpha, each iteration before the primal pass:
+   alpha += alphaRelax (min(max(alpha + lambda (Ua & U), 0), alphaMax) - alpha),
+   zero in the inlet cells */
+typedef struct
+{
+    double lambda, alphaMax, alphaRelax;
+} gsAdjointControls;
+
+GS_API gsAdjoint gsAdjointCreate
+(
+    gsSolver s, const gsControls* ctrl, const gsAdjointControls* porosity,
+    const int* bUaOutlet, const int* bPaType,
+    const int* bPaOutlet, const int* inletCell, const double* Ua, const double* UaB,
+    const double* pa, const double* paB, const double* phia,
+    const double* alpha, const double* alphaB
+);
+
+/* One iteration: the porosity update, gsIterate (its report in primal, with
+   the turbulence entries), the adjoint pass (adjoint: the U and p entries
+   are Ua's and pa's, the continuity errors phia's), the turbulence
+   correction. */
+GS_API int gsAdjointStep(gsAdjoint a, gsReport* primal, gsReport* adjoint);
+
+/* Ua, pa, their boundary values, phia, the porosity and its boundary
+   values; any may be NULL */
+GS_API int gsAdjointGetFields
+(
+    gsAdjoint a, double* Ua, double* UaB, double* pa, double* paB, double* phia,
+    double* alpha, double* alphaB
+);
+
+/* Before gsDestroy */
+GS_API void gsAdjointDestroy(gsAdjoint a);
 
 #ifdef __cplusplus
 }
