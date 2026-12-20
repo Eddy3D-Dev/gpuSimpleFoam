@@ -11,8 +11,14 @@
   - The V-cycle runs in single precision (weighted-Jacobi smoothing, a dense
     inverse or Jacobi sweeps on the coarsest level); the conjugate-gradient
     iteration around it, and the convergence test, are in double precision.
-  - One CG iteration is captured as a CUDA graph and launched in batches;
-    the host reads the residual only between batches.
+  - With CUDA 12.4 or later the whole solve is one CUDA graph: the initial
+    residual, an IF node, and a WHILE node around one CG iteration, whose
+    convergence test (after every batch of iterations, as the host's loop
+    made it) runs on the device; the host reads the result once per solve.
+    Older toolkits, or GSAMG_HOST_LOOP=1, launch a captured iteration in
+    batches and read the residual between them.
+  - refresh() is captured as a graph too, and inverts the coarsest level
+    on the device.
 
   The matrix is CSR on the device: rowPtr (n+1), col (nnz), val (nnz,
   double). It must be symmetric and definite (either sign), as OpenFOAM's
@@ -772,6 +778,45 @@ __global__ void kCgRoll(double* sc)
     sc[5] = 0;
 }
 
+// solve()'s loop on the device (CUDA 12.4 on: conditional graph nodes). sc[8]
+// the iterations done, sc[9] tolL1, sc[10] maxIter, sc[11] the batch, sc[12]
+// |r0|_1 (sc[3] holds the latest |r|_1, so the iterations overwrite it): the
+// host's loop looked at |r|_1 after every batch of iterations and at maxIter,
+// and so do these, so a solve stops at the same iteration as it did.
+#if CUDART_VERSION >= 12040
+#define GSAMG_DEVICE_LOOP 1
+
+//- After kCgRes: iterate (hIf) unless |r0|_1 is not finite or meets tolL1
+__global__ void kLoopStart(double* sc, cudaGraphConditionalHandle hIf)
+{
+    const double r0 = sc[3];
+    sc[8] = 0;
+    sc[12] = r0;
+    cudaGraphSetConditional(hIf, (isfinite(r0) && !(r0 <= sc[9])) ? 1u : 0u);
+}
+
+//- Before the first iteration: loop (hWhile) if maxIter > 0
+__global__ void kLoopInit(const double* sc, cudaGraphConditionalHandle hWhile)
+{
+    cudaGraphSetConditional(hWhile, sc[10] > 0 ? 1u : 0u);
+}
+
+//- After each iteration: count it; at the end of a batch, or at maxIter,
+//  stop if |r|_1 is not finite or meets tolL1; stop at maxIter
+__global__ void kLoopNext(double* sc, cudaGraphConditionalHandle hWhile)
+{
+    const double it = sc[8] + 1;
+    sc[8] = it;
+    bool go = it < sc[10];
+    if (!go || fmod(it, sc[11]) == 0)
+    {
+        const double r = sc[4];
+        if (!isfinite(r) || r <= sc[9]) go = false;
+    }
+    cudaGraphSetConditional(hWhile, go ? 1u : 0u);
+}
+#endif
+
 
 // * * * * * * * * * * * * * * * * * Solver  * * * * * * * * * * * * * * * * //
 
@@ -1101,12 +1146,84 @@ class Solver
 
     double* graphX_ = nullptr;          //!< the x the graph was captured for
 
+    //- The whole solve as one graph (GSAMG_DEVICE_LOOP): the residual, then
+    //  if it is not met the first preconditioner application and a while
+    //  node around the iteration; for this b and x
+    cudaGraphExec_t loop_ = nullptr;
+    const double* loopB_ = nullptr;
+    double* loopX_ = nullptr;
+
+#ifdef GSAMG_DEVICE_LOOP
+    //- Add a conditional node (handle h) to the graph being captured on st_,
+    //  after what was captured so far; returns its body graph
+    cudaGraph_t addConditional
+    (
+        const cudaGraphConditionalHandle h, const cudaGraphConditionalNodeType type
+    )
+    {
+        cudaStreamCaptureStatus cs;
+        cudaGraph_t cg = nullptr;
+        const cudaGraphNode_t* deps = nullptr;
+        size_t nDeps = 0;
+        GSAMG_CUDA(cudaStreamGetCaptureInfo(st_, &cs, nullptr, &cg, &deps, &nDeps));
+        cudaGraphNodeParams p = {};
+        p.type = cudaGraphNodeTypeConditional;
+        p.conditional.handle = h;
+        p.conditional.type = type;
+        p.conditional.size = 1;
+        cudaGraphNode_t node;
+        GSAMG_CUDA(cudaGraphAddNode(&node, cg, deps, nDeps, &p));
+        GSAMG_CUDA(cudaStreamUpdateCaptureDependencies(st_, &node, 1, cudaStreamSetCaptureDependencies));
+        return p.conditional.phGraph_out[0];
+    }
+
+    void buildLoop(const double* b, double* x)
+    {
+        if (loop_) { cudaGraphExecDestroy(loop_); loop_ = nullptr; }
+        Level& L = lv_[0];
+        const int n = L.n;
+        cudaGraph_t g;
+        GSAMG_CUDA(cudaGraphCreate(&g, 0));
+        cudaGraphConditionalHandle hIf, hWhile;
+        GSAMG_CUDA(cudaGraphConditionalHandleCreate(&hIf, g, 0, cudaGraphCondAssignDefault));
+        GSAMG_CUDA(cudaGraphConditionalHandleCreate(&hWhile, g, 0, cudaGraphCondAssignDefault));
+        const cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal;
+
+        GSAMG_CUDA(cudaStreamBeginCaptureToGraph(st_, g, nullptr, nullptr, 0, mode));
+        GSAMG_CUDA(cudaMemsetAsync(sc_, 0, 8*sizeof(double), st_));
+        kCgRes<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vds, b, x, r_, L.b, sc_);
+        kLoopStart<<<1, 1, 0, st_>>>(sc_, hIf);
+        cudaGraph_t gIf = addConditional(hIf, cudaGraphCondTypeIf);
+        GSAMG_CUDA(cudaStreamEndCapture(st_, &g));
+
+        // the level buffers carry nothing between V-cycles (see solve()),
+        // so the host-side swaps during capture do not matter
+        GSAMG_CUDA(cudaStreamBeginCaptureToGraph(st_, gIf, nullptr, nullptr, 0, mode));
+        vcycle(0);
+        kCgZ<<<nb(n), TPB, 0, st_>>>(n, L.x, r_, nullptr, p_, 1, sc_, 0);
+        kLoopInit<<<1, 1, 0, st_>>>(sc_, hWhile);
+        cudaGraph_t gWhile = addConditional(hWhile, cudaGraphCondTypeWhile);
+        GSAMG_CUDA(cudaStreamEndCapture(st_, &gIf));
+
+        GSAMG_CUDA(cudaStreamBeginCaptureToGraph(st_, gWhile, nullptr, nullptr, 0, mode));
+        iteration(x);
+        kLoopNext<<<1, 1, 0, st_>>>(sc_, hWhile);
+        GSAMG_CUDA(cudaStreamEndCapture(st_, &gWhile));
+
+        GSAMG_CUDA(cudaGraphInstantiate(&loop_, g, 0));
+        GSAMG_CUDA(cudaGraphDestroy(g));
+        loopB_ = b;
+        loopX_ = x;
+    }
+#endif
+
 public:
 
     Solver(const Options& o = Options()) : opt_(o)
     {
         GSAMG_CUDA(cudaStreamCreate(&st_));
-        GSAMG_CUDA(cudaMallocHost(&scHost_, 8*sizeof(double)));
+        // 0-12 the device scalars read back, 16-19 the loop's controls
+        GSAMG_CUDA(cudaMallocHost(&scHost_, 20*sizeof(double)));
     }
 
     ~Solver()
@@ -1120,7 +1237,10 @@ public:
     {
         if (graph_) { cudaGraphExecDestroy(graph_); graph_ = nullptr; }
         if (refresh_) { cudaGraphExecDestroy(refresh_); refresh_ = nullptr; }
+        if (loop_) { cudaGraphExecDestroy(loop_); loop_ = nullptr; }
         graphX_ = nullptr;
+        loopB_ = nullptr;
+        loopX_ = nullptr;
         if (st_) cudaStreamSynchronize(st_);
         for (void* p : mem_) cudaFree(p);
         mem_.clear();
@@ -1285,7 +1405,7 @@ public:
             lv_[l].kq = alloc<float>(lv_[l].n);
             lv_[l].ke = alloc<float>(lv_[l].n);
         }
-        sc_ = alloc<double>(8);
+        sc_ = alloc<double>(16);
         refresh();
     }
 
@@ -1370,6 +1490,9 @@ public:
     //- Solve A x = b from the given x until |b - A x|_1 <= tolL1 or maxIter
     Result solve(const double* b, double* x, const double tolL1, const int maxIter)
     {
+#ifdef GSAMG_DEVICE_LOOP
+        if (!std::getenv("GSAMG_HOST_LOOP")) return solveGraph(b, x, tolL1, maxIter);
+#endif
         Result res;
         Level& L = lv_[0];
         const int n = L.n;
@@ -1407,6 +1530,7 @@ public:
             graphX_ = x;
         }
 
+        // (solveGraph makes the same tests on the device)
         while (res.iters < maxIter)
         {
             const int launches = std::max(1, std::min(opt_.batch, maxIter - res.iters));
@@ -1431,6 +1555,41 @@ public:
         }
         return res;
     }
+
+#ifdef GSAMG_DEVICE_LOOP
+    //- solve() with its loop on the device: the solve is one graph launch
+    //  and one copy back, and stops where the host's loop stopped
+    Result solveGraph(const double* b, double* x, const double tolL1, const int maxIter)
+    {
+        if (!loop_ || loopB_ != b || loopX_ != x) buildLoop(b, x);
+        double* ctl = scHost_ + 16;
+        ctl[0] = 0;
+        ctl[1] = tolL1;
+        ctl[2] = maxIter;
+        ctl[3] = std::max(1, opt_.batch);
+        GSAMG_CUDA(cudaMemcpyAsync(sc_ + 8, ctl, 4*sizeof(double), cudaMemcpyHostToDevice, st_));
+        GSAMG_CUDA(cudaGraphLaunch(loop_, st_));
+        GSAMG_CUDA(cudaMemcpyAsync(scHost_, sc_, 13*sizeof(double), cudaMemcpyDeviceToHost, st_));
+        GSAMG_CUDA(cudaStreamSynchronize(st_));
+        Result res;
+        res.r0 = res.r = scHost_[12];
+        if (!std::isfinite(res.r0))
+        {
+            res.finite = false;
+            return res;
+        }
+        if (res.r0 <= tolL1)
+        {
+            res.converged = true;
+            return res;
+        }
+        res.iters = int(scHost_[8]);
+        if (res.iters > 0) res.r = scHost_[4];
+        if (!std::isfinite(res.r)) res.finite = false;
+        else if (res.r <= tolL1) res.converged = true;
+        return res;
+    }
+#endif
 };
 
 } // namespace gsamg
