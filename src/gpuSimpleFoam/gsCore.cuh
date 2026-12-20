@@ -402,6 +402,15 @@ struct JOut
 //  gathers the first iterate; body(cs, i, ctl) launches sweep i (or, with
 //  ctl, the graph's sweep); tail(cs, sum, last) copies the accepted
 //  iterates out (the output of sweep last; in the graph sum[1]).
+//- The normalised residual num/(den + 1e-20); in a stopped solve (JStop
+//  guard) 0 where num or den is not finite: the host must not divide those
+//  (inf/inf raises the floating-point exception OpenFOAM traps), and the
+//  caller throws or restarts from n0, d0 there
+inline double jRatio(const double num, const double den, const bool bailed)
+{
+    return !bailed || (std::isfinite(num) && std::isfinite(den)) ? num/(den + 1e-20) : 0.0;
+}
+
 template<class Pre, class Body, class Tail>
 void jacobiSolve
 (
@@ -428,18 +437,15 @@ void jacobiSolve
             [&](cudaStream_t s, const double* sum) { tail(s, sum, 0); }
         );
         out.last = int(jsum[1]);
+        for (int k = 0; k < P; k++) out.bailed = out.bailed || jsum[2 + k] < 0;
         for (int k = 0; k < P; k++)
         {
             const double* a = jsum.data() + 2 + P + 4*k;
             const double st = jsum[2 + k];
             out.j[k] = st > 0 ? int(st) - 1 : -1;
-            if (st < 0)
-            {
-                out.stop[k] = int(-st) - 1;
-                out.bailed = true;
-            }
-            out.r0[k] = a[0]/(a[1] + 1e-20);
-            out.rF[k] = a[2]/(a[3] + 1e-20);
+            if (st < 0) out.stop[k] = int(-st) - 1;
+            out.r0[k] = jRatio(a[0], a[1], out.bailed);
+            out.rF[k] = jRatio(a[2], a[3], out.bailed);
             out.n0[k] = a[0];
             out.d0[k] = a[1];
         }
@@ -462,8 +468,8 @@ void jacobiSolve
         const int j = st > 0 ? int(st) - 1 : st < 0 ? int(-st) - 1 : -1;
         out.j[k] = st > 0 ? j : -1;
         if (st < 0) out.stop[k] = j;
-        out.r0[k] = h[3*k]/(h[3*k + 1] + 1e-20);
-        out.rF[k] = j >= 0 ? h[size_t(w)*j + 3*k]/(h[size_t(w)*j + 3*k + 1] + 1e-20) : 0.0;
+        out.r0[k] = jRatio(h[3*k], h[3*k + 1], bail);
+        out.rF[k] = j >= 0 ? jRatio(h[size_t(w)*j + 3*k], h[size_t(w)*j + 3*k + 1], bail) : 0.0;
         out.n0[k] = h[3*k];
         out.d0[k] = h[3*k + 1];
     }

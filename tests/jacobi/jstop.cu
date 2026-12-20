@@ -17,7 +17,9 @@
 //        maxSweep and accepts there
 //   v    a residual that grows slowly (above sweep 0's at maxSweep, never
 //        1e3 times it): guard 2 stops at maxSweep; guard 1 accepts there
-// Every expected sweep is taken from a host replay of the same sweeps.
+// Every expected sweep is taken from a host replay of the same sweeps. The
+// host side of each solve runs with the floating-point exceptions OpenFOAM
+// traps (invalid, division by zero, overflow) enabled, as in the solvers.
 //
 // Build: nvcc -O3 -std=c++14 -arch=sm_89 -I../../src/gpuSimpleFoam \
 //        -I$AMGX_DIR/include jstop.cu -o jstop
@@ -28,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fenv.h>
 #include <string>
 #include <vector>
 
@@ -187,6 +190,7 @@ Result solve
     const DMesh& m = d.m;
     const JStop js{tol, relTol, maxSweep, d.acc, guard};
     const JRing jr{{d.ring[0], d.ring[1], d.ring[2]}, nullptr};
+    feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
     jacobiSolve
     (
         cache, cs, {d.acc, d.x, d.ring[0], d.ring[1], d.ring[2], d.offC, d.diag, d.rowSum, d.b},
@@ -209,6 +213,7 @@ Result solve
             kJCopy<<<blocks(m.nC), TPB, 0, s>>>(m.nC, jr, 0, sum, last, d.x);
         }
     );
+    fedisableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
     GS_CUDA(cudaDeviceSynchronize());
     res.x.resize(x0.size());
     GS_CUDA(cudaMemcpy(res.x.data(), d.x, x0.size()*sizeof(double), cudaMemcpyDeviceToHost));
