@@ -46,6 +46,15 @@ struct State
     double rDeltaT = 0;
     bool stepped = false;         // a time step has run in this process
     double *rho0 = nullptr, *U0, *phi0, *h0, *K0, *k0, *eps0, *ddtRho;
+    // backward: the level before the old one, and this step's coefficients:
+    // dcA where a field's ddt is taken for the first time in the step, dcB
+    // where it is taken again (they differ in a run's first step only)
+    double *rho00 = nullptr, *U00, *phi00, *h00, *K00, *k00, *eps00;
+    DdtCoeffs dcA = DdtCoeffs{1, 1, 0}, dcB = DdtCoeffs{1, 1, 0};
+    // transient enthalpy: dpdt = fvc::ddt(p), and p's old levels, which
+    // OpenFOAM makes when that ddt is first taken (pOldMade)
+    double *dpdt = nullptr, *pOld = nullptr, *pOld2 = nullptr;
+    bool pOldMade = false;
     double totalV = 0;            // the domain's volume
     // RAS: the thermo's nu = mu/rho, alphat, alphaEff = kappa/Cp + alphat
     double *nu = nullptr, *nub, *alphat, *alphatb, *aEff, *aEffb;
@@ -56,6 +65,14 @@ struct State
     double* accS;
     std::vector<double> accSHost;
     int prevIters = 1;
+    //- species (gsSpeciesInit, gpuSpeciesFoam), NULL otherwise; with them the
+    //  energy equation's fvc::div(phi, K) and fvc::div(phi, p/rho) may be
+    //  upwind (0: linear), and a 2D mesh has the directions inv(tensorField)
+    //  adds and removes in fvc::reconstruct
+    gss::State* sp = nullptr;
+    int upwindK = 0, upwindWork = 0;
+    int rm[3] = {0, 0, 0};
+    ~State() { if (sp) delete sp->gas; delete sp; }
 };
 
 } // namespace gsf
@@ -98,6 +115,15 @@ void gsFluidSolveH
         ));
         for (int j = launched; j < launched + nb && accepted < 0; j++)
         {
+            if
+            (
+                !std::isfinite(f.accSHost[3*j])
+             || !std::isfinite(f.accSHost[3*j + 1])
+            )
+            {
+                throw std::string("the energy equation's Jacobi sweeps diverged")
+                  + (f.c.internalE ? " (e" : " (h") + ", non-finite residual)";
+            }
             const double rj = f.accSHost[3*j]/(f.accSHost[3*j + 1] + 1e-20);
             if (j == 0)
             {
@@ -138,54 +164,12 @@ void gsFluidSolveS
     kFTSCells<<<blocks(m.nC), TPB>>>
     (
         m, ctl, mode, alpha, f.c.turbBounded, s.phi, s.phiB, x, s.tk, s.teps, s.tGk,
-        f.rho, f.rhob, s.sc, f.rDeltaT, f.rho0, mode == 0 ? f.eps0 : f.k0
+        f.rho, f.rhob, s.sc, f.rDeltaT, f.rho0, mode == 0 ? f.eps0 : f.k0,
+        f.dcA, f.rho00, mode == 0 ? f.eps00 : f.k00
     );
     kSFix<<<blocks(m.nC), TPB>>>(m, s.sc, fix, x, s.offC, s.tDiag, s.tRowSum, s.tB);
 
-    const int R = gsSolverImpl::maxBatch + 1;
-    GS_CUDA(cudaMemsetAsync(s.accS, 0, s.accSHost.size()*sizeof(double)));
-    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, s.xRing[0], s.accS);
-    const int maxSweep = std::min(std::max(maxIter, 0), int(s.accSHost.size()/3) - 3);
-    int launched = 0, accepted = -1;
-    double r0 = 0, target = 0;
-    const int predicted = 1 + s.prevSIters[mode];
-    while (accepted < 0)
-    {
-        int nb = predicted > launched ? predicted - launched : 2;
-        nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
-        for (int i = launched; i < launched + nb; i++)
-        {
-            kJacobiRes1<<<blocks(m.nC), TPB>>>
-            (
-                m, s.offC, s.tDiag, s.tRowSum, s.xRing[i % R], s.xRing[(i + 1) % R],
-                s.tB, s.accS, i
-            );
-        }
-        GS_CUDA(cudaMemcpy
-        (
-            s.accSHost.data() + 3*launched, s.accS + 3*launched,
-            3*nb*sizeof(double), cudaMemcpyDeviceToHost
-        ));
-        for (int j = launched; j < launched + nb && accepted < 0; j++)
-        {
-            const double rj = s.accSHost[3*j]/(s.accSHost[3*j + 1] + 1e-20);
-            if (j == 0)
-            {
-                r0 = rj;
-                target = std::max(tol, relTol*r0);
-            }
-            if (rj <= target || j == maxSweep)
-            {
-                accepted = j;
-                rFinal = rj;
-                kCopy<<<blocks(m.nC), TPB>>>(m.nC, s.xRing[j % R], x);
-            }
-        }
-        launched += nb;
-    }
-    rInit = r0;
-    iters = accepted;
-    s.prevSIters[mode] = accepted;
+    s.sweepS(mode, x, tol, relTol, maxIter, rInit, rFinal, iters);
     kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, s.phiB, x, xb, 0);
 }
 
@@ -226,6 +210,8 @@ void gsFluidKEpsilon(gsSolverImpl& s, gsf::State& f, gsReport* rep)
         nullptr, ctl.kTolerance, ctl.kRelTol, ctl.kMaxIter,
         rep->kInitial, rep->kFinal, rep->kIters
     );
+    rep->epsSolver = s.sUsed[0];
+    rep->kSolver = s.sUsed[1];
     kBoundMin<<<blocks(m.nC), TPB>>>(m, ctl.kMin, s.tk, s.tkb, s.tTmp);
     kCopy<<<blocks(m.nC), TPB>>>(m.nC, s.tTmp, s.tk);
     kEvalS<<<blocks(m.nB), TPB>>>(m, m.bKType, m.bKRef, s.phiB, s.tk, s.tkb, 2);
@@ -318,6 +304,20 @@ int gsFluidInit
             f->rho0 = alloc(nC); f->U0 = alloc(3*nC); f->phi0 = alloc(nF + 1);
             f->h0 = alloc(nC); f->K0 = alloc(nC); f->k0 = alloc(nC); f->eps0 = alloc(nC);
             f->ddtRho = alloc(nC);
+            if (c->dpdt)
+            {
+                if (c->internalE)
+                {
+                    throw std::string("gsFluidInit: dpdt is the enthalpy equation's");
+                }
+                f->dpdt = alloc(nC); f->pOld = alloc(nC);
+                if (c->backward) f->pOld2 = alloc(nC);
+            }
+            if (c->backward)
+            {
+                f->rho00 = alloc(nC); f->U00 = alloc(3*nC); f->phi00 = alloc(nF + 1);
+                f->h00 = alloc(nC); f->K00 = alloc(nC); f->k00 = alloc(nC); f->eps00 = alloc(nC);
+            }
         }
         if (c->turbulence)
         {
@@ -346,9 +346,18 @@ int gsFluidInit
 namespace
 {
 
-//- One SIMPLE iteration (rDeltaT 0) or one Euler time step with nCorr PISO
-//  correctors, in foamRun's order
-int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidReport* frep)
+//- gsSpeciesHost.cuh: the old levels of Y at the start of a step, and the
+//  mass-fraction equations with normaliseY (multicomponentFluid::
+//  thermophysicalPredictor before its energy equation)
+void gsSpeciesOldTime(gsSolverImpl& s, gsf::State& f, const bool bdf);
+void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f);
+
+//- One SIMPLE iteration (rDeltaT 0) or one time step (Euler or backward)
+//  with nCorr PISO correctors, in foamRun's order
+int gsFluidAdvance
+(
+    gsSolver sp, const double rDeltaT, const double dt0, gsReport* rep, gsFluidReport* frep
+)
 {
     using clock = std::chrono::steady_clock;
     auto sec = [](clock::time_point a, clock::time_point b)
@@ -376,6 +385,44 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
         }
         f.rDeltaT = rDeltaT;
         const size_t dC = size_t(m.nC)*sizeof(double);
+        const bool bdf = tr && f.c.backward;
+        const size_t dF = size_t(m.nF)*sizeof(double);
+        if (bdf && f.stepped)
+        {
+            // storeOldTimes: the old level becomes the one before it
+            GS_CUDA(cudaMemcpyAsync(f.rho00, f.rho0, dC, cudaMemcpyDeviceToDevice));
+            GS_CUDA(cudaMemcpyAsync(f.U00, f.U0, 3*dC, cudaMemcpyDeviceToDevice));
+            if (m.nF > 0) GS_CUDA(cudaMemcpyAsync(f.phi00, f.phi0, dF, cudaMemcpyDeviceToDevice));
+            GS_CUDA(cudaMemcpyAsync(f.h00, f.h0, dC, cudaMemcpyDeviceToDevice));
+            GS_CUDA(cudaMemcpyAsync(f.K00, f.K0, dC, cudaMemcpyDeviceToDevice));
+            if (f.c.turbulence)
+            {
+                GS_CUDA(cudaMemcpyAsync(f.k00, f.k0, dC, cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemcpyAsync(f.eps00, f.eps0, dC, cudaMemcpyDeviceToDevice));
+            }
+        }
+        f.dcA = DdtCoeffs{1, 1, 0};
+        f.dcB = DdtCoeffs{1, 1, 0};
+        if (bdf)
+        {
+            if (!(dt0 > 0))
+            {
+                throw std::string("backward needs the previous time step");
+            }
+            // backwardDdtScheme: deltaT0_(vf) is great until vf has two old
+            // time levels. A field gets its second one (a copy of the first)
+            // in the first ddt taken of it, so in a run's first step that
+            // ddt is Euler (dcA) and any later ddt of the same field has
+            // backward's coefficients with the two old levels equal (dcB).
+            const double dt = 1.0/rDeltaT;
+            f.dcB.cT = 1 + dt/(dt + dt0);
+            f.dcB.cT00 = dt*dt/(dt0*(dt + dt0));
+            f.dcB.cT0 = f.dcB.cT + f.dcB.cT00;
+            if (f.stepped)
+            {
+                f.dcA = f.dcB;
+            }
+        }
         if (tr)
         {
             // the old time level, then correctDensity (prePredictor)
@@ -392,7 +439,26 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
                 GS_CUDA(cudaMemcpyAsync(f.k0, s.tk, dC, cudaMemcpyDeviceToDevice));
                 GS_CUDA(cudaMemcpyAsync(f.eps0, s.teps, dC, cudaMemcpyDeviceToDevice));
             }
-            kFluidCorrectRho<<<blocks(m.nC), TPB>>>(m, rDeltaT, f.rho0, s.phi, s.phiB, f.rho);
+            if (f.sp)
+            {
+                gsSpeciesOldTime(s, f, bdf);
+            }
+            if (f.dpdt && f.pOldMade)
+            {
+                // storeOldTimes for p, once its ddt has been taken
+                if (bdf) GS_CUDA(cudaMemcpyAsync(f.pOld2, f.pOld, dC, cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemcpyAsync(f.pOld, f.pA, dC, cudaMemcpyDeviceToDevice));
+            }
+            if (bdf && !f.stepped)
+            {
+                GS_CUDA(cudaMemcpyAsync(f.rho00, f.rho0, dC, cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemcpyAsync(f.U00, f.U0, 3*dC, cudaMemcpyDeviceToDevice));
+                if (m.nF > 0) GS_CUDA(cudaMemcpyAsync(f.phi00, f.phi0, dF, cudaMemcpyDeviceToDevice));
+            }
+            kFluidCorrectRho<<<blocks(m.nC), TPB>>>
+            (
+                m, rDeltaT, f.rho0, s.phi, s.phiB, f.rho, f.dcA, f.rho00
+            );
         }
 
         const bool ras = f.c.turbulence != 0;
@@ -415,13 +481,17 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
             kFluidMuEff<<<blocks(m.nB), TPB>>>(m.nB, f.rhob, f.mub, f.rhoTb, s.u.nuB);
         }
         kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
-        kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
+        // slip is on walls and plain patches here: no symmetry reflection
+        kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb, 0);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
         kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
         if (tr)
         {
-            kFluidDdtU<<<blocks(m.nC), TPB>>>(m, rDeltaT, f.rho, f.rho0, f.U0, s.u);
+            kFluidDdtU<<<blocks(m.nC), TPB>>>
+            (
+                m, rDeltaT, f.rho, f.rho0, f.U0, s.u, f.dcA, f.rho00, f.U00
+            );
         }
         kFluidNeg<<<blocks(3*m.nC), TPB>>>(3*m.nC, f.netForce, s.gp);
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
@@ -440,7 +510,20 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
         const auto t1 = clock::now();
 
         // ------------------------------------------------ energy
-        kFluidHBoundary<<<blocks(m.nB), TPB>>>(m, f.th, f.bTFixed, f.pAb, f.T, f.Tb, f.hb, f.hGradB);
+        if (f.sp)
+        {
+            // the mass fractions first, then the energy with the new composition
+            gsSpeciesSolve(s, f);
+            kSpHBoundary<<<blocks(m.nB), TPB>>>
+            (
+                m, f.sp->mix, f.bTFixed, f.sp->Y, f.sp->Yb, f.pAb, f.T, f.Tb, f.hb,
+                f.hGradB, f.pA
+            );
+        }
+        else
+        {
+        kFluidHBoundary<<<blocks(m.nB), TPB>>>(m, f.th, f.bTFixed, f.pAb, f.T, f.Tb, f.hb, f.hGradB, f.pA);
+        }
         if (corrected)
         {
             kGradSca<<<blocks(m.nC), TPB>>>(m, f.h, f.hb, f.gradH);
@@ -451,20 +534,36 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
         (
             m, f.c.alphaH, f.c.boundedH, f.c.boundedK, s.phi, s.phiB,
             f.hLower, f.hUpper, f.hE, f.hIc, f.hBc, f.h, f.K, f.Kb, f.rho, s.U,
-            f.c.g[0], f.c.g[1], f.c.g[2], s.offC, f.hDiag, f.hRowSum, f.hRhs
+            f.c.g[0], f.c.g[1], f.c.g[2], s.offC, f.hDiag, f.hRowSum, f.hRhs, f.upwindK
         );
-        if (tr)
+        if (tr || f.c.internalE)
         {
+            // steady, internal energy: the pressure work alone
             kFluidDdtH<<<blocks(m.nC), TPB>>>
             (
                 m, rDeltaT, f.rho, f.rho0, f.h0, f.K, f.K0, f.c.internalE,
-                s.phi, s.phiB, f.pA, f.pAb, f.rhob, f.hDiag, f.hRowSum, f.hRhs
+                s.phi, s.phiB, f.pA, f.pAb, f.rhob, f.hDiag, f.hRowSum, f.hRhs,
+                f.dcA, f.rho00, f.h00, f.K00, f.upwindWork, tr ? f.dpdt : nullptr
             );
         }
         gsFluidSolveH(s, f, frep->hInitial, frep->hFinal, frep->hIters);
         kFluidHEval<<<blocks(m.nB), TPB>>>(m, f.bTFixed, f.h, f.hGradB, f.hb);
+        if (f.sp)
+        {
+            kSpThermoCells<<<blocks(m.nC), TPB>>>
+            (
+                m.nC, f.sp->mix, f.sp->Y, f.h, f.pA, f.T, f.rhoT, f.mu, f.ahe
+            );
+            kSpThermoB<<<blocks(m.nB), TPB>>>
+            (
+                m.nB, f.sp->mix, f.bTFixed, f.sp->Yb, f.pAb, f.Tb, f.hb, f.rhoTb, f.mub, f.aheb
+            );
+        }
+        else
+        {
         kFluidThermoCells<<<blocks(m.nC), TPB>>>(m.nC, f.th, f.h, f.pA, f.T, f.rhoT, f.mu, f.ahe);
         kFluidThermoB<<<blocks(m.nB), TPB>>>(m.nB, f.th, f.bTFixed, f.pAb, f.Tb, f.hb, f.rhoTb, f.mub, f.aheb);
+        }
         if (ras)
         {
             kFTNu<<<blocks(m.nC), TPB>>>(m.nC, f.mu, f.rhoT, f.nu);
@@ -499,8 +598,12 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
         );
         if (tr)
         {
-            kFluidDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, f.rhorAUf, f.rho0, f.U0, f.phi0, s.phiHbyA);
-            kFluidDdtRho<<<blocks(m.nC), TPB>>>(m, rDeltaT, f.rho, f.rho0, f.ddtRho);
+            kFluidDdtCorr<<<blocks(m.nF), TPB>>>
+            (
+                m, rDeltaT, f.rhorAUf, f.rho0, f.U0, f.phi0, s.phiHbyA,
+                f.dcB, f.rho00, f.U00, f.phi00
+            );
+            kFluidDdtRho<<<blocks(m.nC), TPB>>>(m, rDeltaT, f.rho, f.rho0, f.ddtRho, f.dcB, f.rho00);
         }
         kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
         // compressible closed domain: p_rgh's level before the solve
@@ -549,6 +652,12 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
             );
             (piso == 0 ? rep->pIters : frep->pIters2) += its;
             (piso == 0 ? rep->pFinal : frep->pFinal2) = r;
+            if (piso < GS_FLUID_MAX_CORR)
+            {
+                if (corr == 0) frep->pInitialC[piso] = r0;
+                frep->pFinalC[piso] = r;
+                frep->pItersC[piso] += its;
+            }
             kFluidPEval<<<blocks(m.nB), TPB>>>(m, s.p, f.pGradB, s.pb);
         }
         if (f.c.adjustMass)
@@ -568,7 +677,7 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
         kFluidNetForce<<<blocks(m.nC), TPB>>>
         (
             m, corrected, f.c.alphaNetForce, s.p, s.gP, s.fcP, f.rhorAUf, f.ghGradRhof,
-            s.pic, s.pbc, f.rhorAUfB, f.ghGradRhofB, f.netForce
+            s.pic, s.pbc, f.rhorAUfB, f.ghGradRhofB, f.netForce, f.rm[0], f.rm[1], f.rm[2]
         );
         kFluidUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, f.netForce, s.U);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
@@ -577,7 +686,10 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
         if (tr)
         {
             // thermo.correctRho(psi*(p - p0)) is zero (Boussinesq); correctDensity
-            kFluidCorrectRho<<<blocks(m.nC), TPB>>>(m, rDeltaT, f.rho0, s.phi, s.phiB, f.rho);
+            kFluidCorrectRho<<<blocks(m.nC), TPB>>>
+            (
+                m, rDeltaT, f.rho0, s.phi, s.phiB, f.rho, f.dcB, f.rho00
+            );
         }
 
         // continuity errors: (domainIntegrate(|rho - thermo.rho|), and signed) / mass
@@ -617,6 +729,28 @@ int gsFluidAdvance(gsSolver sp, const double rDeltaT, gsReport* rep, gsFluidRepo
             GS_CUDA(cudaMemcpyAsync(f.rho, f.rhoT, size_t(m.nC)*sizeof(double), cudaMemcpyDeviceToDevice));
             GS_CUDA(cudaMemcpyAsync(f.rhob, f.rhoTb, size_t(m.nB)*sizeof(double), cudaMemcpyDeviceToDevice));
         }
+        if (tr && f.dpdt)
+        {
+            // dpdt = fvc::ddt(p). This is the only ddt taken of p, so p's
+            // old levels are made here, the first time, as copies of the p
+            // just corrected: dpdt is zero after a run's first corrector,
+            // and backward has both levels (its full coefficients) from the
+            // second on.
+            if (!f.pOldMade)
+            {
+                GS_CUDA(cudaMemcpyAsync(f.pOld, f.pA, dC, cudaMemcpyDeviceToDevice));
+                if (bdf) GS_CUDA(cudaMemcpyAsync(f.pOld2, f.pA, dC, cudaMemcpyDeviceToDevice));
+                GS_CUDA(cudaMemsetAsync(f.dpdt, 0, dC));
+                f.pOldMade = true;
+            }
+            else
+            {
+                kFluidDpdt<<<blocks(m.nC), TPB>>>
+                (
+                    m.nC, rDeltaT, bdf ? f.dcB : DdtCoeffs{1, 1, 0}, f.pA, f.pOld, f.pOld2, f.dpdt
+                );
+            }
+        }
         } // pressure correctors
         s.sync();
         const auto t3 = clock::now();
@@ -654,17 +788,38 @@ extern "C" {
 
 int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
 {
-    return gsFluidAdvance(sp, 0, rep, frep);
+    return gsFluidAdvance(sp, 0, 0, rep, frep);
 }
 
-int gsFluidStep(gsSolver sp, const double dt, gsReport* rep, gsFluidReport* frep)
+int gsFluidStep(gsSolver sp, const double dt, const double dt0, gsReport* rep, gsFluidReport* frep)
 {
     if (!(dt > 0))
     {
         lastError_ = "gsFluidStep: dt must be positive";
         return 1;
     }
-    return gsFluidAdvance(sp, 1.0/dt, rep, frep);
+    return gsFluidAdvance(sp, 1.0/dt, dt0, rep, frep);
+}
+
+int gsFluidCourant(gsSolver sp, double* out)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (!s.fluid)
+        {
+            throw std::string("gsFluidCourant before gsFluidInit");
+        }
+        s.zeroAcc();
+        kFluidCourant<<<blocks(s.m.nC), TPB>>>(s.m, s.phi, s.phiB, s.fluid->rho, s.acc);
+        s.readAcc(out[1], out[0]);
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
 }
 
 int gsFluidGetFields

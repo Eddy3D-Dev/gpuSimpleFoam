@@ -132,6 +132,40 @@ __global__ void kSSTF1B
     F1b[b] = tanh(a2*a2);
 }
 
+//- F23 on the boundary faces, from the face k, omega and wall distance.
+//  kOmegaSST::correct() takes F23 before it solves omega and k and hands the
+//  same field to correctNut(S2, F23), so a calculated nut patch has the F23
+//  of the old face values (kNutB).
+__global__ void kSSTF23B
+(
+    const DMesh m, const gsControls ctl, const double* kb, const double* wb,
+    double* F23b
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const double y = m.yBound[b];
+    if (!(y > 0))
+    {
+        F23b[b] = 1.0;
+        return;
+    }
+    const double kf = kb[b], wf = wb[b], nu = ctl.nu;
+    const double arg2 = fmin
+    (
+        fmax(2.0*sqrt(kf)/(ctl.betaStar*wf*y), 500.0*nu/(y*y*wf)),
+        100.0
+    );
+    double f23 = tanh(arg2*arg2);
+    if (ctl.F3)
+    {
+        const double arg3 = fmin(150.0*nu/(wf*y*y), 10.0);
+        const double a3 = arg3*arg3;
+        f23 *= 1.0 - tanh(a3*a3);
+    }
+    F23b[b] = f23;
+}
+
 //- omegaWallFunction::updateCoeffsMaster (not blended): G and omega of each
 //  wall cell are the |Sf|-weighted averages of the face values
 __global__ void kOmegaWallFn
@@ -266,15 +300,21 @@ __global__ void kSFaces
     }
     else
     {
-        // LimitedLinear: limiter max(min(2/k r, 1), 0), NVDTVD r
+        // LimitedLinear: limiter max(min(2/k r, 1), 0), NVDTVD r.  Where x
+        // is uniform gradf is 0 and r is +-2000 on the sign of gradcf, which
+        // is round-off there: d & gradc as LimitedScheme evaluates it, d =
+        // C[nei] - C[own], the products rounded and summed in order, on the
+        // gradient of kGradScaExact.
         const double gradf = x[n] - x[o];
-        double gradcf = 0;
+        double gradcf;
         {
-            const int cu = ph > 0 ? o : n;
-            for (int i = 0; i < 3; i++)
-            {
-                gradcf += (m.dO[3*f+i] - m.dN[3*f+i])*g[3*cu+i];
-            }
+            const double* d = m.dC + 3*f;
+            const double* gc = g + 3*(ph > 0 ? o : n);
+            gradcf = __dadd_rn
+            (
+                __dadd_rn(__dmul_rn(d[0], gc[0]), __dmul_rn(d[1], gc[1])),
+                __dmul_rn(d[2], gc[2])
+            );
         }
         double r;
         if (fabs(gradcf) >= 1000.0*fabs(gradf))
@@ -556,6 +596,107 @@ __global__ void kJacobiRes1
     blockAddN<3>(v, acc, idx);
 }
 
+// BiCGStab with the diagonal as right preconditioner, for a scalar system
+// Jacobi does not converge on (gsSolverImpl::sweepS); acc[0], acc[1] take
+// the sums
+
+//- r = rh = b - A x, p = v = 0; acc[0] += |r|_1
+__global__ void kKInit
+(
+    const DMesh m, const double* offC, const double* diag, const double* x,
+    const double* b, double* r, double* rh, double* p, double* v, double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double val[1] = {0};
+    if (c < m.nC)
+    {
+        double off = 0;
+        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+        {
+            off += offC[q]*x[m.cfNbr[q]];
+        }
+        const double rr = b[c] - (diag[c]*x[c] + off);
+        r[c] = rh[c] = rr;
+        p[c] = v[c] = 0;
+        val[0] = fabs(rr);
+    }
+    const int idx[1] = {0};
+    blockAddN<1>(val, acc, idx);
+}
+
+//- acc[0] += a.b, acc[1] += b.b
+__global__ void kKDot(const int n, const double* a, const double* b, double* acc)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double val[2] = {0, 0};
+    if (i < n)
+    {
+        val[0] = a[i]*b[i];
+        val[1] = b[i]*b[i];
+    }
+    const int idx[2] = {0, 1};
+    blockAddN<2>(val, acc, idx);
+}
+
+//- p = r + beta (p - omega v)
+__global__ void kKP
+(
+    const int n, const double* r, const double* v, const double beta,
+    const double omega, double* p
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) p[i] = r[i] + beta*(p[i] - omega*v[i]);
+}
+
+//- ph = p/diag, v = A ph
+__global__ void kKMul
+(
+    const DMesh m, const double* offC, const double* diag, const double* p,
+    double* ph, double* v
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double off = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int nb = m.cfNbr[q];
+        off += offC[q]*(p[nb]/diag[nb]);
+    }
+    ph[c] = p[c]/diag[c];
+    v[c] = p[c] + off;
+}
+
+//- s = r + a v
+__global__ void kKAxpy(const int n, const double* r, const double a, const double* v, double* s)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) s[i] = r[i] + a*v[i];
+}
+
+//- x += alpha ph + omega sh, r = s - omega t; acc[0] += |r|_1
+__global__ void kKX
+(
+    const int n, const double alpha, const double* ph, const double omega,
+    const double* sh, const double* s, const double* t, double* x, double* r,
+    double* acc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double val[1] = {0};
+    if (i < n)
+    {
+        x[i] += alpha*ph[i] + omega*sh[i];
+        const double rr = s[i] - omega*t[i];
+        r[i] = rr;
+        val[0] = fabs(rr);
+    }
+    const int idx[1] = {0};
+    blockAddN<1>(val, acc, idx);
+}
+
 __global__ void kCopy(const int n, const double* a, double* b)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -692,6 +833,10 @@ __global__ void kBoundMin
         for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
         {
             const int b = m.cbFace[q];
+            // an empty (or cyclic) patch's slot is no face: zero Sf, and a
+            // unit bMagSf that must not weigh in fvc::average
+            const double* S = m.bSf + 3*b;
+            if (S[0] == 0 && S[1] == 0 && S[2] == 0) continue;
             s += m.bMagSf[b]*fmax(xb[b], mn);
             a += m.bMagSf[b];
         }
@@ -734,7 +879,7 @@ __global__ void kNutB
     const DMesh m, const gsControls ctl, const double* U, const double* Ub,
     const double* k, const double* kb, const double* epsb, const double* nut,
     const double* cmuCell, double* nutb, double* nuB,
-    const double* gradU
+    const double* gradU, const double* f23b
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -838,8 +983,8 @@ __global__ void kNutB
             // a calculated nut: a1 k/max(a1 omega, b1 F23 sqrt(S2)) with the
             // face values, as OpenFOAM evaluates the expression on the patch:
             // S2 from Gauss grad(U)'s boundary value (the cell gradient with
-            // its normal part replaced by snGrad) and F23 from the face's
-            // k, omega and wall distance
+            // its normal part replaced by snGrad) and the F23 correct()
+            // took before its solves (kSSTF23B)
             const double* g = gradU + 9*c;
             const double A = m.bMagSf[b];
             const double n[3] = {m.bSf[3*b]/A, m.bSf[3*b+1]/A, m.bSf[3*b+2]/A};
@@ -860,20 +1005,8 @@ __global__ void kNutB
                 }
             }
             const double S2b = 2.0*ss;
-            const double kf = kb[b], wf = epsb[b], y = m.yBound[b], nu = ctl.nu;
-            const double arg2 = fmin
-            (
-                fmax(2.0*sqrt(kf)/(ctl.betaStar*wf*y), 500.0*nu/(y*y*wf)),
-                100.0
-            );
-            double f23 = tanh(arg2*arg2);
-            if (ctl.F3)
-            {
-                const double arg3 = fmin(150.0*nu/(wf*y*y), 10.0);
-                const double a3 = arg3*arg3;
-                f23 *= 1.0 - tanh(a3*a3);
-            }
-            v = ctl.a1*kf/fmax(ctl.a1*wf, ctl.b1*f23*sqrt(S2b));
+            const double kf = kb[b], wf = epsb[b];
+            v = ctl.a1*kf/fmax(ctl.a1*wf, ctl.b1*f23b[b]*sqrt(S2b));
         }
         else
         {

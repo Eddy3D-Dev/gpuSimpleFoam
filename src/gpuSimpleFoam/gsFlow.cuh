@@ -186,6 +186,40 @@ __global__ void kGradSca(const DMesh m, const double* p, const double* pb, doubl
     g[3*c] = s0*rV; g[3*c+1] = s1*rV; g[3*c+2] = s2*rV;
 }
 
+//- Gauss linear gradient of a scalar in gaussGrad::gradf's own arithmetic:
+//  the face value w (P - N) + N, the faces of a cell in ascending index
+//  and then its boundary faces in patch order, each product rounded before
+//  it is added (no fused multiply-add) and the sum divided by V.  On a
+//  uniform field the result is the round-off of the cell's face-area sum,
+//  with foamRun's bits; the NVD/TVD limiters take its sign there
+//  (kSFaces), so the plain kGradSca will not do for them.
+__global__ void kGradScaExact(const DMesh m, const double* p, const double* pb, double* g)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double s0 = 0, s1 = 0, s2 = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const int f = e >= 0 ? e : ~e;
+        const double s = e >= 0 ? 1.0 : -1.0;
+        const double pN = p[m.nei[f]];
+        const double pf = __dadd_rn(__dmul_rn(m.w[f], p[m.own[f]] - pN), pN);
+        s0 = __dadd_rn(s0, s*__dmul_rn(m.Sf[3*f], pf));
+        s1 = __dadd_rn(s1, s*__dmul_rn(m.Sf[3*f+1], pf));
+        s2 = __dadd_rn(s2, s*__dmul_rn(m.Sf[3*f+2], pf));
+    }
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        s0 = __dadd_rn(s0, __dmul_rn(m.bSf[3*b], pb[b]));
+        s1 = __dadd_rn(s1, __dmul_rn(m.bSf[3*b+1], pb[b]));
+        s2 = __dadd_rn(s2, __dmul_rn(m.bSf[3*b+2], pb[b]));
+    }
+    const double V = m.V[c];
+    g[3*c] = s0/V; g[3*c+1] = s1/V; g[3*c+2] = s2/V;
+}
+
 //- gaussGrad::correctBoundaryConditions for grad(U) on boundary faces:
 //  Gb = G0 + n (snGrad(U) - n.G0), G0 the cell's gradient (on symmetry
 //  patches its reflection average (G + R G R)/2, R = I - 2nn: there the
@@ -193,9 +227,13 @@ __global__ void kGradSca(const DMesh m, const double* p, const double* pb, doubl
 //  condition on a wall or a plain patch it has the calculated one, and G0
 //  stays the cell's gradient).  Every
 //  supported condition has snGrad = deltaCoeffs (Ub - U_P) with Ub fresh.
+//  reflect 0: the GS_SYMMETRY faces are slip conditions on walls or plain
+//  patches, where grad(U)'s patch field is the calculated one, not the
+//  symmetry constraint's, so G0 is the cell's gradient there too.
 __global__ void kGradUBoundary
 (
-    const DMesh m, const double* U, const double* Ub, const double* G, double* Gb
+    const DMesh m, const double* U, const double* Ub, const double* G, double* Gb,
+    const int reflect = 1
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -205,7 +243,7 @@ __global__ void kGradUBoundary
     for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
     double g0[9];
     for (int k = 0; k < 9; k++) g0[k] = G[9*c+k];
-    if (m.bUType[b] == GS_SYMMETRY && !(m.bUSlip && m.bUSlip[b]))
+    if (reflect && m.bUType[b] == GS_SYMMETRY && !(m.bUSlip && m.bUSlip[b]))
     {
         double R[9], RG[9];
         for (int i = 0; i < 3; i++)
@@ -421,7 +459,8 @@ __global__ void kUCells
 (
     const DMesh m, const gsControls ctl, const double* phi, const double* phiB,
     const double* U, UCoeffs u, const double rDeltaT = 0, const double* U0 = nullptr,
-    const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr
+    const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr,
+    const double* sp = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -490,6 +529,12 @@ __global__ void kUCells
             for (int i = 0; i < 3; i++) s += Cd[3*j+i]*uc[i];
             S[j] -= V*s;
         }
+    }
+
+    // fvm::Sp(sp, U): diag += V sp (gpuAdjointFoam's porosity alpha)
+    if (sp)
+    {
+        D0 += m.V[c]*sp[c];
     }
 
     // fvm::ddt(U): Euler, diag rDeltaT V, source rDeltaT V U0; backward,
