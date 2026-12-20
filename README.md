@@ -541,7 +541,7 @@ discretisation.
 ## gpuFluidFoam: buoyant flow (experimental)
 
 `gpuFluidFoam` is `foamRun -solver fluid` (buoyant flow with heat transfer) with each
-SIMPLE iteration on the GPU: the momentum predictor, the enthalpy equation and the
+SIMPLE iteration or time step on the GPU: the momentum predictor, the enthalpy equation and the
 thermo update, and the buoyant pressure corrector (`p_rgh`, the relaxed net force).
 OpenFOAM's own `fluid` solver object reads and sets up the case, as `foamRun` does,
 and writes the fields; only the iterations run on the GPU. Run it in the case
@@ -551,11 +551,11 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 
 | | |
 |---|---|
-| Time | steady (`steadyState`), SIMPLE with one corrector |
+| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler` with a fixed `deltaT`, one outer corrector and `nCorrectors` PISO correctors (Boussinesq), no relaxation |
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
-| Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst`, `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
+| Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy`, or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
-| Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `bounded Gauss upwind` for k and epsilon; `Gauss linear corrected` or `uncorrected` Laplacians |
+| Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
 | Boundaries | walls and patches: U `noSlip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
 | Pressure solver | AmgX, or `gpuAMG yes;` in `p_rgh` |
 
@@ -605,8 +605,20 @@ the tutorial's own tolerances for 3,000 iterations, both reach the same residual
 `foamRun` (one CPU core). Both are still drifting slowly then, by the same amount, and
 are within that drift of each other.
 
+Transient: OpenFOAM's `hotRoomBoussinesq` tutorial as shipped (`eConst`, internal energy,
+`kEpsilon`, `Euler`, `nCorrectors 2`), with every tolerance 1e-13 and `relTol 0`: over
+20 time steps every field agrees within 2e-12 of its range, `alphat` included, and the
+initial residuals of both pressure correctors within 11-13 digits; `Pr` 0.71 in place of
+0.7 moves the fields by 3e-5 to 2e-3. (In a run's first step `foamRun`'s `fvc::ddt(rho, K)`
+is nearly zero: OpenFOAM makes K's old time level when the energy equation first asks
+for it, after the momentum predictor has set K. `gpuFluidFoam` does the same.) At the
+tutorial's own tolerances its 1,000 steps take 9.9 s on the GPU and 6.5 s in `foamRun`;
+4,000 cells is too few for a GPU. The two end 0.1 to 0.3 of range apart, which is how
+far `foamRun` moves itself when its `p_rgh` solver is GAMG instead of PCG: at Courant
+11 this flow follows its linear solvers' round-off.
+
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
-shipped), transient runs, then two-way conjugate heat transfer.
+shipped), transient `perfectGas`, then two-way conjugate heat transfer.
 
 ## solver gpuAMG for any OpenFOAM solver
 

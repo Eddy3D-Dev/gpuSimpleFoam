@@ -917,7 +917,7 @@ __global__ void kPCells
     const double* phiHbyAB, const double* fc, const int useCorr,
     const double* pic, const double* pbc,
     double* pDiag, double* pDiagFull, double* pB,
-    double* vals, const int* diagPos
+    double* vals, const int* diagPos, const double* extra = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -940,6 +940,7 @@ __global__ void kPCells
         ic += pic[b];
         bc += pbc[b];
     }
+    if (extra) src += extra[c];   // gpuFluidFoam: V*fvc::ddt(rho)
     double dRef = d;
     if (c == ctl.pRefCell)
     {

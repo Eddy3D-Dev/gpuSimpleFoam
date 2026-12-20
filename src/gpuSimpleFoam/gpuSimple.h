@@ -528,6 +528,14 @@ typedef struct
     int adjustMass;               /* steady closed domain, perfectGas: the
                                      pressure level keeps initialMass */
     double initialMass;           /* fvc::domainIntegrate(rho) at start */
+    int internalE;                /* sensibleInternalEnergy, eConst: Cp is
+                                     Cv and hsRef esRef; the energy equation
+                                     takes the pressure work div(phi, p/rho) */
+    int turbBounded;              /* div(phi,k), div(phi,epsilon) bounded */
+    int transient;                /* Euler time steps (gsFluidStep), PISO */
+    int nCorr;                    /* PIMPLE nCorrectors (transient) */
+    double pTolFinal, pRelTolFinal;   /* p_rghFinal, for the last corrector */
+    int pMaxIterFinal;
 } gsFluidControls;
 
 typedef struct
@@ -535,6 +543,8 @@ typedef struct
     double hInitial, hFinal;
     int hIters;
     double tEnergy;
+    double pInitial2, pFinal2;    /* transient: the second pressure corrector */
+    int pIters2;
 } gsFluidReport;
 
 /* Cells (nCells), boundary faces (nBoundaryFaces), ghf on every face
@@ -551,6 +561,12 @@ GS_API int gsFluidInit
 
 /* One SIMPLE iteration: momentum, energy, buoyant pressure corrector */
 GS_API int gsFluidIterate(gsSolver s, gsReport* report, gsFluidReport* fluid);
+
+/* One Euler time step of length dt (gsFluidControls.transient): the
+   density, momentum, energy, nCorr buoyant pressure correctors (each with
+   ddtCorr and fvc::ddt(rho), then the density), turbulence, rho =
+   thermo.rho(); the fields at the start are the old time's. */
+GS_API int gsFluidStep(gsSolver s, double dt, gsReport* report, gsFluidReport* fluid);
 
 /* phi: nInternalFaces + nBoundaryFaces (mass flux) */
 GS_API int gsFluidGetFields

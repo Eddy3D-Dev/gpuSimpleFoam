@@ -3,7 +3,9 @@
 
   OpenFOAM 14's `fluid` module (buoyant flow with heat transfer) for steady
   cases, laminar or RAS kEpsilon with wall functions, with heRhoThermo, pureMixture, constTransport, hConstThermo,
-  the Boussinesq or perfectGas equation of state and sensibleEnthalpy.  The case is read and
+  the Boussinesq or perfectGas equation of state and sensibleEnthalpy (or,
+  Boussinesq, eConst with sensibleInternalEnergy); steady, or transient with
+  Euler time steps and PISO correctors.  The case is read and
   set up by OpenFOAM's own `fluid` solver object (thermo, p, p_rgh, rho, phi,
   netForce, gh, ghf exactly as foamRun makes them), then every SIMPLE
   iteration (momentum, energy, buoyant pressure corrector) runs on the GPU in
@@ -104,6 +106,11 @@ dictionary patchFieldDict(const fvPatchScalarField& pf)
     return dictionary(is);
 }
 
+bool perfectGasCase(const dictionary& phys)
+{
+    return phys.subDict("thermoType").lookup<word>("equationOfState") == "perfectGas";
+}
+
 void requireWord(const dictionary& d, const word& key, const word& want, const string& where)
 {
     const word got = d.lookup<word>(key);
@@ -137,13 +144,29 @@ int main(int argc, char *argv[])
     (
         IOobject("fvSchemes", runTime.system(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
     );
-    if (entryText(schemes.subDict("ddtSchemes"), "default") != "steadyState")
+    const string ddtScheme = entryText(schemes.subDict("ddtSchemes"), "default");
+    if (ddtScheme != "steadyState" && ddtScheme != "Euler")
     {
-        refuse("transient runs (ddtSchemes " + entryText(schemes.subDict("ddtSchemes"), "default") + ")");
+        refuse("ddtSchemes " + ddtScheme + " (steadyState or Euler)");
     }
+    const bool transient = ddtScheme == "Euler";
+    if (transient && runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false))
+    {
+        refuse("adjustTimeStep yes (a fixed deltaT only, for now)");
+    }
+    // the energy variable: h (sensibleEnthalpy) or e (sensibleInternalEnergy)
+    IOdictionary phys0
+    (
+        IOobject("physicalProperties", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
+    );
+    const bool internalE =
+        phys0.subDict("thermoType").lookup<word>("energy") == "sensibleInternalEnergy";
+    const word heName(internalE ? "e" : "h");
+    //- a solver or relaxation entry's name: the final iteration's in a transient run
+    auto sel = [&](const word& n) { return transient ? word(n + "Final") : n; };
     {
         const dictionary& d = schemes.subDict("gradSchemes");
-        for (const word k : {"default", "grad(U)", "grad(h)", "grad(rho)", "grad(p_rgh)", "grad(k)", "grad(epsilon)"})
+        for (const word& k : {word("default"), word("grad(U)"), word("grad(" + heName + ")"), word("grad(rho)"), word("grad(p_rgh)"), word("grad(k)"), word("grad(epsilon)")})
         {
             if (d.found(k) && entryText(d, k) != "Gauss linear")
             {
@@ -166,7 +189,13 @@ int main(int argc, char *argv[])
             else refuse("divSchemes " + k + " " + s + " (" + scheme + ", bounded or not)");
         };
         div("div(phi,U)", "Gauss upwind", boundedU);
-        div("div(phi,h)", "Gauss upwind", boundedH);
+        div("div(phi," + heName + ")", "Gauss upwind", boundedH);
+        if (internalE)
+        {
+            bool b = false;
+            div("div(phi,(p|rho))", "Gauss linear", b);
+            if (b) refuse("a bounded div(phi,(p|rho))");
+        }
         div("div(phi,K)", "Gauss linear", boundedK);
         bool unused = false;
         div("div(((rho*nuEff)*dev2(T(grad(U)))))", "Gauss linear", unused);
@@ -194,14 +223,22 @@ int main(int argc, char *argv[])
         requireWord(tt, "type", "heRhoThermo", "thermoType");
         requireWord(tt, "mixture", "pureMixture", "thermoType");
         requireWord(tt, "transport", "const", "thermoType");
-        requireWord(tt, "thermo", "hConst", "thermoType");
+        requireWord(tt, "thermo", internalE ? "eConst" : "hConst", "thermoType");
         const word eos = tt.lookup<word>("equationOfState");
         if (eos != "Boussinesq" && eos != "perfectGas")
         {
             refuse("thermoType equationOfState " + eos + " (Boussinesq or perfectGas)");
         }
         requireWord(tt, "specie", "specie", "thermoType");
-        requireWord(tt, "energy", "sensibleEnthalpy", "thermoType");
+        const word en = tt.lookup<word>("energy");
+        if (en != "sensibleEnthalpy" && en != "sensibleInternalEnergy")
+        {
+            refuse("thermoType energy " + en + " (sensibleEnthalpy or sensibleInternalEnergy)");
+        }
+        if (internalE && eos != "Boussinesq")
+        {
+            refuse("sensibleInternalEnergy with " + eos + " (with Boussinesq only, for now)");
+        }
     }
     const bool perfectGas =
         phys.subDict("thermoType").lookup<word>("equationOfState") == "perfectGas";
@@ -212,6 +249,7 @@ int main(int argc, char *argv[])
     }
 
     bool ras = false;
+    int turbBounded = -1;
     dictionary rasDict;
     {
         IOdictionary mt
@@ -246,10 +284,13 @@ int main(int argc, char *argv[])
         const dictionary& d = schemes.subDict("divSchemes");
         for (const word k : {"div(phi,k)", "div(phi,epsilon)"})
         {
-            if (entryText(d, k) != "bounded Gauss upwind")
+            const string s = entryText(d, k);
+            const int b = s == "bounded Gauss upwind" ? 1 : s == "Gauss upwind" ? 0 : -1;
+            if (b < 0 || (turbBounded >= 0 && b != turbBounded))
             {
-                refuse("divSchemes " + k + " " + entryText(d, k) + " (bounded Gauss upwind)");
+                refuse("divSchemes " + k + " " + s + " (Gauss upwind, bounded or not, the same for k and epsilon)");
             }
+            turbBounded = b;
         }
         const dictionary& ld = schemes.subDict("laplacianSchemes");
         for (const word k : {"laplacian(DkEff,k)", "laplacian(DepsilonEff,epsilon)", "laplacian(alphaEff,h)"})
@@ -261,7 +302,7 @@ int main(int argc, char *argv[])
         }
         for (const word f : {"k", "epsilon"})
         {
-            const dictionary& sd = mesh.solution().solverDict(f);
+            const dictionary& sd = mesh.solution().solverDict(sel(f));
             if (sd.lookupOrDefault<label>("minIter", 0) > 0) refuse(f + " minIter");
         }
     }
@@ -295,7 +336,9 @@ int main(int argc, char *argv[])
 
     const dictionary& pimpleDict = mesh.solution().subDict("PIMPLE");
     if (pimpleDict.lookupOrDefault<label>("nOuterCorrectors", 1) != 1) refuse("nOuterCorrectors > 1");
-    if (pimpleDict.lookupOrDefault<label>("nCorrectors", 1) != 1) refuse("nCorrectors > 1 in a steady run");
+    const label nCorr = pimpleDict.lookupOrDefault<label>("nCorrectors", 1);
+    if (!transient && nCorr != 1) refuse("nCorrectors > 1 in a steady run");
+    if (nCorr < 1) refuse("nCorrectors < 1");
     if (pimpleDict.lookupOrDefault<Switch>("transonic", false)) refuse("transonic");
     if (pimpleDict.lookupOrDefault<Switch>("consistent", false)) refuse("consistent");
     if (!pimpleDict.lookupOrDefault<Switch>("momentumPredictor", true)) refuse("momentumPredictor no");
@@ -314,9 +357,29 @@ int main(int argc, char *argv[])
             refuse("field relaxation of " + f);
         }
     }
-    for (const word f : {"U", "h"})
+    if (transient)
     {
-        const dictionary& sd = mesh.solution().solverDict(f);
+        // one outer corrector, which is the final iteration: the Final
+        // relaxation factors apply; the GPU takes none
+        for (const word& f : {word("U"), heName, word("k"), word("epsilon")})
+        {
+            if (mesh.solution().relaxEquation(sel(f)) && mesh.solution().equationRelaxationFactor(sel(f)) != 1)
+            {
+                refuse("equation relaxation of " + sel(f) + " in a transient run");
+            }
+        }
+        if (mesh.solution().relaxField(sel("p_rgh")) && mesh.solution().fieldRelaxationFactor(sel("p_rgh")) != 1)
+        {
+            refuse("field relaxation of " + sel("p_rgh") + " in a transient run");
+        }
+        if (perfectGasCase(phys0))
+        {
+            refuse("transient perfectGas (for now)");
+        }
+    }
+    for (const word& f : {word("U"), heName})
+    {
+        const dictionary& sd = mesh.solution().solverDict(sel(f));
         if (sd.lookupOrDefault<label>("minIter", 0) > 0) refuse(f + " minIter");
     }
 
@@ -329,7 +392,7 @@ int main(int argc, char *argv[])
     volScalarField& p_rgh = mesh.lookupObjectRef<volScalarField>("p_rgh");
     volScalarField& rho = mesh.lookupObjectRef<volScalarField>("rho");
     volScalarField& T = mesh.lookupObjectRef<volScalarField>("T");
-    const volScalarField& h = mesh.lookupObject<volScalarField>("h");
+    const volScalarField& h = mesh.lookupObject<volScalarField>(heName);
     surfaceScalarField& phi = mesh.lookupObjectRef<surfaceScalarField>("phi");
     const volScalarField& gh = mesh.lookupObject<volScalarField>("gh");
     const surfaceScalarField& ghf = mesh.lookupObject<surfaceScalarField>("ghf");
@@ -551,7 +614,7 @@ int main(int argc, char *argv[])
     ctl.laplacianCorrected = laplacianCorrected;
     ctl.nNonOrthCorr = pimpleDict.lookupOrDefault<label>("nNonOrthogonalCorrectors", 0);
     ctl.alphaU =
-        mesh.solution().relaxEquation("U") ? mesh.solution().equationRelaxationFactor("U") : 0;
+        !transient && mesh.solution().relaxEquation("U") ? mesh.solution().equationRelaxationFactor("U") : 0;
     ctl.alphaP = 0;
     {
         label refCell = -1;
@@ -569,7 +632,7 @@ int main(int argc, char *argv[])
         }
     }
     {
-        const dictionary& sU = mesh.solution().solverDict("U");
+        const dictionary& sU = mesh.solution().solverDict(sel("U"));
         ctl.UTolerance = sU.lookup<scalar>("tolerance");
         ctl.URelTol = sU.lookupOrDefault<scalar>("relTol", 0);
         ctl.UMaxIter = sU.lookupOrDefault<label>("maxIter", 1000);
@@ -602,18 +665,18 @@ int main(int argc, char *argv[])
         ctl.wfKappa = wfKappa;
         ctl.wfE = wfE;
         ctl.wfYPlusLam = wfYPlusLam;
-        const dictionary& sk = mesh.solution().solverDict("k");
+        const dictionary& sk = mesh.solution().solverDict(sel("k"));
         ctl.kTolerance = sk.lookupOrDefault<scalar>("tolerance", 1e-6);
         ctl.kRelTol = sk.lookupOrDefault<scalar>("relTol", 0);
         ctl.kMaxIter = sk.lookupOrDefault<label>("maxIter", 1000);
-        const dictionary& se = mesh.solution().solverDict("epsilon");
+        const dictionary& se = mesh.solution().solverDict(sel("epsilon"));
         ctl.epsTolerance = se.lookupOrDefault<scalar>("tolerance", 1e-6);
         ctl.epsRelTol = se.lookupOrDefault<scalar>("relTol", 0);
         ctl.epsMaxIter = se.lookupOrDefault<label>("maxIter", 1000);
         ctl.alphaK =
-            mesh.solution().relaxEquation("k") ? mesh.solution().equationRelaxationFactor("k") : 0;
+            !transient && mesh.solution().relaxEquation("k") ? mesh.solution().equationRelaxationFactor("k") : 0;
         ctl.alphaEps =
-            mesh.solution().relaxEquation("epsilon") ? mesh.solution().equationRelaxationFactor("epsilon") : 0;
+            !transient && mesh.solution().relaxEquation("epsilon") ? mesh.solution().equationRelaxationFactor("epsilon") : 0;
     }
 
     gsFluidControls fc;
@@ -621,9 +684,12 @@ int main(int argc, char *argv[])
     {
         const dictionary& td = mix.subDict("thermodynamics");
         const dictionary& trd = mix.subDict("transport");
-        fc.Cp = td.lookup<scalar>("Cp");
+        // eConst: Cv and esRef in the places of hConst's Cp and hsRef (with
+        // Boussinesq, Cp = Cv, so kappa = Cv*mu/Pr)
+        fc.Cp = td.lookup<scalar>(internalE ? "Cv" : "Cp");
         fc.Tref = td.lookupOrDefault<scalar>("Tref", constant::thermodynamic::Tstd);
-        fc.hsRef = td.lookupOrDefault<scalar>("hsRef", 0);
+        fc.hsRef = td.lookupOrDefault<scalar>(internalE ? "esRef" : "hsRef", 0);
+        fc.internalE = internalE ? 1 : 0;
         if (perfectGas)
         {
             fc.perfectGas = 1;
@@ -644,18 +710,27 @@ int main(int argc, char *argv[])
     for (direction j = 0; j < 3; j++) fc.g[j] = g.value()[j];
     fc.pRef = pRef;
     fc.alphaH =
-        mesh.solution().relaxEquation("h") ? mesh.solution().equationRelaxationFactor("h") : 0;
+        !transient && mesh.solution().relaxEquation(heName) ? mesh.solution().equationRelaxationFactor(heName) : 0;
     fc.alphaNetForce =
-        mesh.solution().relaxField("p_rgh") ? mesh.solution().fieldRelaxationFactor("p_rgh") : 1;
+        !transient && mesh.solution().relaxField("p_rgh") ? mesh.solution().fieldRelaxationFactor("p_rgh") : 1;
     fc.boundedH = boundedH ? 1 : 0;
     fc.boundedK = boundedK ? 1 : 0;
     {
-        const dictionary& sh = mesh.solution().solverDict("h");
+        const dictionary& sh = mesh.solution().solverDict(sel(heName));
         fc.hTolerance = sh.lookup<scalar>("tolerance");
         fc.hRelTol = sh.lookupOrDefault<scalar>("relTol", 0);
         fc.hMaxIter = sh.lookupOrDefault<label>("maxIter", 1000);
     }
     fc.turbulence = ras ? 1 : 0;
+    fc.turbBounded = ras ? turbBounded : 1;
+    fc.transient = transient ? 1 : 0;
+    fc.nCorr = nCorr;
+    {
+        const dictionary& sp = mesh.solution().solverDict(sel("p_rgh"));
+        fc.pTolFinal = sp.lookup<scalar>("tolerance");
+        fc.pRelTolFinal = sp.lookupOrDefault<scalar>("relTol", 0);
+        fc.pMaxIterFinal = sp.lookupOrDefault<label>("maxIter", 1000);
+    }
     // steady closed domain (p_rgh needs a reference), compressible: the
     // pressure level keeps the initial mass
     fc.adjustMass = perfectGas && p_rgh.needReference() ? 1 : 0;
@@ -674,7 +749,9 @@ int main(int argc, char *argv[])
         Info<< "Boussinesq (rho0 " << fc.rho0 << ", beta " << fc.beta << ", T0 " << fc.T0 << ")";
     }
     Info<< ", Cp " << fc.Cp << ", mu " << fc.mu
-        << (ras ? ", RAS kEpsilon" : ", laminar") << ", relaxation U " << ctl.alphaU << " h " << fc.alphaH
+        << (ras ? ", RAS kEpsilon" : ", laminar")
+        << (transient ? ", transient (Euler, nCorrectors " + Foam::name(nCorr) + ")" : string(", steady")).c_str()
+        << ", relaxation U " << ctl.alphaU << " " << heName << " " << fc.alphaH
         << " p_rgh " << fc.alphaNetForce << ", pRefCell " << ctl.pRefCell
         << ", Laplacian " << (laplacianCorrected ? "corrected" : "uncorrected")
         << nl << endl;
@@ -833,7 +910,12 @@ int main(int argc, char *argv[])
         Info<< "Time = " << runTime.userTimeName() << nl << endl;
         gsReport rep;
         gsFluidReport frep;
-        if (gsFluidIterate(gs, &rep, &frep))
+        if
+        (
+            transient
+          ? gsFluidStep(gs, runTime.deltaTValue(), &rep, &frep)
+          : gsFluidIterate(gs, &rep, &frep)
+        )
         {
             FatalErrorInFunction << "GPU iteration failed: " << gsLastError() << exit(FatalError);
         }
@@ -843,10 +925,16 @@ int main(int argc, char *argv[])
             Info<< "GPU Jacobi:  Solving for " << cn[k] << ", Initial residual = " << rep.UInitial[k]
                 << ", Final residual = " << rep.UFinal[k] << ", No Iterations " << rep.UIters[k] << nl;
         }
-        Info<< "GPU Jacobi:  Solving for h, Initial residual = " << frep.hInitial
+        Info<< "GPU Jacobi:  Solving for " << heName << ", Initial residual = " << frep.hInitial
             << ", Final residual = " << frep.hFinal << ", No Iterations " << frep.hIters << nl
             << "GPU " << (ctl.pGpuAmg ? "gpuAMG" : "AmgX") << ":  Solving for p_rgh, Initial residual = "
-            << rep.pInitial << ", Final residual = " << rep.pFinal << ", No Iterations " << rep.pIters << nl
+            << rep.pInitial << ", Final residual = " << rep.pFinal << ", No Iterations " << rep.pIters << nl;
+        if (transient && nCorr > 1)
+        {
+            Info<< "GPU " << (ctl.pGpuAmg ? "gpuAMG" : "AmgX") << ":  Solving for p_rgh, Initial residual = "
+                << frep.pInitial2 << ", Final residual = " << frep.pFinal2 << ", No Iterations " << frep.pIters2 << nl;
+        }
+        Info
             << "time step continuity errors : sum local = " << rep.contLocal
             << ", global = " << rep.contGlobal << nl;
         if (ras)
