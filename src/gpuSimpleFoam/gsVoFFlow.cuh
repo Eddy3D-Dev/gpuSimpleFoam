@@ -554,7 +554,7 @@ int gsVoFStep(gsVoF vp, const double dt, gsVoFReport* rep, gsVoFFlowReport* frep
                 m, pc, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, 0, s.pic, s.pbc,
                 s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos
             );
-            s.sync();
+            s.check();
             const double r0 = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
             double r = r0;
             int its = 0;
@@ -597,7 +597,7 @@ int gsVoFStep(gsVoF vp, const double dt, gsVoFReport* rep, gsVoFFlowReport* frep
         if (m.nF) GS_CUDA(cudaMemcpyAsync(v.phi, s.phi, m.nF*sizeof(double), cudaMemcpyDeviceToDevice));
         if (m.nB) GS_CUDA(cudaMemcpyAsync(v.phi + m.nF, s.phiB, m.nB*sizeof(double), cudaMemcpyDeviceToDevice));
         fl.stepped = true;
-        s.sync();
+        s.check();
         frep->tPSolve = tSolve;
         return 0;
     }

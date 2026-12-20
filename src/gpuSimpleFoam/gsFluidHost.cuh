@@ -61,7 +61,7 @@ struct State
     // buoyant pressure
     double *rhorAUf, *ghGradRhof, *rhorAUfB, *ghGradRhofB, *pGradB;
     // Jacobi ring and reductions for h
-    double* ring[gsSolverImpl::maxBatch + 1];
+    double* ring[gsSolverImpl::nRing];
     double* accS;
     std::vector<double> accSHost;
     int prevIters = 1;
@@ -88,60 +88,46 @@ void gsFluidSolveH
 )
 {
     const DMesh& m = s.m;
-    const int R = gsSolverImpl::maxBatch + 1;
-    GS_CUDA(cudaMemsetAsync(f.accS, 0, f.accSHost.size()*sizeof(double)));
-    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, f.h, f.ring[0], f.accS);
+    // Jacobi sweeps that stop on the device (JStop): the state slot, then
+    // the residual slots
+    double* acc = f.accS + 1;
     const int maxSweep =
-        std::min(std::max(f.c.hMaxIter, 0), int(f.accSHost.size()/3) - 3);
-    int launched = 0, accepted = -1;
-    double r0 = 0, target = 0;
-    const int predicted = 1 + f.prevIters;
-    while (accepted < 0)
-    {
-        int nb = predicted > launched ? predicted - launched : 2;
-        nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
-        for (int i = launched; i < launched + nb; i++)
+        std::min(std::max(f.c.hMaxIter, 0), int((f.accSHost.size() - 1)/3) - 3);
+    const JStop js{f.c.hTolerance, f.c.hRelTol, maxSweep, f.accS, 1};
+    double* const* r = f.ring;
+    const JRing jr{{r[0], r[1], r[2]}, nullptr};
+    jacobiSolve
+    (
+        s.jgraphs, s.jcap, {f.accS, f.h, r[0], r[1], r[2], s.offC, f.hDiag, f.hRowSum, f.hRhs},
+        f.c.hTolerance, f.c.hRelTol, maxSweep, f.prevIters, f.accS, f.accSHost, 1, 3,
+        s.jsum, s.jout,
+        [&](cudaStream_t cs)
         {
-            kJacobiRes1<<<blocks(m.nC), TPB>>>
+            GS_CUDA(cudaMemsetAsync(f.accS, 0, f.accSHost.size()*sizeof(double), cs));
+            kGatherS<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, f.h, r[0], acc);
+        },
+        [&](cudaStream_t cs, const int i, const double* ctl)
+        {
+            kJacobiRes1<<<blocks(m.nC), TPB, 0, cs>>>
             (
-                m, s.offC, f.hDiag, f.hRowSum, f.ring[i % R], f.ring[(i + 1) % R],
-                f.hRhs, f.accS, i
+                m, s.offC, f.hDiag, f.hRowSum, r[(i + 2) % 3], r[i % 3], r[(i + 1) % 3],
+                f.hRhs, acc, i, js, JRing{r[0], r[1], r[2], ctl}
             );
-        }
-        GS_CUDA(cudaMemcpy
-        (
-            f.accSHost.data() + 3*launched, f.accS + 3*launched,
-            3*nb*sizeof(double), cudaMemcpyDeviceToHost
-        ));
-        for (int j = launched; j < launched + nb && accepted < 0; j++)
+        },
+        [&](cudaStream_t cs, const double* sum, const int last)
         {
-            if
-            (
-                !std::isfinite(f.accSHost[3*j])
-             || !std::isfinite(f.accSHost[3*j + 1])
-            )
-            {
-                throw std::string("the energy equation's Jacobi sweeps diverged")
-                  + (f.c.internalE ? " (e" : " (h") + ", non-finite residual)";
-            }
-            const double rj = f.accSHost[3*j]/(f.accSHost[3*j + 1] + 1e-20);
-            if (j == 0)
-            {
-                r0 = rj;
-                target = std::max(f.c.hTolerance, f.c.hRelTol*r0);
-            }
-            if (rj <= target || j == maxSweep)
-            {
-                accepted = j;
-                rFinal = rj;
-                kCopy<<<blocks(m.nC), TPB>>>(m.nC, f.ring[j % R], f.h);
-            }
+            kJCopy<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, jr, 0, sum, last, f.h);
         }
-        launched += nb;
+    );
+    if (s.jout.bailed)
+    {
+        throw std::string("the energy equation's Jacobi sweeps diverged")
+          + (f.c.internalE ? " (e" : " (h") + ", non-finite residual)";
     }
-    rInit = r0;
-    iters = accepted;
-    f.prevIters = accepted;
+    rInit = s.jout.r0[0];
+    rFinal = s.jout.rF[0];
+    iters = s.jout.j[0];
+    f.prevIters = s.jout.j[0];
 }
 
 //- k (mode 1) or epsilon (mode 0): gsSolverImpl::solveTurbulence with the
@@ -281,9 +267,10 @@ int gsFluidInit
         f->hDiag = alloc(nC); f->hRowSum = alloc(nC); f->hRhs = alloc(nC);
         f->rhorAUf = alloc(nF); f->ghGradRhof = alloc(nF);
         f->rhorAUfB = alloc(nB); f->ghGradRhofB = alloc(nB); f->pGradB = alloc(nB);
-        for (int i = 0; i <= gsSolverImpl::maxBatch; i++) f->ring[i] = alloc(nC);
+        for (int i = 0; i < gsSolverImpl::nRing; i++) f->ring[i] = alloc(nC);
         const int maxSweeps = std::max(c->hMaxIter, 1) + 3;
-        f->accSHost.assign(3*size_t(maxSweeps + 2), 0.0);
+        // the JStop state slot, then the residual slots
+        f->accSHost.assign(1 + 3*size_t(maxSweeps + 2), 0.0);
         f->accS = alloc(f->accSHost.size());
 
         up(f->T, T, nC); up(f->Tb, Tb, nB); up(f->h, h, nC); up(f->hb, hb, nB);
@@ -506,7 +493,7 @@ int gsFluidAdvance
             // run's first step K_0 is the new K and fvc::ddt(rho, K) ~ 0
             GS_CUDA(cudaMemcpyAsync(f.K0, f.K, dC, cudaMemcpyDeviceToDevice));
         }
-        s.sync();
+        s.check();
         const auto t1 = clock::now();
 
         // ------------------------------------------------ energy
@@ -569,7 +556,7 @@ int gsFluidAdvance
             kFTNu<<<blocks(m.nC), TPB>>>(m.nC, f.mu, f.rhoT, f.nu);
             kFTNu<<<blocks(m.nB), TPB>>>(m.nB, f.mub, f.rhoTb, f.nub);
         }
-        s.sync();
+        s.check();
         const auto t2 = clock::now();
 
         // ------------------------------------------------ buoyant pressure
@@ -634,7 +621,7 @@ int gsFluidAdvance
                 m, pc, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, corrected, s.pic, s.pbc,
                 s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos, tr ? f.ddtRho : nullptr
             );
-            s.sync();
+            s.check();
             const double r0 = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
             if (corr == 0)
             {
@@ -752,12 +739,12 @@ int gsFluidAdvance
             }
         }
         } // pressure correctors
-        s.sync();
+        s.check();
         const auto t3 = clock::now();
         if (ras)
         {
             gsFluidKEpsilon(s, f, rep);
-            s.sync();
+            s.check();
             rep->tTurbulence = sec(t3, clock::now());
         }
         if (tr)
@@ -766,7 +753,7 @@ int gsFluidAdvance
             // postSolve: rho = thermo.rho()
             GS_CUDA(cudaMemcpyAsync(f.rho, f.rhoT, dC, cudaMemcpyDeviceToDevice));
             GS_CUDA(cudaMemcpyAsync(f.rhob, f.rhoTb, size_t(m.nB)*sizeof(double), cudaMemcpyDeviceToDevice));
-            s.sync();
+            s.check();
         }
         rep->tMomentum = sec(t0, t1);
         frep->tEnergy = sec(t1, t2);

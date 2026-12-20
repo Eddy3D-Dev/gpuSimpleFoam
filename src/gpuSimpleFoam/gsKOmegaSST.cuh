@@ -567,14 +567,35 @@ __global__ void kGatherS(const int n, const double* x, double* r0, double* acc)
 }
 
 //- One Jacobi sweep of a scalar with its normalised residual (3 slots per
-//  sweep, as kJacobiRes3)
+//  sweep, as kJacobiRes3); the stopping test is on the device (JStop)
 __global__ void kJacobiRes1
 (
     const DMesh m, const double* offC, const double* diag, const double* rowSum,
-    const double* x, double* xNew, const double* b, double* acc, const int i
+    const double* xPrev, const double* x, double* xNew, const double* b, double* acc,
+    int i, const JStop js, const JRing jr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (jr.ctl)
+    {
+        i = int(jr.ctl[0]);
+        xPrev = jr.r[(i + 2) % 3];
+        x = jr.r[i % 3];
+        xNew = jr.r[(i + 1) % 3];
+    }
+    const int mode = jStop(js, acc, 3, 0, i);
+    if (mode == 2) return;
+    if (mode == 3)
+    {
+        if (c == 0) js.state[0] = -i;
+        return;
+    }
+    if (mode == 1)
+    {
+        if (c < m.nC) xNew[c] = xPrev[c];
+        if (c == 0) js.state[0] = i;
+        return;
+    }
     double v[3] = {0, 0, 0};
     if (c < m.nC)
     {

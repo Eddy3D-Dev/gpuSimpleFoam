@@ -11,8 +11,14 @@
   - The V-cycle runs in single precision (weighted-Jacobi smoothing, a dense
     inverse or Jacobi sweeps on the coarsest level); the conjugate-gradient
     iteration around it, and the convergence test, are in double precision.
-  - One CG iteration is captured as a CUDA graph and launched in batches;
-    the host reads the residual only between batches.
+  - With CUDA 12.4 or later the whole solve is one CUDA graph: the initial
+    residual, an IF node, and a WHILE node around one CG iteration, whose
+    convergence test (after every batch of iterations, as the host's loop
+    made it) runs on the device; the host reads the result once per solve.
+    Older toolkits, or GSAMG_HOST_LOOP=1, launch a captured iteration in
+    batches and read the residual between them.
+  - refresh() is captured as a graph too, and inverts the coarsest level
+    on the device.
 
   The matrix is CSR on the device: rowPtr (n+1), col (nnz), val (nnz,
   double). It must be symmetric and definite (either sign), as OpenFOAM's
@@ -41,6 +47,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -434,6 +442,124 @@ __global__ void kDense(const int n, const float* inv, const float* b, float* x)
     x[i] = s;
 }
 
+//- The dense inverse of the coarsest level (n rows, CSR rowPtr/col/v), in
+//  one block: Gauss-Jordan with partial pivoting, a singular direction
+//  getting a zero row and column, in the arithmetic of the host loop it
+//  replaced (each product and difference rounded on its own: no fused
+//  multiply-add, which the host's x86-64 code has none of either), so the
+//  inverse is the same to the last bit. A, I: n*n scratch each, mc: n,
+//  dead: n; out: the float inverse.
+__global__ void kInvertDense
+(
+    const int n, const int* rowPtr, const int* col, const double* v,
+    double* A, double* I, double* mc, int* dead, float* out
+)
+{
+    __shared__ double sD, sDmax;
+    __shared__ int sPiv, sDead;
+    const int t = threadIdx.x, T = blockDim.x;
+    const size_t nn = size_t(n)*n;
+    for (size_t e = t; e < nn; e += T)
+    {
+        A[e] = 0;
+        I[e] = 0;
+    }
+    __syncthreads();
+    for (int i = t; i < n; i += T)
+    {
+        I[size_t(i)*n + i] = 1;
+        dead[i] = 0;
+        for (int k = rowPtr[i]; k < rowPtr[i+1]; k++) A[size_t(i)*n + col[k]] = v[k];
+    }
+    if (t == 0)
+    {
+        double dmax = 0;
+        for (int i = 0; i < n; i++)
+        {
+            for (int k = rowPtr[i]; k < rowPtr[i+1]; k++)
+            {
+                const double a = fabs(v[k]);
+                if (col[k] == i) dmax = dmax < a ? a : dmax;
+            }
+        }
+        sDmax = dmax;
+    }
+    __syncthreads();
+    for (int k = 0; k < n; k++)
+    {
+        // the pivot: the host scanned i = k+1.. for |A_ik| > |A_piv,k| from
+        // piv = k, which is the first row of the largest non-NaN value, or k
+        // if A_kk is NaN
+        if (t < 32)
+        {
+            double best = -1;
+            int bi = n;
+            for (int i = k + t; i < n; i += 32)
+            {
+                const double a = fabs(A[size_t(i)*n + k]);
+                if (!(a != a) && a > best) { best = a; bi = i; }
+            }
+            for (int o = 16; o > 0; o >>= 1)
+            {
+                const double ob = __shfl_down_sync(0xffffffff, best, o);
+                const int oi = __shfl_down_sync(0xffffffff, bi, o);
+                if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+            }
+            if (t == 0)
+            {
+                const double akk = A[size_t(k)*n + k];
+                const int piv = (akk != akk || bi >= n) ? k : bi;
+                sPiv = piv;
+                sDead = fabs(A[size_t(piv)*n + k]) <= 1e-12*sDmax ? 1 : 0;
+                if (sDead) dead[k] = 1;
+            }
+        }
+        __syncthreads();
+        if (sDead) continue;
+        const int piv = sPiv;
+        if (piv != k)
+        {
+            for (int j = t; j < n; j += T)
+            {
+                const double a = A[size_t(k)*n + j];
+                A[size_t(k)*n + j] = A[size_t(piv)*n + j];
+                A[size_t(piv)*n + j] = a;
+                const double b = I[size_t(k)*n + j];
+                I[size_t(k)*n + j] = I[size_t(piv)*n + j];
+                I[size_t(piv)*n + j] = b;
+            }
+            __syncthreads();
+        }
+        if (t == 0) sD = 1/A[size_t(k)*n + k];
+        __syncthreads();
+        const double d = sD;
+        for (int j = t; j < n; j += T)
+        {
+            A[size_t(k)*n + j] = __dmul_rn(A[size_t(k)*n + j], d);
+            I[size_t(k)*n + j] = __dmul_rn(I[size_t(k)*n + j], d);
+        }
+        __syncthreads();
+        for (int i = t; i < n; i += T) mc[i] = A[size_t(i)*n + k];
+        __syncthreads();
+        for (size_t e = t; e < nn; e += T)
+        {
+            const int i = int(e/n);
+            if (i == k) continue;
+            const double m = mc[i];
+            if (m == 0) continue;
+            const int j = int(e - size_t(i)*n);
+            A[e] = __dsub_rn(A[e], __dmul_rn(m, A[size_t(k)*n + j]));
+            I[e] = __dsub_rn(I[e], __dmul_rn(m, I[size_t(k)*n + j]));
+        }
+        __syncthreads();
+    }
+    for (size_t e = t; e < nn; e += T)
+    {
+        const int i = int(e/n), j = int(e - size_t(i)*n);
+        out[e] = (dead[i] || dead[j]) ? 0.0f : __double2float_rn(I[e]);
+    }
+}
+
 // CG kernels; sc = device scalars:
 //   0 rz, 1 pAp, 2 rzNew, 3 |r|_1
 __device__ inline void blockAdd(double v, double* target)
@@ -652,6 +778,45 @@ __global__ void kCgRoll(double* sc)
     sc[5] = 0;
 }
 
+// solve()'s loop on the device (CUDA 12.4 on: conditional graph nodes). sc[8]
+// the iterations done, sc[9] tolL1, sc[10] maxIter, sc[11] the batch, sc[12]
+// |r0|_1 (sc[3] holds the latest |r|_1, so the iterations overwrite it): the
+// host's loop looked at |r|_1 after every batch of iterations and at maxIter,
+// and so do these, so a solve stops at the same iteration as it did.
+#if CUDART_VERSION >= 12040 && !defined(GS_NO_COND_GRAPH)
+#define GSAMG_DEVICE_LOOP 1
+
+//- After kCgRes: iterate (hIf) unless |r0|_1 is not finite or meets tolL1
+__global__ void kLoopStart(double* sc, cudaGraphConditionalHandle hIf)
+{
+    const double r0 = sc[3];
+    sc[8] = 0;
+    sc[12] = r0;
+    cudaGraphSetConditional(hIf, (isfinite(r0) && !(r0 <= sc[9])) ? 1u : 0u);
+}
+
+//- Before the first iteration: loop (hWhile) if maxIter > 0
+__global__ void kLoopInit(const double* sc, cudaGraphConditionalHandle hWhile)
+{
+    cudaGraphSetConditional(hWhile, sc[10] > 0 ? 1u : 0u);
+}
+
+//- After each iteration: count it; at the end of a batch, or at maxIter,
+//  stop if |r|_1 is not finite or meets tolL1; stop at maxIter
+__global__ void kLoopNext(double* sc, cudaGraphConditionalHandle hWhile)
+{
+    const double it = sc[8] + 1;
+    sc[8] = it;
+    bool go = it < sc[10];
+    if (!go || fmod(it, sc[11]) == 0)
+    {
+        const double r = sc[4];
+        if (!isfinite(r) || r <= sc[9]) go = false;
+    }
+    cudaGraphSetConditional(hWhile, go ? 1u : 0u);
+}
+#endif
+
 
 // * * * * * * * * * * * * * * * * * Solver  * * * * * * * * * * * * * * * * //
 
@@ -679,6 +844,9 @@ class Solver
     std::vector<Level> lv_;
     std::vector<void*> mem_;
     float* dense_ = nullptr;            //!< coarsest inverse (row-major), if dense
+    double* denseWork_ = nullptr;       //!< its scratch: A, I (n*n each), a column (n)
+    int* denseDead_ = nullptr;
+    cudaGraphExec_t refresh_ = nullptr; //!< refresh()'s launches, captured once
     std::vector<double> hA_, hInv_;
     std::vector<int> hRow_, hCol_;
 
@@ -810,9 +978,23 @@ class Solver
         kGalerkin<<<nb(f.nnz), TPB, 0, st_>>>(f.nnz, f.vd, f.map, c.vdOwn);
     }
 
-    //- Dense inverse of the coarsest level (host, double, partial pivoting;
-    //  a singular direction gets a zero row and column)
+    //- Dense inverse of the coarsest level (double, partial pivoting; a
+    //  singular direction gets a zero row and column), on the device
     void invertCoarsest()
+    {
+        Level& c = lv_.back();
+        const int n = c.n;
+        const size_t nn = size_t(n)*n;
+        kInvertDense<<<1, TPB, 0, st_>>>
+        (
+            n, c.rowPtr, c.col, c.vd, denseWork_, denseWork_ + nn, denseWork_ + 2*nn,
+            denseDead_, dense_
+        );
+    }
+
+    //- The same inverse on the host (the original algorithm; GSAMG_CHECK_DENSE
+    //  compares the two)
+    void invertCoarsestHost(std::vector<float>& f)
     {
         Level& c = lv_.back();
         const int n = c.n;
@@ -874,7 +1056,7 @@ class Solver
                 }
             }
         }
-        std::vector<float> f(size_t(n)*n);
+        f.assign(size_t(n)*n, 0.0f);
         for (int i = 0; i < n; i++)
         {
             for (int j = 0; j < n; j++)
@@ -882,8 +1064,6 @@ class Solver
                 f[size_t(i)*n + j] = (dead[i] || dead[j]) ? 0.0f : float(hInv_[size_t(i)*n + j]);
             }
         }
-        GSAMG_CUDA(cudaMemcpyAsync(dense_, f.data(), f.size()*sizeof(float), cudaMemcpyHostToDevice, st_));
-        GSAMG_CUDA(cudaStreamSynchronize(st_));
     }
 
     void vcycle(const int l)
@@ -966,12 +1146,84 @@ class Solver
 
     double* graphX_ = nullptr;          //!< the x the graph was captured for
 
+    //- The whole solve as one graph (GSAMG_DEVICE_LOOP): the residual, then
+    //  if it is not met the first preconditioner application and a while
+    //  node around the iteration; for this b and x
+    cudaGraphExec_t loop_ = nullptr;
+    const double* loopB_ = nullptr;
+    double* loopX_ = nullptr;
+
+#ifdef GSAMG_DEVICE_LOOP
+    //- Add a conditional node (handle h) to the graph being captured on st_,
+    //  after what was captured so far; returns its body graph
+    cudaGraph_t addConditional
+    (
+        const cudaGraphConditionalHandle h, const cudaGraphConditionalNodeType type
+    )
+    {
+        cudaStreamCaptureStatus cs;
+        cudaGraph_t cg = nullptr;
+        const cudaGraphNode_t* deps = nullptr;
+        size_t nDeps = 0;
+        GSAMG_CUDA(cudaStreamGetCaptureInfo(st_, &cs, nullptr, &cg, &deps, &nDeps));
+        cudaGraphNodeParams p = {};
+        p.type = cudaGraphNodeTypeConditional;
+        p.conditional.handle = h;
+        p.conditional.type = type;
+        p.conditional.size = 1;
+        cudaGraphNode_t node;
+        GSAMG_CUDA(cudaGraphAddNode(&node, cg, deps, nDeps, &p));
+        GSAMG_CUDA(cudaStreamUpdateCaptureDependencies(st_, &node, 1, cudaStreamSetCaptureDependencies));
+        return p.conditional.phGraph_out[0];
+    }
+
+    void buildLoop(const double* b, double* x)
+    {
+        if (loop_) { cudaGraphExecDestroy(loop_); loop_ = nullptr; }
+        Level& L = lv_[0];
+        const int n = L.n;
+        cudaGraph_t g;
+        GSAMG_CUDA(cudaGraphCreate(&g, 0));
+        cudaGraphConditionalHandle hIf, hWhile;
+        GSAMG_CUDA(cudaGraphConditionalHandleCreate(&hIf, g, 0, cudaGraphCondAssignDefault));
+        GSAMG_CUDA(cudaGraphConditionalHandleCreate(&hWhile, g, 0, cudaGraphCondAssignDefault));
+        const cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal;
+
+        GSAMG_CUDA(cudaStreamBeginCaptureToGraph(st_, g, nullptr, nullptr, 0, mode));
+        GSAMG_CUDA(cudaMemsetAsync(sc_, 0, 8*sizeof(double), st_));
+        kCgRes<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vds, b, x, r_, L.b, sc_);
+        kLoopStart<<<1, 1, 0, st_>>>(sc_, hIf);
+        cudaGraph_t gIf = addConditional(hIf, cudaGraphCondTypeIf);
+        GSAMG_CUDA(cudaStreamEndCapture(st_, &g));
+
+        // the level buffers carry nothing between V-cycles (see solve()),
+        // so the host-side swaps during capture do not matter
+        GSAMG_CUDA(cudaStreamBeginCaptureToGraph(st_, gIf, nullptr, nullptr, 0, mode));
+        vcycle(0);
+        kCgZ<<<nb(n), TPB, 0, st_>>>(n, L.x, r_, nullptr, p_, 1, sc_, 0);
+        kLoopInit<<<1, 1, 0, st_>>>(sc_, hWhile);
+        cudaGraph_t gWhile = addConditional(hWhile, cudaGraphCondTypeWhile);
+        GSAMG_CUDA(cudaStreamEndCapture(st_, &gIf));
+
+        GSAMG_CUDA(cudaStreamBeginCaptureToGraph(st_, gWhile, nullptr, nullptr, 0, mode));
+        iteration(x);
+        kLoopNext<<<1, 1, 0, st_>>>(sc_, hWhile);
+        GSAMG_CUDA(cudaStreamEndCapture(st_, &gWhile));
+
+        GSAMG_CUDA(cudaGraphInstantiate(&loop_, g, 0));
+        GSAMG_CUDA(cudaGraphDestroy(g));
+        loopB_ = b;
+        loopX_ = x;
+    }
+#endif
+
 public:
 
     Solver(const Options& o = Options()) : opt_(o)
     {
         GSAMG_CUDA(cudaStreamCreate(&st_));
-        GSAMG_CUDA(cudaMallocHost(&scHost_, 8*sizeof(double)));
+        // 0-12 the device scalars read back, 16-19 the loop's controls
+        GSAMG_CUDA(cudaMallocHost(&scHost_, 20*sizeof(double)));
     }
 
     ~Solver()
@@ -984,12 +1236,18 @@ public:
     void clear()
     {
         if (graph_) { cudaGraphExecDestroy(graph_); graph_ = nullptr; }
+        if (refresh_) { cudaGraphExecDestroy(refresh_); refresh_ = nullptr; }
+        if (loop_) { cudaGraphExecDestroy(loop_); loop_ = nullptr; }
         graphX_ = nullptr;
+        loopB_ = nullptr;
+        loopX_ = nullptr;
         if (st_) cudaStreamSynchronize(st_);
         for (void* p : mem_) cudaFree(p);
         mem_.clear();
         lv_.clear();
         dense_ = nullptr;
+        denseWork_ = nullptr;
+        denseDead_ = nullptr;
     }
 
     int levels() const { return int(lv_.size()); }
@@ -1126,7 +1384,12 @@ public:
             L.t = alloc<float>(L.n);
             L.b = alloc<float>(L.n);
         }
-        if (Z.n <= opt_.denseMax) dense_ = alloc<float>(size_t(Z.n)*Z.n);
+        if (Z.n <= opt_.denseMax)
+        {
+            dense_ = alloc<float>(size_t(Z.n)*Z.n);
+            denseWork_ = alloc<double>(2*size_t(Z.n)*Z.n + Z.n);
+            denseDead_ = alloc<int>(Z.n);
+        }
         const int n0 = lv_[0].n;
         r_ = alloc<double>(n0);
         p_ = alloc<double>(n0);
@@ -1142,21 +1405,42 @@ public:
             lv_[l].kq = alloc<float>(lv_[l].n);
             lv_[l].ke = alloc<float>(lv_[l].n);
         }
-        sc_ = alloc<double>(8);
+        sc_ = alloc<double>(16);
         refresh();
     }
 
     //- New values, same sparsity: recompute the coarse values (the
-    //  aggregates are kept)
+    //  aggregates are kept). The sequence is fixed once the hierarchy is
+    //  built, so it is captured as a graph the first time and replayed:
+    //  one launch, and nothing comes back to the host.
     void refresh()
     {
-        for (int l = 0; l + 1 < int(lv_.size()); l++) galerkinValues(l);
-        for (Level& L : lv_)
+        if (!refresh_)
         {
-            kToFloat<<<nb(L.n), TPB, 0, st_>>>(L.n, L.rowPtr, L.vd, L.dpos, opt_.omega, L.sm, L.vf, L.vds, L.wdinv);
+            cudaGraph_t g;
+            GSAMG_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+            for (int l = 0; l + 1 < int(lv_.size()); l++) galerkinValues(l);
+            for (Level& L : lv_)
+            {
+                kToFloat<<<nb(L.n), TPB, 0, st_>>>(L.n, L.rowPtr, L.vd, L.dpos, opt_.omega, L.sm, L.vf, L.vds, L.wdinv);
+            }
+            if (dense_) invertCoarsest();
+            GSAMG_CUDA(cudaStreamEndCapture(st_, &g));
+            GSAMG_CUDA(cudaGraphInstantiate(&refresh_, g, 0));
+            GSAMG_CUDA(cudaGraphDestroy(g));
         }
-        if (dense_) invertCoarsest();
-        GSAMG_CUDA(cudaStreamSynchronize(st_));
+        GSAMG_CUDA(cudaGraphLaunch(refresh_, st_));
+        if (dense_ && std::getenv("GSAMG_CHECK_DENSE"))
+        {
+            std::vector<float> h, d(size_t(lv_.back().n)*lv_.back().n);
+            invertCoarsestHost(h);
+            GSAMG_CUDA(cudaMemcpyAsync(d.data(), dense_, d.size()*sizeof(float), cudaMemcpyDeviceToHost, st_));
+            GSAMG_CUDA(cudaStreamSynchronize(st_));
+            size_t bad = 0;
+            for (size_t e = 0; e < d.size(); e++) bad += std::memcmp(&h[e], &d[e], sizeof(float)) != 0;
+            std::fprintf(stderr, "gsAmg: dense inverse n %d, %zu of %zu entries differ from the host's\n",
+                lv_.back().n, bad, d.size());
+        }
     }
 
     //- Diagnostics: milliseconds per replay of graphs of (a) one CG
@@ -1206,6 +1490,9 @@ public:
     //- Solve A x = b from the given x until |b - A x|_1 <= tolL1 or maxIter
     Result solve(const double* b, double* x, const double tolL1, const int maxIter)
     {
+#ifdef GSAMG_DEVICE_LOOP
+        if (!std::getenv("GSAMG_HOST_LOOP")) return solveGraph(b, x, tolL1, maxIter);
+#endif
         Result res;
         Level& L = lv_[0];
         const int n = L.n;
@@ -1243,6 +1530,7 @@ public:
             graphX_ = x;
         }
 
+        // (solveGraph makes the same tests on the device)
         while (res.iters < maxIter)
         {
             const int launches = std::max(1, std::min(opt_.batch, maxIter - res.iters));
@@ -1267,6 +1555,41 @@ public:
         }
         return res;
     }
+
+#ifdef GSAMG_DEVICE_LOOP
+    //- solve() with its loop on the device: the solve is one graph launch
+    //  and one copy back, and stops where the host's loop stopped
+    Result solveGraph(const double* b, double* x, const double tolL1, const int maxIter)
+    {
+        if (!loop_ || loopB_ != b || loopX_ != x) buildLoop(b, x);
+        double* ctl = scHost_ + 16;
+        ctl[0] = 0;
+        ctl[1] = tolL1;
+        ctl[2] = maxIter;
+        ctl[3] = std::max(1, opt_.batch);
+        GSAMG_CUDA(cudaMemcpyAsync(sc_ + 8, ctl, 4*sizeof(double), cudaMemcpyHostToDevice, st_));
+        GSAMG_CUDA(cudaGraphLaunch(loop_, st_));
+        GSAMG_CUDA(cudaMemcpyAsync(scHost_, sc_, 13*sizeof(double), cudaMemcpyDeviceToHost, st_));
+        GSAMG_CUDA(cudaStreamSynchronize(st_));
+        Result res;
+        res.r0 = res.r = scHost_[12];
+        if (!std::isfinite(res.r0))
+        {
+            res.finite = false;
+            return res;
+        }
+        if (res.r0 <= tolL1)
+        {
+            res.converged = true;
+            return res;
+        }
+        res.iters = int(scHost_[8]);
+        if (res.iters > 0) res.r = scHost_[4];
+        if (!std::isfinite(res.r)) res.finite = false;
+        else if (res.r <= tolL1) res.converged = true;
+        return res;
+    }
+#endif
 };
 
 } // namespace gsamg

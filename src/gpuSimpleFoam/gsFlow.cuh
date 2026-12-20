@@ -627,18 +627,20 @@ __global__ void kSum(const int n, const double* x, const int stride, const int k
 }
 
 //- OpenFOAM's normalised residual pieces: acc[0] += |b - Ax|,
-//  acc[1] += |Ax - sumA xRef| + |b - sumA xRef|
+//  acc[1] += |Ax - sumA xRef| + |b - sumA xRef|, for xRef = sum(x)/nC from
+//  *xSum (kSum's), so the sum need not visit the host
 __global__ void kResidual
 (
     const DMesh m, const double* diag, const double* upper, const double* lower,
     const double* x, const int stride, const int k, const double* b,
-    const double xRef, double* acc
+    const double* xSum, double* acc
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     double r = 0, nf = 0;
     if (c < m.nC)
     {
+        const double xRef = xSum[0]/m.nC;
         const double Ax = diag[c]*x[stride*c + k] + offProduct(m, upper, lower, x, stride, k, c);
         const double sA = (diag[c] + offSum(m, upper, lower, c))*xRef;
         r = fabs(b[c] - Ax);
@@ -723,14 +725,34 @@ __global__ void kScatterCmpt(const int n, const double* x, double* U, const int 
 //  sweep i: acc[9i + 3k] |b_k - Ax_k|, acc[9i + 3k + 1] the normalisation,
 //  acc[9i + 3k + 2] sum(x_k).  Sweep i reads its input's sums and adds the
 //  output's into sweep i+1's slots, so nothing returns to the host.
-//  b holds the three sources one after the other (b + k*nC).
+//  b holds the three sources one after the other (b + k*nC). Each component
+//  stops at its own sweep, on the device (JStop).
 __global__ void kJacobiRes3
 (
     const DMesh m, const double* offC, const double* diag, const double* rowSum,
-    const double* x, double* xNew, const double* b, double* acc, const int i
+    const double* xPrev, const double* x, double* xNew, const double* b, double* acc,
+    int i, const JStop js, const JRing jr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (jr.ctl)
+    {
+        i = int(jr.ctl[0]);
+        xPrev = jr.r[(i + 2) % 3];
+        x = jr.r[i % 3];
+        xNew = jr.r[(i + 1) % 3];
+    }
+    int mode[3];
+    for (int k = 0; k < 3; k++) mode[k] = jStop(js, acc, 9, k, i);
+    if (mode[0] == 2 && mode[1] == 2 && mode[2] == 2) return;
+    if (c == 0)
+    {
+        for (int k = 0; k < 3; k++)
+        {
+            if (mode[k] == 1) js.state[k] = i;
+            if (mode[k] == 3) js.state[k] = -i;
+        }
+    }
     double v[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (c < m.nC)
     {
@@ -745,6 +767,11 @@ __global__ void kJacobiRes3
         }
         for (int k = 0; k < 3; k++)
         {
+            if (mode[k] != 0)
+            {
+                xNew[3*c + k] = mode[k] == 1 ? xPrev[3*c + k] : x[3*c + k];
+                continue;
+            }
             const double d = diag[3*c + k];
             const double rs = rowSum[3*c + k];
             const double bk = b[k*m.nC + c];
