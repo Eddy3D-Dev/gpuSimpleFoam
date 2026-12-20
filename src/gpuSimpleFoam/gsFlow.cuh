@@ -58,8 +58,10 @@ __device__ inline void limitFace
     double& lim, const double mx, const double mn, const double ext
 )
 {
-    if (ext > mx + 1e-300) lim = fmin(lim, mx/ext);
-    else if (ext < mn - 1e-300) lim = fmin(lim, mn/ext);
+    // cellLimitedGrad::limitFaceCmpt with minmod: r = maxDelta/extrapolate
+    // where extrapolate > small (minDelta where < -small), limiter min(r, 1)
+    if (ext > 2.220446049250313e-16) lim = fmin(lim, fmin(mx/ext, 1.0));
+    else if (ext < -2.220446049250313e-16) lim = fmin(lim, fmin(mn/ext, 1.0));
 }
 
 __global__ void kLimitGradVec
@@ -832,7 +834,9 @@ __global__ void kDdtCorr
         }
     }
     const double phiCorr = phi0[f] - sU;
-    const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    // small is OpenFOAM's: the machine epsilon (doubleScalarSmall)
+    const double coeff =
+        1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 2.220446049250313e-16), 1.0);
     const double corr =
         cT00 != 0
       ? (cT0*phi0[f] - cT00*phi00[f]) - (cT0*sU - cT00*sU00)

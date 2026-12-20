@@ -91,7 +91,9 @@ __global__ void kVPFaces
       + S[1]*lin(w, U0[3*o+1], U0[3*n+1])
       + S[2]*lin(w, U0[3*o+2], U0[3*n+2]);
     const double phiCorr = phi0[f] - sU0;
-    const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    // small is OpenFOAM's: the machine epsilon (doubleScalarSmall)
+    const double coeff =
+        1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 2.220446049250313e-16), 1.0);
     const double ddtCorr = coeff*rDeltaT*phiCorr;
     const double dc = m.nodc[f];
     const double snA = dc*(a[n] - a[o]);
@@ -448,7 +450,7 @@ int gsVoFFlowInit
             GS_CUDA(cudaMemcpy(T0, fl->R, 9*sizeof(double), cudaMemcpyDeviceToHost));
             double scale = 0;
             for (int k = 0; k < 9; k++) scale += T0[k]*T0[k];
-            for (int d = 0; d < 3; d++) fl->rm[d] = (T0[4*d]*T0[4*d])/scale < 1e-15 ? 1 : 0;
+            for (int d = 0; d < 3; d++) fl->rm[d] = (T0[4*d]*T0[4*d])/scale < 2.220446049250313e-16 ? 1 : 0;   // small
         }
         // the mixture as the module's constructor left it
         using namespace gsv;
