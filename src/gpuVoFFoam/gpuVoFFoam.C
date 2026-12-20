@@ -28,6 +28,8 @@
 #include "mixedFvPatchFields.H"
 #include "findRefCell.H"
 #include "fixedFluxPressureFvPatchScalarField.H"
+#include "directionMixedFvPatchFields.H"
+#include "uniformDimensionedFields.H"
 
 #include "gpuSimple.h"
 
@@ -343,6 +345,7 @@ int main(int argc, char *argv[])
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), bD(3*nB), bURef(3*nB, 0.0);
     std::vector<double> bARef(nB, 0.0), alphab(nB), phiAll(nFd + nB), nHatAll(nFd + nB), aPhiAll(nFd + nB);
     std::vector<double> Ub(3*nB, 0.0), prghB(nB, 0.0), ghB(nB, 0.0), ghfAll(nFd + nB), pB(nB), rhoB(nB);
+    std::vector<double> p0B(nB, 0.0), ghPB(nB, 0.0);
     forAll(mesh.boundary(), patchi)
     {
         const fvPatch& fvp = mesh.boundary()[patchi];
@@ -369,14 +372,65 @@ int main(int argc, char *argv[])
         if (flow)
         {
             const word ut = U.boundaryField()[patchi].type();
-            if (ut != "noSlip" && ut != "fixedValue")
+            int uType = GS_FIXED_VALUE;
+            if (ut == "pressureInletOutletVelocity")
             {
-                refuse("patch " + fvp.name() + " with U " + ut + " (noSlip or fixedValue, for now)");
+                if
+                (
+                    gMax(mag(refCast<const directionMixedFvPatchVectorField>
+                    (
+                        U.boundaryField()[patchi]
+                    ).refValue())) != 0
+                )
+                {
+                    refuse("pressureInletOutletVelocity with a tangentialVelocity");
+                }
+                uType = GS_VOF_PIOV;
+            }
+            else if (ut != "noSlip" && ut != "fixedValue")
+            {
+                refuse("patch " + fvp.name() + " with U " + ut
+                  + " (noSlip, fixedValue or pressureInletOutletVelocity)");
             }
             const word pt = p_rgh.boundaryField()[patchi].type();
-            if (pt != "fixedFluxPressure")
+            int pType = GS_ZERO_GRADIENT;
+            scalarField p0(fvp.size(), 0.0), ghP(fvp.size(), 0.0);
+            if (pt == "prghTotalPressure")
             {
-                refuse("patch " + fvp.name() + " with p_rgh " + pt + " (fixedFluxPressure, for now)");
+                OStringStream os;
+                p_rgh.boundaryField()[patchi].write(os);
+                IStringStream is(os.str());
+                const dictionary pd(is);
+                if
+                (
+                    pd.lookupOrDefault<word>("rho", "rho") != "rho"
+                 || pd.lookupOrDefault<word>("U", "U") != "U"
+                 || pd.lookupOrDefault<word>("phi", "phi") != "phi"
+                 || pd.lookupOrDefault<word>("psi", "none") != "none"
+                )
+                {
+                    refuse("prghTotalPressure other than with rho, U, phi and psi none");
+                }
+                pType = GS_FIXED_VALUE;
+                p0 = scalarField("p0", p_rgh.dimensions(), pd, fvp.size());
+                const uniformDimensionedVectorField& g =
+                    mesh.lookupObject<uniformDimensionedVectorField>("g");
+                const uniformDimensionedScalarField& hRef =
+                    mesh.lookupObject<uniformDimensionedScalarField>("hRef");
+                const dimensionedScalar ghRef(- mag(g)*hRef);
+                ghP = (g.value() & fvp.Cf()) - ghRef.value();
+            }
+            else if (pt != "fixedFluxPressure")
+            {
+                refuse("patch " + fvp.name() + " with p_rgh " + pt + " (fixedFluxPressure or prghTotalPressure)");
+            }
+            forAll(fvp, i)
+            {
+                const label b = b0 + i;
+                bUType[b] = uType;
+                bPType[b] = pType;
+                p0B[b] = p0[i];
+                ghPB[b] = ghP[i];
             }
         }
         const scalarField deltas(fvp.deltaCoeffs());
@@ -499,6 +553,11 @@ int main(int argc, char *argv[])
         fcv.nu2 = nu2;
         fcv.sigma = sigma;
         fcv.nCorr = pimpleDict.lookupOrDefault<label>("nCorrectors", 1);
+        // fvMatrix::relaxationFactor(): one outer corrector, the final iteration
+        fcv.UEqnRelax =
+            mesh.solution().relaxEquation("UFinal") ? mesh.solution().equationRelaxationFactor("UFinal")
+          : mesh.solution().relaxEquation("U") ? mesh.solution().equationRelaxationFactor("U")
+          : 0;
     }
 
     Info<< gsName << ": " << nC << " cells, " << alpha1.name()
@@ -541,7 +600,11 @@ int main(int argc, char *argv[])
         flow
      && (
             gsSetFields(gs, Uc.data(), p_rgh.primitiveField().cdata(), phiAll.data(), Ub.data(), prghB.data())
-         || gsVoFFlowInit(vof, &fcv, gh.primitiveField().cdata(), ghB.data(), ghfAll.data(), prghB.data())
+         || gsVoFFlowInit
+            (
+                vof, &fcv, gh.primitiveField().cdata(), ghB.data(), ghfAll.data(), prghB.data(),
+                p0B.data(), ghPB.data()
+            )
         )
     )
     {
@@ -587,11 +650,18 @@ int main(int argc, char *argv[])
                     prB[i] = prghB[b]; pBp[i] = pB[b]; fB[i] = phiAll[nFd + b];
                 }
                 U.boundaryFieldRef()[patchi] == uB;
-                fixedFluxPressureFvPatchScalarField& ffp =
-                    refCast<fixedFluxPressureFvPatchScalarField>(p_rgh.boundaryFieldRef()[patchi]);
-                const scalarField pin(ffp.patchInternalField());
-                ffp.gradient() = (prB - pin)*fvp.deltaCoeffs();
-                ffp == prB;
+                if (isA<fixedFluxPressureFvPatchScalarField>(p_rgh.boundaryField()[patchi]))
+                {
+                    fixedFluxPressureFvPatchScalarField& ffp =
+                        refCast<fixedFluxPressureFvPatchScalarField>(p_rgh.boundaryFieldRef()[patchi]);
+                    const scalarField pin(ffp.patchInternalField());
+                    ffp.gradient() = (prB - pin)*fvp.deltaCoeffs();
+                    ffp == prB;
+                }
+                else
+                {
+                    p_rgh.boundaryFieldRef()[patchi] == prB;
+                }
                 p.boundaryFieldRef()[patchi] == pBp;
                 phiW.boundaryFieldRef()[patchi] == fB;
             }

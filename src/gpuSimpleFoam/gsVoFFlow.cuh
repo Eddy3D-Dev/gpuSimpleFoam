@@ -104,12 +104,16 @@ __global__ void kVPFaces
     phig[f] = pg;
 }
 
-//- Boundary faces: fixedFluxPressure walls (constrainPressure), U given
+//- Boundary faces: fixedFluxPressure (constrainPressure) or
+//  prghTotalPressure (p0 - 0.5 neg(phi) rho |U|^2 - rho ((g & Cf) - ghRef),
+//  set as the equation is assembled); constrainHbyA: U's value where U is
+//  not assignable
 __global__ void kVPBFaces
 (
     const DMesh m, const double* HbyA, const double* Ub, const double* rAU,
     const double* sn, const double* rho, const double* rhob, const double* sigmaK,
-    const double* ghfB, double* phiHbyAB, double* pic, double* pbc, double* rAUfB,
+    const double* ghfB, const double* phiB, const double* p0B, const double* ghPB,
+    double* pb, double* phiHbyAB, double* pic, double* pbc, double* rAUfB,
     double* phigB, double* pGradB
 )
 {
@@ -117,6 +121,7 @@ __global__ void kVPBFaces
     if (b >= m.nB) return;
     const int c = m.bCell[b];
     const double* S = m.bSf + 3*b;
+    // pressureInletOutletVelocity is assignable: HbyA's own (the cell's) value
     const double* hu = m.bUType[b] == GS_FIXED_VALUE ? Ub + 3*b : HbyA + 3*c;
     const double sH = S[0]*hu[0] + S[1]*hu[1] + S[2]*hu[2];
     const double ra = rAU[c];
@@ -127,6 +132,20 @@ __global__ void kVPBFaces
     rAUfB[b] = ra;
     phigB[b] = pg;
     const double* ub = Ub + 3*b;
+    if (m.bPType[b] == GS_FIXED_VALUE)
+    {
+        const double ng = phiB[b] < 0 ? 1.0 : 0.0;
+        const double mU = ub[0]*ub[0] + ub[1]*ub[1] + ub[2]*ub[2];
+        const double K0mKp = 0.5*ng*0.0 - 0.5*ng*mU;
+        const double pt = p0B[b] + rhob[b]*K0mKp;
+        const double v = pt - rhob[b]*ghPB[b];
+        pb[b] = v;
+        const double gm = ra*m.bMagSf[b];
+        pic[b] = gm*(-m.bDelta[b]);
+        pbc[b] = -gm*(m.bDelta[b]*v);
+        pGradB[b] = 0;
+        return;
+    }
     const double sU = S[0]*ub[0] + S[1]*ub[1] + S[2]*ub[2];
     const double grad = (ph - sU)/(m.bMagSf[b]*ra);
     pGradB[b] = grad;
@@ -226,11 +245,159 @@ __global__ void kVPShift
     prgh[i] = p[i] - rho[i]*gh[i];
 }
 
+//- U's boundary: pressureInletOutletVelocity (no tangential velocity) is
+//  directionMixed with valueFraction neg(phi) (I - n n), refValue 0
+__device__ inline void piovFraction(const double* n, const double ph, double* vf)
+{
+    const double ng = ph < 0 ? 1.0 : 0.0;
+    // symmTensor I - sqr(n), times neg(phi): xx xy xz yy yz zz
+    vf[0] = ng*(1.0 - n[0]*n[0]); vf[1] = ng*(0.0 - n[0]*n[1]); vf[2] = ng*(0.0 - n[0]*n[2]);
+    vf[3] = ng*(1.0 - n[1]*n[1]); vf[4] = ng*(0.0 - n[1]*n[2]); vf[5] = ng*(1.0 - n[2]*n[2]);
+}
+
+//- transform(I - vf, U): (I - vf) & U
+__device__ inline void piovValue(const double* vf, const double* u, double* out)
+{
+    const double t[9] =
+    {
+        1.0 - vf[0], 0.0 - vf[1], 0.0 - vf[2],
+        0.0 - vf[1], 1.0 - vf[3], 0.0 - vf[4],
+        0.0 - vf[2], 0.0 - vf[4], 1.0 - vf[5]
+    };
+    for (int i = 0; i < 3; i++) out[i] = t[3*i]*u[0] + t[3*i+1]*u[1] + t[3*i+2]*u[2];
+}
+
+//- The momentum matrix's boundary coefficients (kUBFaces with
+//  pressureInletOutletVelocity, whose valueFraction follows the volumetric
+//  flux phiB; the convective flux is rhoPhi)
+__global__ void kVUBFaces
+(
+    const DMesh m, const double* rhoPhiB, const double* phiB, const double* U,
+    const double* Ub, const double* Gb, UCoeffs u
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const double ph = rhoPhiB[b];
+    const double gam = u.nuB[b]*m.bMagSf[b];
+    const double dc = m.bDelta[b];
+    const double* ub = Ub + 3*b;
+    double vic[3], vbc[3], gic[3], gbc[3];
+    const int t = m.bUType[b];
+    if (t == GS_FIXED_VALUE)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            vic[j] = 0; vbc[j] = ub[j]; gic[j] = -dc; gbc[j] = dc*ub[j];
+        }
+    }
+    else if (t == GS_VOF_PIOV)
+    {
+        // transformFvPatchField: diag = sqrt(|vf_ii|); vic = 1 - diag,
+        // vbc = Ub - vic Uc, gic = -dc diag, gbc = snGrad() - gic Uc
+        const int c = m.bCell[b];
+        const double* uc = U + 3*c;
+        double n[3], vf[6], val[3];
+        for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+        piovFraction(n, phiB[b], vf);
+        piovValue(vf, uc, val);
+        const double dg[3] = {sqrt(fabs(vf[0])), sqrt(fabs(vf[3])), sqrt(fabs(vf[5]))};
+        for (int j = 0; j < 3; j++)
+        {
+            vic[j] = 1.0 - dg[j];
+            vbc[j] = ub[j] - vic[j]*uc[j];
+            gic[j] = -dc*dg[j];
+            const double sn = ((0.0 + val[j]) - uc[j])*dc;
+            gbc[j] = sn - gic[j]*uc[j];
+        }
+    }
+    else
+    {
+        for (int j = 0; j < 3; j++) { vic[j] = 1; vbc[j] = 0; gic[j] = 0; gbc[j] = 0; }
+    }
+    double sd[3];
+    sDotDev2T(m.bSf + 3*b, Gb + 9*b, sd);
+    for (int j = 0; j < 3; j++)
+    {
+        u.ic[3*b+j] = ph*vic[j] - gam*gic[j];
+        u.bc[3*b+j] = -ph*vbc[j] + gam*gbc[j];
+        u.eb[3*b+j] = u.nuB[b]*sd[j];
+    }
+}
+
+//- U.correctBoundaryConditions()
+__global__ void kVEvalU(const DMesh m, const double* phiB, const double* U, double* Ub)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const int t = m.bUType[b];
+    const double* uc = U + 3*m.bCell[b];
+    if (t == GS_VOF_PIOV)
+    {
+        double n[3], vf[6], val[3];
+        for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+        piovFraction(n, phiB[b], vf);
+        piovValue(vf, uc, val);
+        for (int j = 0; j < 3; j++) Ub[3*b+j] = 0.0 + val[j];
+    }
+    else if (t != GS_FIXED_VALUE)
+    {
+        for (int j = 0; j < 3; j++) Ub[3*b+j] = uc[j];
+    }
+}
+
+//- p_rgh's boundary values after the solve: fixedFluxPressure from its
+//  gradient; prghTotalPressure keeps the value its assembly set
+__global__ void kVPEval(const DMesh m, const double* p, const double* pGradB, double* pb)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    if (m.bPType[b] != GS_FIXED_VALUE) pb[b] = p[m.bCell[b]] + pGradB[b]/m.bDelta[b];
+}
+
+//- UEqn.relax(alpha) on the assembled matrix (fvMatrix::relax): with
+//  alpha 1 it still changes rows whose boundary coefficients differ by
+//  component (pressureInletOutletVelocity)
+__global__ void kVRelax(const DMesh m, const double alpha, const double* U, UCoeffs u)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    double sumOff = 0;
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        sumOff += e >= 0 ? fabs(u.upper[e]) : fabs(u.lower[~e]);
+    }
+    double icK[3] = {0, 0, 0}, icMax = 0, icMin = 0, icAv = 0;
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        const double i0 = u.ic[3*b], i1 = u.ic[3*b+1], i2 = u.ic[3*b+2];
+        icK[0] += i0; icK[1] += i1; icK[2] += i2;
+        icMax += fmax(fabs(i0), fmax(fabs(i1), fabs(i2)));
+        icMin += fmin(i0, fmin(i1, i2));
+        icAv += (i0 + i1 + i2)/3.0;
+    }
+    const double D0 = u.D[c];
+    double D = D0 + icMax;
+    D = fmax(fabs(D), sumOff);
+    D /= alpha;
+    D -= icMin;
+    for (int j = 0; j < 3; j++)
+    {
+        u.B[3*c+j] += (D - D0)*U[3*c+j];
+        u.Dk[3*c+j] = D + icK[j];
+    }
+    u.D[c] = D;
+    u.DA[c] = D + icAv;
+    u.rAU[c] = m.V[c]/u.DA[c];
+}
+
 struct Flow
 {
     gsVoFFlowControls c;
     double *rho, *rhob, *rho0, *nu, *nub, *rhoPhi, *sigmaK;
-    double *U0, *phi0, *gh, *ghB, *ghf, *ghfB;
+    double *U0, *phi0, *gh, *ghB, *ghf, *ghfB, *p0B, *ghPB;
     double *p, *pb, *rAUf, *phig, *rAUfB, *phigB, *pGradB, *R;
     int rm[3] = {0, 0, 0};    // inv(tensorField)'s added directions
     bool stepped = false;
@@ -244,7 +411,7 @@ extern "C"
 int gsVoFFlowInit
 (
     gsVoF vp, const gsVoFFlowControls* c, const double* gh, const double* ghB,
-    const double* ghf, const double* prghB
+    const double* ghf, const double* prghB, const double* p0B, const double* ghPB
 )
 {
     try
@@ -267,6 +434,7 @@ int gsVoFFlowInit
         fl->U0 = alloc(3*nC); fl->phi0 = alloc(nF);
         fl->gh = s.track(dcopy(gh, nC)); fl->ghB = s.track(dcopy(ghB, nB));
         fl->ghf = s.track(dcopy(ghf, nF)); fl->ghfB = s.track(dcopy(ghf + nF, nB));
+        fl->p0B = s.track(dcopy(p0B, nB)); fl->ghPB = s.track(dcopy(ghPB, nB));
         fl->p = alloc(nC); fl->pb = alloc(nB);
         fl->rAUf = alloc(nF); fl->phig = alloc(nF);
         fl->rAUfB = alloc(nB); fl->phigB = alloc(nB); fl->pGradB = alloc(nB);
@@ -341,12 +509,18 @@ int gsVoFStep(gsVoF vp, const double dt, gsVoFReport* rep, gsVoFFlowReport* frep
 
         // the momentum matrix (momentumPredictor no: not solved)
         const gsControls& ctl = s.ctl;
+        // U's boundary as the matrix's updateCoeffs evaluates it
+        kVEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub);
         kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, fl.rhoPhi, s.G, s.U, s.u);
-        kUBFaces<<<blocks(m.nB), TPB>>>(m, fl.rhoPhi + m.nF, s.U, s.Ub, s.Gb, s.u);
+        kVUBFaces<<<blocks(m.nB), TPB>>>(m, fl.rhoPhi + m.nF, s.phiB, s.U, s.Ub, s.Gb, s.u);
         kUCells<<<blocks(m.nC), TPB>>>(m, ctl, fl.rhoPhi, fl.rhoPhi + m.nF, s.U, s.u);
         kFluidDdtU<<<blocks(m.nC), TPB>>>(m, rDeltaT, fl.rho, fl.rho0, fl.U0, s.u);
+        if (fl.c.UEqnRelax > 0)
+        {
+            kVRelax<<<blocks(m.nC), TPB>>>(m, fl.c.UEqnRelax, s.U, s.u);
+        }
 
         // the PISO correctors
         double tSolve = 0, tSetup = 0;
@@ -363,7 +537,8 @@ int gsVoFStep(gsVoF vp, const double dt, gsVoFReport* rep, gsVoFFlowReport* frep
             kVPBFaces<<<blocks(m.nB), TPB>>>
             (
                 m, s.HbyA, s.Ub, s.u.rAU, v.sn, fl.rho, fl.rhob, fl.sigmaK, fl.ghfB,
-                s.phiHbyAB, s.pic, s.pbc, fl.rAUfB, fl.phigB, fl.pGradB
+                s.phiB, fl.p0B, fl.ghPB, s.pb, s.phiHbyAB, s.pic, s.pbc, fl.rAUfB,
+                fl.phigB, fl.pGradB
             );
             kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
             gsControls pc = ctl;
@@ -394,7 +569,7 @@ int gsVoFStep(gsVoF vp, const double dt, gsVoFReport* rep, gsVoFFlowReport* frep
             frep->pInitial[corr] = r0;
             frep->pFinal[corr] = r;
             frep->pIters[corr] = its;
-            kFluidPEval<<<blocks(m.nB), TPB>>>(m, s.p, fl.pGradB, s.pb);
+            kVPEval<<<blocks(m.nB), TPB>>>(m, s.p, fl.pGradB, s.pb);
             kFlux<<<blocks(m.nF), TPB>>>(m, s.phiHbyA, s.gP, s.fcP, 0, s.p, s.phi);
             kBFlux<<<blocks(m.nB), TPB>>>(m, s.phiHbyAB, s.pic, s.pbc, s.p, s.phiB);
             kVReconstruct<<<blocks(m.nC), TPB>>>
@@ -403,7 +578,7 @@ int gsVoFStep(gsVoF vp, const double dt, gsVoFReport* rep, gsVoFFlowReport* frep
                 fl.rm[0], fl.rm[1], fl.rm[2], fl.R
             );
             kFluidUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, fl.R, s.U);
-            kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+            kVEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub);
             // p = p_rgh + rho gh, at the reference level
             kVPTotal<<<blocks(m.nC), TPB>>>(m.nC, s.p, fl.rho, fl.gh, fl.p);
             kVPTotal<<<blocks(m.nB), TPB>>>(m.nB, s.pb, fl.rhob, fl.ghB, fl.pb);
