@@ -460,7 +460,7 @@ int gsFluidAdvance
             // run's first step K_0 is the new K and fvc::ddt(rho, K) ~ 0
             GS_CUDA(cudaMemcpyAsync(f.K0, f.K, dC, cudaMemcpyDeviceToDevice));
         }
-        s.sync();
+        s.check();
         const auto t1 = clock::now();
 
         // ------------------------------------------------ energy
@@ -523,7 +523,7 @@ int gsFluidAdvance
             kFTNu<<<blocks(m.nC), TPB>>>(m.nC, f.mu, f.rhoT, f.nu);
             kFTNu<<<blocks(m.nB), TPB>>>(m.nB, f.mub, f.rhoTb, f.nub);
         }
-        s.sync();
+        s.check();
         const auto t2 = clock::now();
 
         // ------------------------------------------------ buoyant pressure
@@ -588,7 +588,7 @@ int gsFluidAdvance
                 m, pc, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, corrected, s.pic, s.pbc,
                 s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos, tr ? f.ddtRho : nullptr
             );
-            s.sync();
+            s.check();
             const double r0 = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
             if (corr == 0)
             {
@@ -684,12 +684,12 @@ int gsFluidAdvance
             GS_CUDA(cudaMemcpyAsync(f.rhob, f.rhoTb, size_t(m.nB)*sizeof(double), cudaMemcpyDeviceToDevice));
         }
         } // pressure correctors
-        s.sync();
+        s.check();
         const auto t3 = clock::now();
         if (ras)
         {
             gsFluidKEpsilon(s, f, rep);
-            s.sync();
+            s.check();
             rep->tTurbulence = sec(t3, clock::now());
         }
         if (tr)
@@ -698,7 +698,7 @@ int gsFluidAdvance
             // postSolve: rho = thermo.rho()
             GS_CUDA(cudaMemcpyAsync(f.rho, f.rhoT, dC, cudaMemcpyDeviceToDevice));
             GS_CUDA(cudaMemcpyAsync(f.rhob, f.rhoTb, size_t(m.nB)*sizeof(double), cudaMemcpyDeviceToDevice));
-            s.sync();
+            s.check();
         }
         rep->tMomentum = sec(t0, t1);
         frep->tEnergy = sec(t1, t2);

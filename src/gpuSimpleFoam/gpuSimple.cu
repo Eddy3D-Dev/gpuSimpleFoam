@@ -157,6 +157,16 @@ struct gsSolverImpl
         GS_CUDA(cudaDeviceSynchronize());
     }
 
+    //- The launch-error check of sync() without waiting for the device: for
+    //  the transient steps, whose phase timings no front end prints (the
+    //  steady SIMPLE iteration prints them, and keeps sync()), so the host
+    //  can queue the next work while the device runs; the next copy back
+    //  waits as it must
+    void check()
+    {
+        GS_CUDA(cudaGetLastError());
+    }
+
     //- acc[0..1] after a reducing kernel
     void readAcc(double& a, double& b)
     {
@@ -2161,7 +2171,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             kScatterB<<<blocks(s.pPending), TPB>>>(s.pPending, 1, s.pStageFaces, s.pStageVals, s.pb);
             s.pPending = 0;
         }
-        s.sync();
+        s.check();
         const auto t1 = clock::now();
 
         // ------------------------------------------------ PISO correctors
@@ -2189,7 +2199,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
                     m, ctl, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, useCorr, s.pic, s.pbc,
                     s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos
                 );
-                s.sync();
+                s.check();
                 const double r0 = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
                 if (corr == 1 && nonOrth == 0)
                 {
@@ -2223,7 +2233,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             kUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, s.gp, s.U);
             kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
         }
-        s.sync();
+        s.check();
         const auto t2 = clock::now();
 
         // the turbulence, once per step after the correctors (OpenFOAM's
@@ -2241,7 +2251,7 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             s.tcT = s.tcT0 = 1;
             s.tcT00 = 0;
             s.tBounded = 1;
-            s.sync();
+            s.check();
         }
         rep->tTurbulence = sec(t2, clock::now());
 

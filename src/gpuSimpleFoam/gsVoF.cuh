@@ -976,7 +976,7 @@ int gsVoFAlphaStep(gsVoF vp, const double dt, gsVoFReport* rep)
             rep->alphaMax = h[2];
             rep->limiterIters = iters;
         }
-        s.sync();
+        s.check();
         return 0;
     }
     catch (const std::string& e)
