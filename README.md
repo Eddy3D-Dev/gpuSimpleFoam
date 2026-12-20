@@ -1639,6 +1639,7 @@ The GPU path is checked against `foamRun` with every linear system solved tightl
 | Laminar wind case with symmetry, `inletOutlet`, `cellLimited` gradients and porosity | U to 2e-10, p to 4e-11 |
 | RANS kEpsilon porous wind case, 3 iterations from a developed state | U, p, k, epsilon and nut all to 2e-10 |
 | `incompressibleFluid/pitzDailySteady` with SIMPLEC, 20 iterations from a developed state ([below](#simplec-consistent-yes)) | U 2.0e-12, p 3.1e-12, phi 8.2e-13, k 2.6e-11, epsilon 1.2e-11, nut 1.6e-10 |
+| The same tutorial from its uniform start, `limitedLinear`, kEpsilon and kOmegaSST ([below](#cold-starts-limitedlinear-on-a-uniform-field)) | every field to 1e-11 after one iteration and 1e-9 after five; after 20, as far from `foamRun` as `foamRun` is from itself with another pressure smoother |
 
 ### SIMPLEC (`consistent yes`)
 
@@ -1671,10 +1672,9 @@ relaxation 0.9) restarted from `foamRun`'s iteration 200, with every tolerance 1
 
 The initial residuals of the first of those iterations, `foamRun` then the GPU: Ux
 0.001586447484594185 and 0.00158644748459417, Uy 0.0133768209948694 and 0.01337682099486941,
-p 0.01074624206787638 and 0.01074624206788848. From the tutorial's own start, U, p and phi
-agree to 1.7e-13 after the first iteration; k, epsilon and nut do not on this tutorial's cold
-start, with or without `consistent` (k 0.5 of its range after one iteration), so the checks
-above start from a developed state.
+p 0.01074624206787638 and 0.01074624206788848. From the tutorial's own start every field agrees
+to 8.2e-13 after the first iteration, and the run follows `foamRun` through the `bounding k` of
+its fourth ([below](#cold-starts-limitedlinear-on-a-uniform-field)).
 
 The tutorial as shipped (`residualControl` p 1e-2, U 1e-3, the case's `relTol 0.1`) converges
 in 285 iterations and 6.2 s with `foamRun` on one core of an i9-13900, and in 329 iterations and
@@ -1685,6 +1685,57 @@ they stop at differ by 5e-3 (U) to 4e-2 (nut) of their range.
 With `consistent no` the fields are byte-identical to the build before SIMPLEC: this tutorial
 with p 0.3 and U 0.7 to convergence (867 iterations), and as shipped otherwise for 15
 iterations.
+
+### Cold starts: `limitedLinear` on a uniform field
+
+`limitedLinear` takes its limiter from `r = 2 (d & grad(x))/(x_N - x_P) - 1`, with the gradient of
+the upwind cell, and from `2000 sign(d & grad(x)) sign(x_N - x_P) - 1` where
+`|d & grad(x)| >= 1000 |x_N - x_P|` (`NVDTVD::r`; `sign(0)` is 1). Where the field is uniform, as
+k and epsilon are at the start of most tutorials, the face difference is exactly 0 and the Gauss
+gradient is the round-off of the cell's `sum(Sf) x`: zero in some cells, about 1e-16 of either sign
+in others. The face is then central or upwind on the sign of that round-off, and the first k and
+epsilon (or omega) depend on it in the first digit. So for these equations the GPU takes the
+gradient in `gaussGrad`'s own arithmetic (the face value `w (P - N) + N`, a cell's faces in
+ascending index and then its boundary faces in patch order, each product rounded before it is
+added, the sum divided by V) and `d & grad(x)` with `d = C_N - C_P` likewise, which gives
+`foamRun`'s bits. A cyclic patch's faces are internal faces on the GPU, in another order, so the
+cells beside one are not covered.
+
+Two more differences showed on the same starts and are gone. kOmegaSST's `correct()` takes `F23`
+before it solves omega and k and gives that field to `correctNut`, so a `calculated` nut patch has
+the `F23` of the old face k and omega; the GPU had taken the new ones (seen only where
+`b1 F23 S` exceeds `a1 omega` on such a patch). And `bound(k, kMin)` averages over a cell's faces
+without a 2D case's `empty` patches, whose slots the GPU had counted with unit area.
+
+Checked on `incompressibleFluid/pitzDailySteady` (12,225 cells) from the tutorial's 0 directory,
+with every tolerance 1e-13 and `relTol 0` in both; largest difference from `foamRun` over the range
+of the field. The control is `foamRun` against `foamRun` with `symGaussSeidel` for `GaussSeidel` as
+the pressure smoother: the size of what round-off alone grows to on this start.
+
+| Run | Iterations | U | p | phi | k | epsilon or omega | nut |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| kEpsilon, SIMPLE (relaxation U, k, epsilon 0.7, p 0.3) | 1 | 6.3e-14 | 2.2e-14 | 7.3e-14 | 7.2e-14 | 4.5e-13 | 6.8e-12 |
+| the same | 5 | 1.7e-11 | 4.1e-13 | 8.7e-12 | 1.5e-11 | 5.2e-12 | 3.0e-10 |
+| the same | 20 | 4.5e-9 | 1.4e-9 | 1.1e-9 | 9.9e-8 | 2.7e-9 | 2.5e-6 |
+| its control | 20 | 5.0e-9 | 1.5e-9 | 8.9e-10 | 6.4e-8 | 3.0e-9 | 1.6e-6 |
+| the same, before | 1 | 6.3e-14 | 2.2e-14 | | 2.0e-1 | 2.9e-2 | 3.2e-1 |
+| kEpsilon, the tutorial as shipped (SIMPLEC, relaxation 0.9; `foamRun` bounds k in iteration 4) | 1 | 1.7e-13 | 1.2e-13 | 9.2e-14 | 2.1e-13 | 8.2e-13 | 7.4e-14 |
+| the same | 5 | 3.3e-11 | 1.2e-11 | 1.6e-11 | 1.7e-10 | 1.3e-11 | 2.3e-11 |
+| the same | 20 | 1.1e-10 | 7.4e-11 | 3.9e-11 | 7.7e-9 | 2.6e-10 | 4.5e-8 |
+| its control | 20 | 8.5e-11 | 3.1e-11 | 1.7e-11 | 5.9e-9 | 2.2e-10 | 2.2e-8 |
+| kOmegaSST, SIMPLE | 1 | 9.9e-14 | 4.4e-14 | 1.3e-13 | 9.0e-13 | 1.3e-13 | 5.2e-12 |
+| the same | 5 | 2.5e-12 | 1.6e-13 | 3.2e-12 | 7.8e-11 | 9.6e-12 | 6.3e-10 |
+| the same | 20 | 3.1e-8 | 2.7e-9 | 8.1e-9 | 3.0e-7 | 1.1e-7 | 6.6e-7 |
+| its control | 20 | 8.6e-9 | 1.4e-9 | 2.6e-9 | 3.2e-7 | 3.1e-8 | 1.8e-6 |
+| the same, before | 5 | 1.1e-2 | 7.1e-4 | | 5.7e-1 | 1.2e-1 | 1.5e-1 |
+| gpuPimpleFoam, `incompressibleFluid/pitzDaily` (kEpsilon, Euler, `Gauss limitedLinear 1`), 200 steps of 1e-5 s | | 2.2e-11 | 5.9e-11 | 5.8e-12 | 7.9e-11 | 5.7e-11 | 6.4e-10 |
+| the same, before | | 1.4e-3 | 2.3e-3 | 6.3e-4 | 5.8e-3 | 3.2e-3 | 7.6e-3 |
+
+The first epsilon residual of the kEpsilon SIMPLE run is 0.117826492367 in both (0.119078 before).
+With `bounded Gauss upwind` for k and epsilon the fields of a five-iteration cold start are the
+same to the last bit before and after, and the developed-state SIMPLEC check above gives the same
+figures. kOmegaSST's omega residual still differs from `foamRun`'s in the sixth digit
+(0.0969203503 for 0.0969195553 in the first iteration) with the fields equal to 1e-13.
 
 ## License
 

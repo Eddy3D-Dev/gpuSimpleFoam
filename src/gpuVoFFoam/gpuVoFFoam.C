@@ -507,6 +507,7 @@ int main(int argc, char *argv[])
     gm.nonOrthCorrectionVectors = corr.data();
     gm.dOwner = dO.data();
     gm.dNeighbour = dN.data();
+    gm.dCell = dC.data();
     gm.V = mesh.V().cdata();
     gm.bCell = bCell.data();
     gm.bSf = bSf.data();

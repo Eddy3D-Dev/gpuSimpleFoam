@@ -93,6 +93,7 @@ struct gsSolverImpl
     double *tCmu, *tC1, *tMagS;   // realizableKE
     double *sGbyNu = nullptr, *sS2 = nullptr, *sF1 = nullptr, *sF23 = nullptr;
     double *sCD = nullptr, *sGk3 = nullptr, *sGw3 = nullptr, *sF1B = nullptr;   // kOmegaSST
+    double *sF23B = nullptr;
     SCoeffs sc;
     std::vector<double> accSHost;
     int prevSIters[4] = {1, 1, 1, 1};
@@ -390,7 +391,16 @@ struct gsSolverImpl
             kGamma<<<blocks(m.nC), TPB>>>(m.nC, tnut, sigma, ctl.nu, tGam);
             kGamma<<<blocks(m.nB), TPB>>>(m.nB, tnutb, sigma, ctl.nu, tGamB);
         }
-        kGradSca<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
+        if (ctl.turbConvection)
+        {
+            kGradSca<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
+        }
+        else
+        {
+            // limitedLinear reads the sign of this gradient where the field
+            // is uniform: foamRun's round-off, bit for bit
+            kGradScaExact<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
+        }
         if (gradLimit > 0)
         {
             kLimitGradSca<<<blocks(m.nC), TPB>>>(m, gradLimit, x, xb, tgS);
@@ -437,6 +447,7 @@ struct gsSolverImpl
         }
         kSSTBlend<<<blocks(m.nC), TPB>>>(m.nC, ctl, m.yCell, tk, teps, sGk3, sGw3, sCD, sF1, sF23);
         kSSTF1B<<<blocks(m.nB), TPB>>>(m, ctl, tk, tkb, teps, tepsb, sGk3, sGw3, sF1B);
+        kSSTF23B<<<blocks(m.nB), TPB>>>(m, ctl, tkb, tepsb, sF23B);
 
         solveTurbulence
         (
@@ -467,7 +478,7 @@ struct gsSolverImpl
 
         // correctNut(S2, F23)
         kNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps, tCmu, tnut, u.nuC, sF23, sS2);
-        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, G);
+        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, G, sF23B);
     }
 
     //- kEpsilon::correct(), after the pressure-velocity corrector
@@ -525,7 +536,7 @@ struct gsSolverImpl
             kRealizable<<<blocks(m.nC), TPB>>>(m, ctl, G, tk, teps, tCmu, tC1, tMagS);
         }
         kNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps, tCmu, tnut, u.nuC, nullptr, nullptr);
-        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, nullptr);
+        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB, nullptr, nullptr);
     }
 };
 
@@ -549,6 +560,7 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
     m.corr = s.track(dcopy(h.nonOrthCorrectionVectors, 3*size_t(m.nF)));
     m.dO = s.track(dcopy(h.dOwner, 3*size_t(m.nF)));
     m.dN = s.track(dcopy(h.dNeighbour, 3*size_t(m.nF)));
+    m.dC = s.track(dcopy(h.dCell, 3*size_t(m.nF)));
     m.V = s.track(dcopy(h.V, m.nC));
     m.bCell = s.track(dcopy(h.bCell, m.nB));
     m.bSf = s.track(dcopy(h.bSf, 3*size_t(m.nB)));
@@ -1544,6 +1556,7 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
                 s->sGk3 = s->track(dalloc<double>(3*nC));
                 s->sGw3 = s->track(dalloc<double>(3*nC));
                 s->sF1B = s->track(dalloc<double>(nB));
+                s->sF23B = s->track(dalloc<double>(nB));
             }
             s->tgS = s->track(dalloc<double>(3*nC));
             s->tGam = s->track(dalloc<double>(nC));

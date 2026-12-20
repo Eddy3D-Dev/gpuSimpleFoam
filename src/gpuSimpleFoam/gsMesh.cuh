@@ -20,7 +20,7 @@ struct DMesh
 {
     int nC, nF, nB;
     int *own, *nei;
-    double *w, *Sf, *magSf, *nodc, *corr, *dO, *dN, *V;
+    double *w, *Sf, *magSf, *nodc, *corr, *dO, *dN, *dC, *V;
     int *bCell, *bUType, *bPType;
     double *bSf, *bMagSf, *bDelta, *bD, *bURef;
     //- 1 in a porous zone (NULL: no porosity), and D/F per cell (row-major
