@@ -143,6 +143,16 @@ struct JStop
     double* state;   //!< per component: 0 while it sweeps, then 1 + its accepted sweep
 };
 
+//- A Jacobi solve's three iterates. In a solve's graph (jacobiGraph) ctl
+//  is set: the sweep reads its index from ctl[0] and takes its input r[i],
+//  output r[i + 1] and the input's predecessor r[i - 1] (mod 3) from r;
+//  otherwise the launch's own arguments are used
+struct JRing
+{
+    double* r[3];
+    const double* ctl;
+};
+
 //- What sweep i does with component k: 0 sweep it, 1 it was accepted at
 //  sweep i - 1 (copy that iterate, xPrev), 2 it was accepted before (copy x;
 //  or nothing, when every component is)
@@ -199,6 +209,233 @@ int jacobiStopSweeps
         if (all) return last + 1;
         nb = std::max(2, launched);
     }
+}
+
+// The whole solve as one graph (CUDA 12.4 on: conditional nodes): the
+// set-up, then a WHILE node around one sweep and kJNext, which stops when
+// every component has been accepted, then the copy-out; one launch and one
+// copy back per solve, built once per call site.
+#if CUDART_VERSION >= 12040
+#define GS_JACOBI_GRAPH 1
+
+//- A solve's control and summary, 2 + 5P doubles: 0 the sweep, 1 the last
+//  sweep that did work, then each component's state, then per component
+//  the residual sums of sweep 0 and of its accepted sweep (4)
+__global__ void kJStart(double* sum)
+{
+    sum[0] = 0;
+    sum[1] = 0;
+}
+
+//- After sweep i = sum[0]: go on unless every component has been accepted;
+//  then write the summary
+__global__ void kJNext
+(
+    const double* state, const int P, const double* acc, const int w,
+    const int maxSweep, double* sum, cudaGraphConditionalHandle h
+)
+{
+    const int i = int(sum[0]);
+    bool all = true;
+    for (int k = 0; k < P; k++) all = all && state[k] > 0;
+    const bool go = !all && i + 1 <= maxSweep + 1;
+    sum[0] = i + 1;
+    if (!go)
+    {
+        int last = -1;
+        for (int k = 0; k < P; k++)
+        {
+            const int j = int(state[k]) - 1;
+            last = j > last ? j : last;
+            sum[2 + k] = state[k];
+            double* s = sum + 2 + P + 4*k;
+            s[0] = acc[3*k];
+            s[1] = acc[3*k + 1];
+            s[2] = j >= 0 ? acc[w*j + 3*k] : 0.0;
+            s[3] = j >= 0 ? acc[w*j + 3*k + 1] : 0.0;
+        }
+        sum[1] = last + 1;
+    }
+    cudaGraphSetConditional(h, go ? 1u : 0u);
+}
+
+#endif
+
+//- x = the accepted iterates: the output of the last sweep that did work,
+//  r[last + 1] (mod 3), from offset off; last from sum[1] if sum is given
+__global__ void kJCopy
+(
+    const int n, const JRing jr, const size_t off, const double* sum, const int last,
+    double* x
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int l = sum ? int(sum[1]) : last;
+    x[i] = jr.r[(l + 1) % 3][off + i];
+}
+
+//- A Jacobi call site's graph: its key (the buffers it was captured with)
+//  and controls, the executable and its summary (device, 2 + 5P)
+struct JGraph
+{
+    std::vector<const void*> key;
+    double tol, relTol;
+    int maxSweep;
+    cudaGraphExec_t g;
+    double* sum;
+};
+
+#ifdef GS_JACOBI_GRAPH
+//- One Jacobi solve as a graph, built on first use and cached: pre(cs) (the
+//  slots zeroed, the first iterate gathered), then WHILE { body(cs, sum)
+//  (one sweep, its index from sum[0]); kJNext }, then tail(cs, sum) (the
+//  copy-out). Launched on the legacy stream; the summary comes back into
+//  host (2 + 5P). state, acc, w: the solve's JStop slots.
+template<class Pre, class Body, class Tail>
+void jacobiGraph
+(
+    std::vector<JGraph>& cache, cudaStream_t& cs, const std::vector<const void*>& key,
+    const double tol, const double relTol, const int maxSweep,
+    const double* state, const int P, const double* acc, const int w,
+    std::vector<double>& host, Pre pre, Body body, Tail tail
+)
+{
+    JGraph* jg = nullptr;
+    for (JGraph& c : cache)
+    {
+        if (c.key == key && c.tol == tol && c.relTol == relTol && c.maxSweep == maxSweep)
+        {
+            jg = &c;
+            break;
+        }
+    }
+    if (!jg)
+    {
+        JGraph n{key, tol, relTol, maxSweep, nullptr, dalloc<double>(2 + 5*size_t(P))};
+        if (!cs) GS_CUDA(cudaStreamCreate(&cs));
+        const cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal;
+        cudaGraph_t g;
+        GS_CUDA(cudaGraphCreate(&g, 0));
+        cudaGraphConditionalHandle h;
+        GS_CUDA(cudaGraphConditionalHandleCreate(&h, g, 1, cudaGraphCondAssignDefault));
+        GS_CUDA(cudaStreamBeginCaptureToGraph(cs, g, nullptr, nullptr, 0, mode));
+        pre(cs);
+        kJStart<<<1, 1, 0, cs>>>(n.sum);
+        cudaStreamCaptureStatus st;
+        cudaGraph_t cg = nullptr;
+        const cudaGraphNode_t* deps = nullptr;
+        size_t nDeps = 0;
+        GS_CUDA(cudaStreamGetCaptureInfo(cs, &st, nullptr, &cg, &deps, &nDeps));
+        cudaGraphNodeParams p = {};
+        p.type = cudaGraphNodeTypeConditional;
+        p.conditional.handle = h;
+        p.conditional.type = cudaGraphCondTypeWhile;
+        p.conditional.size = 1;
+        cudaGraphNode_t node;
+        GS_CUDA(cudaGraphAddNode(&node, cg, deps, nDeps, &p));
+        GS_CUDA(cudaStreamUpdateCaptureDependencies(cs, &node, 1, cudaStreamSetCaptureDependencies));
+        cudaGraph_t bodyG = p.conditional.phGraph_out[0];
+        tail(cs, static_cast<const double*>(n.sum));
+        GS_CUDA(cudaStreamEndCapture(cs, &g));
+        GS_CUDA(cudaStreamBeginCaptureToGraph(cs, bodyG, nullptr, nullptr, 0, mode));
+        body(cs, static_cast<const double*>(n.sum));
+        kJNext<<<1, 1, 0, cs>>>(state, P, acc, w, maxSweep, n.sum, h);
+        GS_CUDA(cudaStreamEndCapture(cs, &bodyG));
+        GS_CUDA(cudaGraphInstantiate(&n.g, g, 0));
+        GS_CUDA(cudaGraphDestroy(g));
+        cache.push_back(n);
+        jg = &cache.back();
+    }
+    GS_CUDA(cudaGraphLaunch(jg->g, 0));
+    host.resize(2 + 5*size_t(P));
+    GS_CUDA(cudaMemcpy(host.data(), jg->sum, host.size()*sizeof(double), cudaMemcpyDeviceToHost));
+    for (int k = 0; k < P; k++)
+    {
+        if (!(host[2 + k] > 0))
+        {
+            throw std::string("Jacobi sweeps: no component was accepted at the last sweep");
+        }
+    }
+}
+#endif
+
+//- A Jacobi solve's outcome per component: the accepted sweep and the
+//  initial and final normalised residuals
+struct JOut
+{
+    int last = 0;
+    std::vector<int> j;
+    std::vector<double> r0, rF;
+};
+
+//- One Jacobi solve that stops on the device (JStop or the like), whatever
+//  the toolkit: as one graph (jacobiGraph) or, before CUDA 12.4, in batches
+//  (jacobiStopSweeps). base: P state slots then the residual slots (w per
+//  sweep, component k's at 3k), host its host copy; pre(cs) zeroes base and
+//  gathers the first iterate; body(cs, i, ctl) launches sweep i (or, with
+//  ctl, the graph's sweep); tail(cs, sum, last) copies the accepted
+//  iterates out (the output of sweep last; in the graph sum[1]).
+template<class Pre, class Body, class Tail>
+void jacobiSolve
+(
+    std::vector<JGraph>& cache, cudaStream_t& cs, const std::vector<const void*>& key,
+    const double tol, const double relTol, const int maxSweep, const int prev,
+    double* base, std::vector<double>& host, const int P, const int w,
+    std::vector<double>& jsum, JOut& out, Pre pre, Body body, Tail tail
+)
+{
+    out.j.assign(P, 0);
+    out.r0.assign(P, 0.0);
+    out.rF.assign(P, 0.0);
+#ifdef GS_JACOBI_GRAPH
+    if (!std::getenv("GS_JACOBI_HOST"))
+    {
+        jacobiGraph
+        (
+            cache, cs, key, tol, relTol, maxSweep, base, P, base + P, w, jsum, pre,
+            [&](cudaStream_t s, const double* sum) { body(s, 0, sum); },
+            [&](cudaStream_t s, const double* sum) { tail(s, sum, 0); }
+        );
+        out.last = int(jsum[1]);
+        for (int k = 0; k < P; k++)
+        {
+            const double* a = jsum.data() + 2 + P + 4*k;
+            out.j[k] = int(jsum[2 + k]) - 1;
+            out.r0[k] = a[0]/(a[1] + 1e-20);
+            out.rF[k] = a[2]/(a[3] + 1e-20);
+        }
+        return;
+    }
+#endif
+    pre(cudaStream_t(0));
+    out.last = jacobiStopSweeps
+    (
+        base, host, P, w, maxSweep, prev,
+        [&](const int i) { body(cudaStream_t(0), i, static_cast<const double*>(nullptr)); }
+    );
+    tail(cudaStream_t(0), static_cast<const double*>(nullptr), out.last);
+    const double* h = host.data() + P;
+    for (int k = 0; k < P; k++)
+    {
+        const int j = int(host[k]) - 1;
+        out.j[k] = j;
+        out.r0[k] = h[3*k]/(h[3*k + 1] + 1e-20);
+        out.rF[k] = h[size_t(w)*j + 3*k]/(h[size_t(w)*j + 3*k + 1] + 1e-20);
+    }
+}
+
+//- Free a JGraph cache
+inline void jacobiGraphsFree(std::vector<JGraph>& cache, cudaStream_t& cs)
+{
+    for (JGraph& c : cache)
+    {
+        if (c.g) cudaGraphExecDestroy(c.g);
+        cudaFree(c.sum);
+    }
+    cache.clear();
+    if (cs) cudaStreamDestroy(cs);
+    cs = nullptr;
 }
 
 } // anonymous namespace

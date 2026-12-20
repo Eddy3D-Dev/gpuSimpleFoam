@@ -330,10 +330,17 @@ __global__ void kJacobiResN
     const double* offC, const size_t offStride,
     const double* diag, const double* rowSum, const size_t dStride,
     const double* xPrev, const double* x, double* xNew, const double* b, double* acc,
-    const int i, const JStop js
+    int i, const JStop js, const JRing jr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (jr.ctl)
+    {
+        i = int(jr.ctl[0]);
+        xPrev = jr.r[(i + 2) % 3];
+        x = jr.r[i % 3];
+        xNew = jr.r[(i + 1) % 3];
+    }
     int mode[GS_SP_CHUNK];
     bool idle = true;
     for (int j = 0; j < nk; j++)

@@ -68,50 +68,64 @@ void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
 
     // Jacobi sweeps that stop on the device (JStop): one state slot per
     // specie, then the residual slots
-    const int R = int(sp.ring.size());
     const int P = std::max(nS, 1);
     double* acc = sp.acc + P;
-    GS_CUDA(cudaMemsetAsync(sp.acc, 0, sp.accHost.size()*sizeof(double)));
-    for (int k = 0; k < nS; k++)
-    {
-        kGatherS<<<blocks(m.nC), TPB>>>
-        (
-            m.nC, sp.Y + sp.specie[k]*nC, sp.ring[0] + k*nC, acc + 3*k
-        );
-    }
     const int w = 3*nS;
     const int maxSweep =
         std::min(std::max(sp.c.YMaxIter, 0), int((sp.accHost.size() - P)/w) - 3);
     const JStop js{sp.c.YTolerance, sp.c.YRelTol, maxSweep, sp.acc};
     int prev = 0;
     for (int k = 0; k < nS; k++) prev = std::max(prev, sp.prevIters[k]);
-    const int last = nS == 0 ? 0 : jacobiStopSweeps
+    double* r[3] = {sp.ring[0], sp.ring[1], sp.ring[2]};
+    const JRing jr{{r[0], r[1], r[2]}, nullptr};
+    if (nS > 0) jacobiSolve
     (
-        sp.acc, sp.accHost, P, w, maxSweep, prev,
-        [&](const int i)
+        s.jgraphs, s.jcap,
+        {sp.acc, sp.Y, r[0], r[1], r[2], sp.offC, sp.diag, sp.rowSum, sp.B},
+        sp.c.YTolerance, sp.c.YRelTol, maxSweep, prev, sp.acc, sp.accHost, P, w,
+        s.jsum, s.jout,
+        [&](cudaStream_t cs)
+        {
+            GS_CUDA(cudaMemsetAsync(sp.acc, 0, sp.accHost.size()*sizeof(double), cs));
+            for (int k = 0; k < nS; k++)
+            {
+                kGatherS<<<blocks(m.nC), TPB, 0, cs>>>
+                (
+                    m.nC, sp.Y + sp.specie[k]*nC, r[0] + k*nC, acc + 3*k
+                );
+            }
+        },
+        [&](cudaStream_t cs, const int i, const double* ctl)
         {
             for (int k0 = 0; k0 < nS; k0 += GS_SP_CHUNK)
             {
-                kJacobiResN<<<blocks(m.nC), TPB>>>
+                kJacobiResN<<<blocks(m.nC), TPB, 0, cs>>>
                 (
                     m, nS, k0, std::min(GS_SP_CHUNK, nS - k0),
                     sp.offC, sp.offStride, sp.diag, sp.rowSum, sp.dStride,
-                    sp.ring[(i + R - 1) % R], sp.ring[i % R], sp.ring[(i + 1) % R],
-                    sp.B, acc, i, js
+                    r[(i + 2) % 3], r[i % 3], r[(i + 1) % 3], sp.B, acc, i, js,
+                    JRing{r[0], r[1], r[2], ctl}
+                );
+            }
+        },
+        [&](cudaStream_t cs, const double* sum, const int last)
+        {
+            for (int k = 0; k < nS; k++)
+            {
+                kJCopy<<<blocks(m.nC), TPB, 0, cs>>>
+                (
+                    m.nC, jr, k*nC, sum, last, sp.Y + sp.specie[k]*nC
                 );
             }
         }
     );
-    const double* h = sp.accHost.data() + P;
     for (int k = 0; k < nS; k++)
     {
-        const int j = int(sp.accHost[k]) - 1;
         const int i = sp.specie[k];
-        sp.rInit[i] = h[3*k]/(h[3*k + 1] + 1e-20);
-        sp.rFinal[i] = h[size_t(w)*j + 3*k]/(h[size_t(w)*j + 3*k + 1] + 1e-20);
-        sp.iters[i] = j;
-        sp.prevIters[k] = j;
-        kCopy<<<blocks(m.nC), TPB>>>(m.nC, sp.ring[(last + 1) % R] + k*nC, sp.Y + i*nC);
+        sp.rInit[i] = s.jout.r0[k];
+        sp.rFinal[i] = s.jout.rF[k];
+        sp.iters[i] = s.jout.j[k];
+        sp.prevIters[k] = s.jout.j[k];
     }
     // YiEqn.solve() ends with Yi.correctBoundaryConditions() (zeroGradient)
     for (int k = 0; k < nS; k++)

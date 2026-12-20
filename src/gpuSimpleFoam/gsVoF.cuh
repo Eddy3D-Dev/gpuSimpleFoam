@@ -577,10 +577,17 @@ __global__ void kVJacobiStop
 (
     const DMesh m, const double* diag, const double* lower, const double* upper,
     const double* src, const double* sumA, const double* xPrev, const double* x,
-    double* xn, double* acc, const int i, const VStop vs
+    double* xn, double* acc, int i, const VStop vs, const JRing jr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (jr.ctl)
+    {
+        i = int(jr.ctl[0]);
+        xPrev = jr.r[(i + 2) % 3];
+        x = jr.r[i % 3];
+        xn = jr.r[(i + 1) % 3];
+    }
     if (i > 0)
     {
         const double st = *vs.state;
@@ -771,30 +778,40 @@ void gsVoFSolve(gsv::Impl& v, gsVoFReport* rep)
     // the sweeps go in batches with one look at the residuals each
     const int maxSweep = std::max(std::max(v.c.solveMinIter, v.c.solveMaxIter), 0);
     double* acc = v.jacc + 1;
-    GS_CUDA(cudaMemsetAsync(v.jacc, 0, v.jaccHost.size()*sizeof(double)));
-    kVSumX<<<blocks(m.nC), TPB>>>(m.nC, v.a, acc);
     double* ring[3] = {v.a, v.xn, v.xp};
     const VStop vs{v.c.solveTol, v.c.solveRelTol, v.c.solveMinIter, v.c.solveMaxIter, v.jacc};
-    const int last = jacobiStopSweeps
+    gsSolverImpl& s = *v.s;
+    jacobiSolve
     (
-        v.jacc, v.jaccHost, 1, 4, maxSweep, v.prevIters,
-        [&](const int i)
+        s.jgraphs, s.jcap,
+        {v.jacc, ring[0], ring[1], ring[2], v.diag, v.lower, v.upper, v.src, v.sumA},
+        v.c.solveTol, v.c.solveRelTol, maxSweep, v.prevIters, v.jacc, v.jaccHost, 1, 4,
+        s.jsum, s.jout,
+        [&](cudaStream_t cs)
         {
-            kVJacobiStop<<<blocks(m.nC), TPB>>>
+            GS_CUDA(cudaMemsetAsync(v.jacc, 0, v.jaccHost.size()*sizeof(double), cs));
+            kVSumX<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, ring[0], acc);
+        },
+        [&](cudaStream_t cs, const int i, const double* ctl)
+        {
+            kVJacobiStop<<<blocks(m.nC), TPB, 0, cs>>>
             (
                 m, v.diag, v.lower, v.upper, v.src, v.sumA, ring[(i + 2) % 3],
-                ring[i % 3], ring[(i + 1) % 3], acc, i, vs
+                ring[i % 3], ring[(i + 1) % 3], acc, i, vs, JRing{ring[0], ring[1], ring[2], ctl}
             );
-        }
+        },
+        [&](cudaStream_t, const double*, const int) {}
     );
+    // the accepted iterate is the last working sweep's output: alpha moves
+    // round the three buffers
+    const int last = s.jout.last;
     v.a = ring[(last + 1) % 3];
     v.xn = ring[(last + 2) % 3];
     v.xp = ring[last % 3];
-    const double* h = v.jaccHost.data() + 1;
-    const int it = int(v.jaccHost[0]) - 1;
+    const int it = s.jout.j[0];
     v.prevIters = it;
-    const double r0 = h[0]/(h[1] + 1e-20);
-    const double r = h[4*it]/(h[4*it + 1] + 1e-20);
+    const double r0 = s.jout.r0[0];
+    const double r = s.jout.rF[0];
     if (rep)
     {
         rep->solveInitial = r0;

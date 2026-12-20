@@ -84,34 +84,41 @@ void gsFluidSolveH
 )
 {
     const DMesh& m = s.m;
-    const int R = gsSolverImpl::nRing;
     // Jacobi sweeps that stop on the device (JStop): the state slot, then
     // the residual slots
     double* acc = f.accS + 1;
-    GS_CUDA(cudaMemsetAsync(f.accS, 0, f.accSHost.size()*sizeof(double)));
-    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, f.h, f.ring[0], acc);
     const int maxSweep =
         std::min(std::max(f.c.hMaxIter, 0), int((f.accSHost.size() - 1)/3) - 3);
     const JStop js{f.c.hTolerance, f.c.hRelTol, maxSweep, f.accS};
-    const int last = jacobiStopSweeps
+    double* const* r = f.ring;
+    const JRing jr{{r[0], r[1], r[2]}, nullptr};
+    jacobiSolve
     (
-        f.accS, f.accSHost, 1, 3, maxSweep, f.prevIters,
-        [&](const int i)
+        s.jgraphs, s.jcap, {f.accS, f.h, r[0], r[1], r[2], s.offC, f.hDiag, f.hRowSum, f.hRhs},
+        f.c.hTolerance, f.c.hRelTol, maxSweep, f.prevIters, f.accS, f.accSHost, 1, 3,
+        s.jsum, s.jout,
+        [&](cudaStream_t cs)
         {
-            kJacobiRes1<<<blocks(m.nC), TPB>>>
+            GS_CUDA(cudaMemsetAsync(f.accS, 0, f.accSHost.size()*sizeof(double), cs));
+            kGatherS<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, f.h, r[0], acc);
+        },
+        [&](cudaStream_t cs, const int i, const double* ctl)
+        {
+            kJacobiRes1<<<blocks(m.nC), TPB, 0, cs>>>
             (
-                m, s.offC, f.hDiag, f.hRowSum, f.ring[(i + R - 1) % R], f.ring[i % R],
-                f.ring[(i + 1) % R], f.hRhs, acc, i, js
+                m, s.offC, f.hDiag, f.hRowSum, r[(i + 2) % 3], r[i % 3], r[(i + 1) % 3],
+                f.hRhs, acc, i, js, JRing{r[0], r[1], r[2], ctl}
             );
+        },
+        [&](cudaStream_t cs, const double* sum, const int last)
+        {
+            kJCopy<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, jr, 0, sum, last, f.h);
         }
     );
-    const double* h = f.accSHost.data() + 1;
-    const int j = int(f.accSHost[0]) - 1;
-    kCopy<<<blocks(m.nC), TPB>>>(m.nC, f.ring[(last + 1) % R], f.h);
-    rInit = h[0]/(h[1] + 1e-20);
-    rFinal = h[3*j]/(h[3*j + 1] + 1e-20);
-    iters = j;
-    f.prevIters = j;
+    rInit = s.jout.r0[0];
+    rFinal = s.jout.rF[0];
+    iters = s.jout.j[0];
+    f.prevIters = s.jout.j[0];
 }
 
 //- k (mode 1) or epsilon (mode 0): gsSolverImpl::solveTurbulence with the

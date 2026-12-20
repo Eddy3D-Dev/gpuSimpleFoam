@@ -91,6 +91,12 @@ struct gsSolverImpl
     SCoeffs sc;
     std::vector<double> accSHost;
     int prevSIters[4] = {1, 1, 1, 1};
+    //- the Jacobi solves' graphs (jacobiSolve), the stream they are captured
+    //  on, a summary's host copy
+    std::vector<JGraph> jgraphs;
+    cudaStream_t jcap = nullptr;
+    std::vector<double> jsum;
+    JOut jout;
 
     //- gsAmg (pGpuAmg): the hierarchy is built once and its values
     //  refreshed for every solve
@@ -252,32 +258,37 @@ struct gsSolverImpl
         const int mode, double& rInit, double& rFinal, int& iters
     )
     {
-        const int R = nRing;
         double* acc = accS + 1;
-        GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double)));
-        kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], acc);
         const int maxSweep =
             std::min(std::max(maxIter, 0), int((accSHost.size() - 1)/3) - 3);
         const JStop js{tol, relTol, maxSweep, accS};
-        const int last = jacobiStopSweeps
+        const JRing jr{{xRing[0], xRing[1], xRing[2]}, nullptr};
+        jacobiSolve
         (
-            accS, accSHost, 1, 3, maxSweep, prevSIters[mode],
-            [&](const int i)
+            jgraphs, jcap, {accS, x, xRing[0], xRing[1], xRing[2], offC, tDiag, tRowSum, tB},
+            tol, relTol, maxSweep, prevSIters[mode], accS, accSHost, 1, 3, jsum, jout,
+            [&](cudaStream_t cs)
             {
-                kJacobiRes1<<<blocks(m.nC), TPB>>>
+                GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double), cs));
+                kGatherS<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, x, xRing[0], acc);
+            },
+            [&](cudaStream_t cs, const int i, const double* ctl)
+            {
+                kJacobiRes1<<<blocks(m.nC), TPB, 0, cs>>>
                 (
-                    m, offC, tDiag, tRowSum, xRing[(i + R - 1) % R], xRing[i % R],
-                    xRing[(i + 1) % R], tB, acc, i, js
+                    m, offC, tDiag, tRowSum, xRing[(i + 2) % 3], xRing[i % 3],
+                    xRing[(i + 1) % 3], tB, acc, i, js, JRing{jr.r[0], jr.r[1], jr.r[2], ctl}
                 );
+            },
+            [&](cudaStream_t cs, const double* sum, const int last)
+            {
+                kJCopy<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, jr, 0, sum, last, x);
             }
         );
-        const double* h = accSHost.data() + 1;
-        const int j = int(accSHost[0]) - 1;
-        kCopy<<<blocks(m.nC), TPB>>>(m.nC, xRing[(last + 1) % R], x);
-        rInit = h[0]/(h[1] + 1e-20);
-        rFinal = h[3*j]/(h[3*j + 1] + 1e-20);
-        iters = j;
-        prevSIters[mode] = j;
+        rInit = jout.r0[0];
+        rFinal = jout.rF[0];
+        iters = jout.j[0];
+        prevSIters[mode] = jout.j[0];
     }
 
     //- kOmegaSSTBase::correct()
@@ -1484,43 +1495,50 @@ static void gsMomentumSolve(gsSolverImpl& s, gsReport* rep, const double tol, co
 {
     const DMesh& m = s.m;
     const gsControls& ctl = s.ctl;
-    const int R = gsSolverImpl::nRing;
     for (int k = 0; k < 3; k++)
     {
         kUSource<<<blocks(m.nC), TPB>>>(m, s.u.B, s.gp, k, s.bU + size_t(k)*m.nC);
     }
     // the sweeps stop on the device (JStop): three state slots, then the
-    // residual slots
+    // residual slots; every component's accepted iterate is in the last
+    // working sweep's output
     double* acc = s.accU + 3;
-    GS_CUDA(cudaMemsetAsync(s.accU, 0, s.accUHost.size()*sizeof(double)));
-    kGatherU<<<blocks(m.nC), TPB>>>(m.nC, s.U, s.xRing[0], acc);
     {
         const int maxSweep = std::max(ctl.UMaxIter, 0);
         const JStop js{tol, relTol, maxSweep, s.accU};
-        const int last = jacobiStopSweeps
+        const JRing jr{{s.xRing[0], s.xRing[1], s.xRing[2]}, nullptr};
+        double* r[3] = {s.xRing[0], s.xRing[1], s.xRing[2]};
+        jacobiSolve
         (
-            s.accU, s.accUHost, 3, 9, maxSweep,
+            s.jgraphs, s.jcap,
+            {s.accU, s.U, r[0], r[1], r[2], s.offC, s.u.Dk, s.rowSum, s.bU},
+            tol, relTol, maxSweep,
             std::max(s.prevUIters[0], std::max(s.prevUIters[1], s.prevUIters[2])),
-            [&](const int i)
+            s.accU, s.accUHost, 3, 9, s.jsum, s.jout,
+            [&](cudaStream_t cs)
             {
-                kJacobiRes3<<<blocks(m.nC), TPB>>>
+                GS_CUDA(cudaMemsetAsync(s.accU, 0, s.accUHost.size()*sizeof(double), cs));
+                kGatherU<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, s.U, r[0], acc);
+            },
+            [&](cudaStream_t cs, const int i, const double* ctlp)
+            {
+                kJacobiRes3<<<blocks(m.nC), TPB, 0, cs>>>
                 (
-                    m, s.offC, s.u.Dk, s.rowSum, s.xRing[(i + R - 1) % R],
-                    s.xRing[i % R], s.xRing[(i + 1) % R], s.bU, acc, i, js
+                    m, s.offC, s.u.Dk, s.rowSum, r[(i + 2) % 3], r[i % 3], r[(i + 1) % 3],
+                    s.bU, acc, i, js, JRing{r[0], r[1], r[2], ctlp}
                 );
+            },
+            [&](cudaStream_t cs, const double* sum, const int last)
+            {
+                kJCopy<<<blocks(3*m.nC), TPB, 0, cs>>>(3*m.nC, jr, 0, sum, last, s.U);
             }
         );
-        // every component's accepted iterate is in the last working sweep's
-        // output
-        kCopy<<<blocks(3*m.nC), TPB>>>(3*m.nC, s.xRing[(last + 1) % R], s.U);
-        const double* h = s.accUHost.data() + 3;
         for (int k = 0; k < 3; k++)
         {
-            const int j = int(s.accUHost[k]) - 1;
-            rep->UInitial[k] = h[3*k]/(h[3*k + 1] + 1e-20);
-            rep->UFinal[k] = h[9*j + 3*k]/(h[9*j + 3*k + 1] + 1e-20);
-            rep->UIters[k] = j;
-            s.prevUIters[k] = j;
+            rep->UInitial[k] = s.jout.r0[k];
+            rep->UFinal[k] = s.jout.rF[k];
+            rep->UIters[k] = s.jout.j[k];
+            s.prevUIters[k] = s.jout.j[k];
         }
     }
 }
@@ -3005,6 +3023,7 @@ void gsDestroy(gsSolver s)
     delete s->fluid;
     gscDestroy(s->coupled);
     delete s->amg;
+    jacobiGraphsFree(s->jgraphs, s->jcap);
     if (s->pSlv) AMGX_solver_destroy(s->pSlv);
     if (s->pCfg) AMGX_config_destroy(s->pCfg);
     if (s->vx) AMGX_vector_destroy(s->vx);
