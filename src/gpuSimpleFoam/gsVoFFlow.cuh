@@ -450,7 +450,7 @@ int gsVoFFlowInit
             GS_CUDA(cudaMemcpy(T0, fl->R, 9*sizeof(double), cudaMemcpyDeviceToHost));
             double scale = 0;
             for (int k = 0; k < 9; k++) scale += T0[k]*T0[k];
-            for (int d = 0; d < 3; d++) fl->rm[d] = (T0[4*d]*T0[4*d])/scale < 1e-15 ? 1 : 0;
+            for (int d = 0; d < 3; d++) fl->rm[d] = (T0[4*d]*T0[4*d])/scale < 2.220446049250313e-16 ? 1 : 0;   // small
         }
         // the mixture as the module's constructor left it
         using namespace gsv;

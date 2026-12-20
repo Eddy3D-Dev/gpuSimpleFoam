@@ -58,8 +58,10 @@ __device__ inline void limitFace
     double& lim, const double mx, const double mn, const double ext
 )
 {
-    if (ext > mx + 1e-300) lim = fmin(lim, mx/ext);
-    else if (ext < mn - 1e-300) lim = fmin(lim, mn/ext);
+    // cellLimitedGrad::limitFaceCmpt with minmod: r = maxDelta/extrapolate
+    // where extrapolate > small (minDelta where < -small), limiter min(r, 1)
+    if (ext > 2.220446049250313e-16) lim = fmin(lim, fmin(mx/ext, 1.0));
+    else if (ext < -2.220446049250313e-16) lim = fmin(lim, fmin(mn/ext, 1.0));
 }
 
 __global__ void kLimitGradVec

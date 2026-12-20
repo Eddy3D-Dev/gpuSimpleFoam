@@ -312,7 +312,7 @@ __global__ void kFTAlphatB
         const double df = 1 - 1/(ypt*kappa*Prat);
         const double dypt = -f/df;
         ypt += dypt;
-        if (ypt < 1e-300)
+        if (ypt < 2.2250738585072014e-308)   // vSmall: numeric_limits<double>::min()
         {
             ypt = 0;
             break;

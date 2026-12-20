@@ -204,7 +204,7 @@ __global__ void kKLowRe(const DMesh m, const gsControls ctl, const double* k, do
         const double Cf = 1.0/((yPlus + C)*(yPlus + C)) + 2.0*yPlus/(C*C*C) - 1.0/(C*C);
         kw = 2400.0/(ctl.kLowReCeps2*ctl.kLowReCeps2)*Cf;
     }
-    kb[b] = fmax(kw*uTau*uTau, 1e-15);
+    kb[b] = fmax(kw*uTau*uTau, 2.220446049250313e-16);   // kLowReWallFunction: max(kw, small)
 }
 
 //- kOmegaSST diffusivity (F1 (A1 - A2) + A2) nut + nu; on boundary faces
@@ -285,7 +285,8 @@ __global__ void kSFaces
         {
             r = 2.0*(gradcf/gradf) - 1.0;
         }
-        const double lim = fmax(fmin((2.0/fmax(llK, 1e-15))*r, 1.0), 0.0);
+        // LimitedLinear: twoByk_ = 2/max(k, small)
+        const double lim = fmax(fmin((2.0/fmax(llK, 2.220446049250313e-16))*r, 1.0), 0.0);
         wu = lim*wf + (1.0 - lim)*(ph >= 0 ? 1.0 : 0.0);
     }
 
@@ -630,10 +631,10 @@ __global__ void kRealizable
         }
     }
     const double Us = sqrt(S2/2.0 + skew2);
-    const double ec = fmax(eps[c], 1e-15);
-    cmu[c] = 1.0/(ctl.A0 + As*Us*k[c]/ec);
+    // realizableKE::rCmu and eta take epsilon as it is (bounded before)
+    cmu[c] = 1.0/(ctl.A0 + As*Us*k[c]/eps[c]);
 
-    const double eta = ms*k[c]/ec;
+    const double eta = ms*k[c]/eps[c];
     c1[c] = fmax(eta/(5.0 + eta), 0.43);
     magS[c] = ms;
 }

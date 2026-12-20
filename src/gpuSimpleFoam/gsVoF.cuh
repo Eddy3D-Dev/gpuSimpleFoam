@@ -312,8 +312,9 @@ __global__ void kVLimInit
     psiMinn[c] = mn;
     sumPhip[c] = sp;
     mSumPhim[c] = sm;
-    lamM[c] = fmax(fmin(mx/(sm + 1e-150), 1.0), 0.0);
-    lamP[c] = fmax(fmin(mn/(sp + 1e-150), 1.0), 0.0);
+    // rootVSmall: sqrt(numeric_limits<double>::min()), as MULESlimiter.C adds it
+    lamM[c] = fmax(fmin(mx/(sm + 1.4916681462400413e-154), 1.0), 0.0);
+    lamP[c] = fmax(fmin(mn/(sp + 1.4916681462400413e-154), 1.0), 0.0);
 }
 
 //- MULES::limiter, iteration j > 0: the cell lambdas from the sums of
@@ -348,8 +349,8 @@ __global__ void kVLimCells
         const double lpc = lambda[i]*phiCorr[i];
         if (lpc > 0) slp += lpc; else mslm -= lpc;
     }
-    lamM[c] = fmax(fmin((slp + psiMaxn[c])/(mSumPhim[c] + 1e-150), 1.0), 0.0);
-    lamP[c] = fmax(fmin((mslm + psiMinn[c])/(sumPhip[c] + 1e-150), 1.0), 0.0);
+    lamM[c] = fmax(fmin((slp + psiMaxn[c])/(mSumPhim[c] + 1.4916681462400413e-154), 1.0), 0.0);
+    lamP[c] = fmax(fmin((mslm + psiMinn[c])/(sumPhip[c] + 1.4916681462400413e-154), 1.0), 0.0);
 }
 
 //- MULES::limiter, the face lambdas, and the largest change weighted by
@@ -379,7 +380,7 @@ __global__ void kVLimFaces
     else
     {
         const int b = i - m.nF;
-        if ((phiBD[i] + pc) > 1e-15*1e-15)
+        if ((phiBD[i] + pc) > 2.220446049250313e-16*2.220446049250313e-16)   // small*small
         {
             const int c = m.bCell[b];
             const double l = pc > 0 ? lamP[c] : lamM[c];
