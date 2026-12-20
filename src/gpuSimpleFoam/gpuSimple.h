@@ -700,10 +700,11 @@ GS_API int gsVoFGetFlow
 
 /* ------------------------------------------- gpuAdjointFoam: the adjoint */
 
-/* OpenFOAM 14's legacy adjointShapeOptimisationFoam: after each primal SIMPLE
-   iteration (gsIterate, laminar), one adjoint SIMPLE pass for Ua, pa and
-   phia with the outlet conditions adjointOutletVelocity and
-   adjointOutletPressure; no porosity (lambda 0, alphaMax 0).  ctrl holds
+/* OpenFOAM 14's legacy adjointShapeOptimisationFoam: per iteration the
+   porosity update, the primal SIMPLE pass (gsIterate, laminar or RAS, with
+   Sp(alpha, U)), one adjoint SIMPLE pass for Ua, pa and phia with the outlet
+   conditions adjointOutletVelocity and adjointOutletPressure and the
+   primal's nuEff frozen, then the turbulence correction.  ctrl holds
    the adjoint's own settings, read as gsIterate reads the primal's:
    convection and bounded (div(-phi,Ua)), laplacianCorrected, nNonOrthCorr,
    alphaU (Ua's equation relaxation), alphaP (pa's field relaxation), nu, the
@@ -715,25 +716,40 @@ GS_API int gsVoFGetFlow
    adjointOutletPressure faces.  inletCell: 1 in the cells of the inlet
    patch (nCells), where the transpose convection is zeroed.  Ua 3*nCells,
    UaB 3*nBoundaryFaces, pa nCells, paB nBoundaryFaces, phia nInternalFaces
-   + nBoundaryFaces, as read.  NULL on failure. */
+   + nBoundaryFaces, alpha nCells, alphaB nBoundaryFaces, as read.  After
+   it, gsIterate on this solver takes Sp(alpha, U) and leaves the turbulence
+   correction to gsAdjointStep.  NULL on failure. */
 typedef struct gsAdjointImpl* gsAdjoint;
+
+/* The porosity alpha, each iteration before the primal pass:
+   alpha += alphaRelax (min(max(alpha + lambda (Ua & U), 0), alphaMax) - alpha),
+   zero in the inlet cells */
+typedef struct
+{
+    double lambda, alphaMax, alphaRelax;
+} gsAdjointControls;
 
 GS_API gsAdjoint gsAdjointCreate
 (
-    gsSolver s, const gsControls* ctrl, const int* bUaOutlet, const int* bPaType,
+    gsSolver s, const gsControls* ctrl, const gsAdjointControls* porosity,
+    const int* bUaOutlet, const int* bPaType,
     const int* bPaOutlet, const int* inletCell, const double* Ua, const double* UaB,
-    const double* pa, const double* paB, const double* phia
+    const double* pa, const double* paB, const double* phia,
+    const double* alpha, const double* alphaB
 );
 
-/* One adjoint pass on the primal's current U and phi (after gsIterate).
-   The report's U and p entries are Ua's and pa's, its continuity errors
-   phia's. */
-GS_API int gsAdjointIterate(gsAdjoint a, gsReport* report);
+/* One iteration: the porosity update, gsIterate (its report in primal, with
+   the turbulence entries), the adjoint pass (adjoint: the U and p entries
+   are Ua's and pa's, the continuity errors phia's), the turbulence
+   correction. */
+GS_API int gsAdjointStep(gsAdjoint a, gsReport* primal, gsReport* adjoint);
 
-/* Ua, pa, their boundary values and phia; any may be NULL */
+/* Ua, pa, their boundary values, phia, the porosity and its boundary
+   values; any may be NULL */
 GS_API int gsAdjointGetFields
 (
-    gsAdjoint a, double* Ua, double* UaB, double* pa, double* paB, double* phia
+    gsAdjoint a, double* Ua, double* UaB, double* pa, double* paB, double* phia,
+    double* alpha, double* alphaB
 );
 
 /* Before gsDestroy */
