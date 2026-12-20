@@ -36,10 +36,15 @@
 #include "fixedFluxPressureFvPatchScalarField.H"
 #include "thermodynamicConstants.H"
 #include "fvcSurfaceIntegrate.H"
+#include "mixedFvPatchFields.H"
+#include "directionMixedFvPatchFields.H"
+#include "DynamicList.H"
 
 #include "gpuSimple.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <sstream>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -101,6 +106,15 @@ bool hasEntries(const Time& runTime, const fileName& dir, const word& name)
     return d.size() > 0;
 }
 
+//- A patch field's entries, as it writes them
+dictionary patchFieldDict(const fvPatchScalarField& pf)
+{
+    OStringStream os;
+    pf.write(os);
+    IStringStream is(os.str());
+    return dictionary(is);
+}
+
 void requireWord(const dictionary& d, const word& key, const word& want, const string& where)
 {
     const word got = d.lookup<word>(key);
@@ -111,6 +125,8 @@ void requireWord(const dictionary& d, const word& key, const word& want, const s
 }
 
 } // namespace
+
+#include "gasPath.H"
 
 
 int main(int argc, char *argv[])
@@ -128,6 +144,22 @@ int main(int argc, char *argv[])
     }
 
     #include "createMesh.H"
+
+    // the ideal-gas mixture without buoyancy has its own path (gasPath.H)
+    {
+        IOdictionary physType
+        (
+            IOobject("physicalProperties", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
+        );
+        if (physType.subDict("thermoType").lookup<word>("type") == "hePsiThermo")
+        {
+            return gasMain(runTime, mesh, solverName);
+        }
+    }
+    if (!isFile(runTime.timePath()/"p_rgh"))
+    {
+        refuse("a case without p_rgh (no buoyancy) with heRhoThermo (hePsiThermo has that path)");
+    }
 
     // ---------------------------------------------------------------- refusals
     IOdictionary schemes
