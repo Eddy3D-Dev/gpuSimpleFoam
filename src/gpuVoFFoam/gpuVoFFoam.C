@@ -547,7 +547,9 @@ int main(int argc, char *argv[])
         ctl.pResetup = sp.lookupOrDefault<Switch>("amgxResetup", false);
         ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
         ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
-        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", false);
+        // gpuAMG by default: far fewer kernel launches and host
+        // synchronisations per solve than AmgX's passes
+        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", true);
         const dictionary& sf = mesh.solution().solverDict("p_rghFinal");
         fcv.pTolFinal = sf.lookup<scalar>("tolerance");
         fcv.pRelTolFinal = sf.lookupOrDefault<scalar>("relTol", 0);

@@ -72,7 +72,8 @@ These are the lines it can print:
 
 - `[approximated]` **linear solvers**, on every run: p is solved with AmgX (PCG and classical AMG
   with L1-Jacobi smoothing, or the case's `amgxConfig`), or with gpuAMG when the `p` dictionary
-  has `gpuAMG yes;`, and U, k and epsilon with Jacobi sweeps,
+  has `gpuAMG yes;` (the default for transient runs; `gpuAMG no;` keeps AmgX), and U, k and
+  epsilon with Jacobi sweeps,
   whatever `solver`, `smoother` or `preconditioner` the case names. The case's `tolerance`,
   `relTol` and `maxIter` apply, and the residuals are OpenFOAM's normalised ones.
 - `[ignored]` `SIMPLE.nCorrectors` other than 1: one pressure corrector per outer iteration.
@@ -127,6 +128,12 @@ but staleness is measurable per solve.
 
 `gpuAMG yes;` in the `p` solver dictionary solves p with gpuSimpleFoam's own solver
 (`src/gpuSimpleFoam/gsAmg.cuh`) instead of AmgX. The `amgx*` keywords are then not used.
+It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler`, gpuVoFFoam):
+each AmgX solve there is a series of passes, and their kernel launches and host
+synchronisations cost more than the arithmetic below a few hundred thousand cells. On the
+refined `hotRoomBoussinesq` (32,000 cells) gpuAMG took 0.020 s per step against AmgX's
+0.13 s; on `damBreakLaminar`, 0.0057 s against 0.014 s (2,268 cells) and 0.018 s against
+0.026 s (145,152 cells). `gpuAMG no;` keeps AmgX.
 
 - **Method:** aggregation AMG as the preconditioner of a flexible conjugate-gradient solve.
   - **Aggregates:** two pairwise matchings per level (about four cells per aggregate), and three
@@ -557,7 +564,7 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
 | Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
 | Boundaries | walls and patches: U `noSlip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
-| Pressure solver | AmgX, or `gpuAMG yes;` in `p_rgh` |
+| Pressure solver | gpuAMG (the default for `Euler`) or AmgX (`gpuAMG no;` in `p_rgh`; the default for steady runs) |
 
 Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, other equations of
 state, transient runs, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
