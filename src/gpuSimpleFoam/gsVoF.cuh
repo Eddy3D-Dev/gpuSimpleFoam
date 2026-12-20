@@ -53,8 +53,8 @@ __global__ void kVCourant(const DMesh m, const double* phi, const double* a, dou
     }
     for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++) s += fabs(phi[m.nF + m.cbFace[q]]);
     // interfaceProperties::nearInterface: pos0(alpha1 - 0.01) pos0(0.99 - alpha1)
-    const double near = (a[c] - 0.01 >= 0 ? 1.0 : 0.0)*(0.99 - a[c] >= 0 ? 1.0 : 0.0);
-    const double sa = near*s;
+    const double nearIfc = (a[c] - 0.01 >= 0 ? 1.0 : 0.0)*(0.99 - a[c] >= 0 ? 1.0 : 0.0);
+    const double sa = nearIfc*s;
     atomicMaxD(acc, s/m.V[c]);
     atomicMaxD(acc + 1, sa/m.V[c]);
     atomicAdd(acc + 2, s);
