@@ -44,8 +44,8 @@ CASES = {
         blockMesh="resources/blockMesh/pitzDaily",
         dt=None,
         p="p",
-        # gpuSimpleFoam has no SIMPLEC yet: plain SIMPLE for both, with the
-        # classic relaxation
+        # plain SIMPLE for both, with the classic relaxation (the set-up from
+        # before gpuSimpleFoam had SIMPLEC)
         setup=[
             ("system/fvSolution", "SIMPLE/consistent", "no"),
             ("system/fvSolution", "relaxationFactors", "{ fields { p 0.3; } equations { U 0.7; \".*\" 0.7; } }"),
