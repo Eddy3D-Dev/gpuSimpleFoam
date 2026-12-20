@@ -173,12 +173,12 @@ int gsSpeciesInit
         {
             throw std::string("gsSpeciesInit called twice");
         }
-        if (!f.c.transient || !f.c.internalE || f.c.perfectGas || f.c.turbulence)
+        if (!f.c.transient || f.c.perfectGas || f.c.turbulence)
         {
             throw std::string
             (
-                "gsSpeciesInit: species need a transient, laminar gsFluidInit with internal energy"
-                " and a constant-density equation of state"
+                "gsSpeciesInit: species need a transient, laminar gsFluidInit"
+                " with a constant-density equation of state"
             );
         }
         if (c->nSpecies < 1 || c->defaultSpecie < 0 || c->defaultSpecie >= c->nSpecies)
