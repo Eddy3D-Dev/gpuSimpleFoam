@@ -115,6 +115,15 @@ void gsFluidSolveH
         ));
         for (int j = launched; j < launched + nb && accepted < 0; j++)
         {
+            if
+            (
+                !std::isfinite(f.accSHost[3*j])
+             || !std::isfinite(f.accSHost[3*j + 1])
+            )
+            {
+                throw std::string("the energy equation's Jacobi sweeps diverged")
+                  + (f.c.internalE ? " (e" : " (h") + ", non-finite residual)";
+            }
             const double rj = f.accSHost[3*j]/(f.accSHost[3*j + 1] + 1e-20);
             if (j == 0)
             {
@@ -160,50 +169,7 @@ void gsFluidSolveS
     );
     kSFix<<<blocks(m.nC), TPB>>>(m, s.sc, fix, x, s.offC, s.tDiag, s.tRowSum, s.tB);
 
-    const int R = gsSolverImpl::maxBatch + 1;
-    GS_CUDA(cudaMemsetAsync(s.accS, 0, s.accSHost.size()*sizeof(double)));
-    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, s.xRing[0], s.accS);
-    const int maxSweep = std::min(std::max(maxIter, 0), int(s.accSHost.size()/3) - 3);
-    int launched = 0, accepted = -1;
-    double r0 = 0, target = 0;
-    const int predicted = 1 + s.prevSIters[mode];
-    while (accepted < 0)
-    {
-        int nb = predicted > launched ? predicted - launched : 2;
-        nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
-        for (int i = launched; i < launched + nb; i++)
-        {
-            kJacobiRes1<<<blocks(m.nC), TPB>>>
-            (
-                m, s.offC, s.tDiag, s.tRowSum, s.xRing[i % R], s.xRing[(i + 1) % R],
-                s.tB, s.accS, i
-            );
-        }
-        GS_CUDA(cudaMemcpy
-        (
-            s.accSHost.data() + 3*launched, s.accS + 3*launched,
-            3*nb*sizeof(double), cudaMemcpyDeviceToHost
-        ));
-        for (int j = launched; j < launched + nb && accepted < 0; j++)
-        {
-            const double rj = s.accSHost[3*j]/(s.accSHost[3*j + 1] + 1e-20);
-            if (j == 0)
-            {
-                r0 = rj;
-                target = std::max(tol, relTol*r0);
-            }
-            if (rj <= target || j == maxSweep)
-            {
-                accepted = j;
-                rFinal = rj;
-                kCopy<<<blocks(m.nC), TPB>>>(m.nC, s.xRing[j % R], x);
-            }
-        }
-        launched += nb;
-    }
-    rInit = r0;
-    iters = accepted;
-    s.prevSIters[mode] = accepted;
+    s.sweepS(mode, x, tol, relTol, maxIter, rInit, rFinal, iters);
     kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, s.phiB, x, xb, 0);
 }
 
@@ -244,6 +210,8 @@ void gsFluidKEpsilon(gsSolverImpl& s, gsf::State& f, gsReport* rep)
         nullptr, ctl.kTolerance, ctl.kRelTol, ctl.kMaxIter,
         rep->kInitial, rep->kFinal, rep->kIters
     );
+    rep->epsSolver = s.sUsed[0];
+    rep->kSolver = s.sUsed[1];
     kBoundMin<<<blocks(m.nC), TPB>>>(m, ctl.kMin, s.tk, s.tkb, s.tTmp);
     kCopy<<<blocks(m.nC), TPB>>>(m.nC, s.tTmp, s.tk);
     kEvalS<<<blocks(m.nB), TPB>>>(m, m.bKType, m.bKRef, s.phiB, s.tk, s.tkb, 2);

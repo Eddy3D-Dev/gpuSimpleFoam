@@ -73,7 +73,8 @@ These are the lines it can print:
 - `[approximated]` **linear solvers**, on every run: p is solved with AmgX (PCG and classical AMG
   with L1-Jacobi smoothing, or the case's `amgxConfig`), or with gpuAMG when the `p` dictionary
   has `gpuAMG yes;` (the default for transient runs; `gpuAMG no;` keeps AmgX), and U, k and
-  epsilon with Jacobi sweeps,
+  epsilon with Jacobi sweeps (k, epsilon and omega with BiCGStab where the sweeps diverge; the
+  log then names `GPUBiCGStab`),
   whatever `solver`, `smoother` or `preconditioner` the case names. The case's `tolerance`,
   `relTol` and `maxIter` apply, and the residuals are OpenFOAM's normalised ones.
 - `[ignored]` `SIMPLE.nCorrectors` other than 1: one pressure corrector per outer iteration.
@@ -536,6 +537,23 @@ The GPU's U, k and epsilon solves are Jacobi sweeps, which need more sweeps than
 Gauss-Seidel when the Courant number is high: on the `backward` run above, the step that overshot
 to Co 9 took up to 4493 sweeps to reach 1e-13, and with the default `maxIter` (1000) the run moved
 by 1e-3 of range. At ordinary tolerances this does not arise; with tight ones, raise `maxIter`.
+
+Jacobi does not converge at all on a matrix that is not diagonally dominant, which unbounded
+central convection gives at a Courant number above 1: `div(phi,k)` and `div(phi,epsilon)`
+`Gauss limitedLinear 1` with the tutorial's adjustable time step (`maxCo 5`), for one. When the
+sweeps of a k, epsilon or omega solve diverge (the residual grows a thousandfold, is not finite,
+or is above its start at `maxIter`), that solve is done again from the same start with BiCGStab,
+preconditioned by the diagonal, and so is every later solve of that equation; the log says
+`GPUBiCGStab`. If that fails too the run stops with a message naming the equation. On
+`incompressibleFluid/pitzDaily` (kEpsilon) run to 0.001 s as shipped and then with
+`Gauss limitedLinear 1` for k and epsilon and every tolerance 1e-13, epsilon's sweeps diverged in
+the first step (and the next step died of a floating-point exception); now the first 13 steps
+agree with `foamRun` (U 7.9e-12, p 1.2e-11, phi 7.2e-12, k 1.7e-11, epsilon 2.5e-11, nut 3.6e-10
+after ten of them at Co 4 to 5, the initial residuals to 11 digits) in 44 to 81 iterations where
+`foamRun`'s symGaussSeidel takes 32 to 498. In the 14th step `foamRun`'s own smoother diverges on
+the epsilon matrix (final residual 2.4 after 1000 sweeps) and it stops with a floating-point
+exception two steps later, while the GPU run goes on to the end time. U still has Jacobi only: a
+non-finite residual there stops the run with a message.
 `realizableKE` is accepted with the same code path but was not run transient.
 
 A time-varying p value is applied where OpenFOAM applies it: after the momentum predictor (when the

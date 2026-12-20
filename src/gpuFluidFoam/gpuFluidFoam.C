@@ -1039,9 +1039,9 @@ int main(int argc, char *argv[])
             << ", global = " << rep.contGlobal << nl;
         if (ras)
         {
-            Info<< "GPU Jacobi:  Solving for epsilon, Initial residual = " << rep.epsInitial
+            Info<< (rep.epsSolver ? "GPU BiCGStab" : "GPU Jacobi") << ":  Solving for epsilon, Initial residual = " << rep.epsInitial
                 << ", Final residual = " << rep.epsFinal << ", No Iterations " << rep.epsIters << nl
-                << "GPU Jacobi:  Solving for k, Initial residual = " << rep.kInitial
+                << (rep.kSolver ? "GPU BiCGStab" : "GPU Jacobi") << ":  Solving for k, Initial residual = " << rep.kInitial
                 << ", Final residual = " << rep.kFinal << ", No Iterations " << rep.kIters << nl;
         }
         if (runTime.writeTime())
