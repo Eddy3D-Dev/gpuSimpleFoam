@@ -22,6 +22,9 @@ struct DMesh
     int *own, *nei;
     double *w, *Sf, *magSf, *nodc, *corr, *dO, *dN, *dC, *V;
     int *bCell, *bUType, *bPType;
+    //- 1 where U's GS_SYMMETRY face is a slip condition on a patch that is
+    //  not a symmetry constraint (NULL: none)
+    int *bUSlip = nullptr;
     double *bSf, *bMagSf, *bDelta, *bD, *bURef;
     //- 1 in a porous zone (NULL: no porosity), and D/F per cell (row-major
     //  9 per cell, F = f/2), summed over overlapping zones

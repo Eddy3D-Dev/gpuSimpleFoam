@@ -222,7 +222,10 @@ __global__ void kGradScaExact(const DMesh m, const double* p, const double* pb, 
 
 //- gaussGrad::correctBoundaryConditions for grad(U) on boundary faces:
 //  Gb = G0 + n (snGrad(U) - n.G0), G0 the cell's gradient (on symmetry
-//  patches its reflection average (G + R G R)/2, R = I - 2nn).  Every
+//  patches its reflection average (G + R G R)/2, R = I - 2nn: there the
+//  gradient field has the symmetry constraint's patch field; under a slip
+//  condition on a wall or a plain patch it has the calculated one, and G0
+//  stays the cell's gradient).  Every
 //  supported condition has snGrad = deltaCoeffs (Ub - U_P) with Ub fresh.
 //  reflect 0: the GS_SYMMETRY faces are slip conditions on walls or plain
 //  patches, where grad(U)'s patch field is the calculated one, not the
@@ -240,7 +243,7 @@ __global__ void kGradUBoundary
     for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
     double g0[9];
     for (int k = 0; k < 9; k++) g0[k] = G[9*c+k];
-    if (reflect && m.bUType[b] == GS_SYMMETRY)
+    if (reflect && m.bUType[b] == GS_SYMMETRY && !(m.bUSlip && m.bUSlip[b]))
     {
         double R[9], RG[9];
         for (int i = 0; i < 3; i++)
