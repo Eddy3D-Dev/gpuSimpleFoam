@@ -128,7 +128,7 @@ but staleness is measurable per solve.
 
 `gpuAMG yes;` in the `p` solver dictionary solves p with gpuSimpleFoam's own solver
 (`src/gpuSimpleFoam/gsAmg.cuh`) instead of AmgX. The `amgx*` keywords are then not used.
-It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler`, gpuVoFFoam):
+It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler` or `backward`, gpuVoFFoam):
 each AmgX solve there is a series of passes, and their kernel launches and host
 synchronisations cost more than the arithmetic below a few hundred thousand cells. On the
 refined `hotRoomBoussinesq` (32,000 cells) gpuAMG took 0.020 s per step against AmgX's
@@ -558,16 +558,16 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 
 | | |
 |---|---|
-| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler` with a fixed `deltaT`, one outer corrector and `nCorrectors` PISO correctors (Boussinesq), no relaxation |
+| Time | steady (`steadyState`), SIMPLE with one corrector; or transient, `Euler` or `backward`, one outer corrector and `nCorrectors` (1 to 8) PISO correctors (Boussinesq), no relaxation; a fixed `deltaT`, or foamRun's `adjustTimeStep yes` with `maxCo`, `maxDeltaT` and `deltaTFactor` (the Courant number from the GPU's phi and rho each step, as `basicFluidSolver::correctCoNum(rho, phi)` prints it) |
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
-| Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy`, or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
+| Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy` (steady runs only), or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
-| Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
-| Boundaries | walls and patches: U `noSlip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
+| Schemes | `Gauss linear` gradients; `Gauss upwind` or `Gauss linearUpwind grad(U)` for U, `Gauss upwind` for h (or e), `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
+| Boundaries | walls and patches: U `noSlip`, `slip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
 | Pressure solver | gpuAMG (the default for `Euler`) or AmgX (`gpuAMG no;` in `p_rgh`; the default for steady runs) |
 
 Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, other equations of
-state, transient runs, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
+state, other time schemes, transient `sensibleEnthalpy` (its `-dpdt` term is not there: without it a transient `hConst` run was 1e-3 of range from `foamRun`'s), a `backward` restart from `*_0` fields, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
 moving meshes among them. `residualControl` is read and ignored (the run goes to `endTime`).
 
 **Validation.** OpenFOAM's `hotRoomBoussinesqSteady` tutorial, made laminar with
@@ -623,6 +623,148 @@ tutorial's own tolerances its 1,000 steps take 9.9 s on the GPU and 6.5 s in `fo
 4,000 cells is too few for a GPU. The two end 0.1 to 0.3 of range apart, which is how
 far `foamRun` moves itself when its `p_rgh` solver is GAMG instead of PCG: at Courant
 11 this flow follows its linear solvers' round-off.
+
+`adjustTimeStep yes`: the same case (tolerances 1e-13) restarted from its developed flow
+at t = 40 s with `deltaT 0.05`, `maxCo 0.05` and `maxDeltaT 0.3`. The time step is
+foamRun's: `setDeltaT` before the first step, then every step
+`min(deltaTFactor*deltaT, maxCo/Co*deltaT, maxDeltaT)` with
+`Co = 0.5 max(surfaceSum(|phi|)/rho/V) deltaT` (`basicFluidSolver::correctCoNum` and
+`maxDeltaT`, `adjustDeltaT` in foamRun's `setDeltaT.C`), handed to OpenFOAM's own
+`Time::setDeltaT`, which also fits it to the write times.
+
+| Write control | Steps | deltaT against foamRun's | U | p_rgh | T | k | epsilon | Control |
+|---|---|---|---|---|---|---|---|---|
+| `adjustableRunTime` | 25 | the same 15 digits in every step | 5.5e-14 | 1.6e-11 | 1.1e-12 | 5.3e-12 | 4.8e-12 | `maxCo 0.045`: 2e-4 to 1e-2 |
+| `timeStep` | 21 | within 1 in the 15th digit | 2.8e-14 | 7.0e-12 | 1.1e-12 | 5.0e-12 | 3.7e-12 | `maxCo 0.0505`: 2e-5 to 1e-3 |
+
+(Fields at the last write, relative to their range. With `adjustableRunTime` the write
+times quantise the step, which is why the two runs print the same digits; with
+`timeStep` it follows the Courant number, which the two runs know to 15 digits.) The
+Courant numbers printed agree to 14-15 digits and the pressure correctors' initial
+residuals to 11-12.
+
+`backward`: every time derivative of `backwardDdtScheme` with two old levels on the
+GPU and `Time::deltaT0Value()` for the previous step: `fvm::ddt(rho, U)`,
+`fvm::ddt(rho, he)`, `fvc::ddt(rho, K)`, `fvm::ddt(alpha, rho, k|epsilon)`, the
+density's `fvm::ddt(rho)`, the pressure equation's `fvc::ddt(rho)` and
+`ddtCorr(rho, U, phi)`. A run's first step is OpenFOAM's, which is not plain Euler:
+`backwardDdtScheme::deltaT0_(vf)` is `great` only until `vf` has two old levels, and the
+first `ddt` taken of a field makes the second (a copy of the first). So the first `ddt`
+of each field is Euler, and the later ones of the same field in that step (the pressure
+equation's `fvc::ddt(rho)`, `ddtCorr`, the density after each corrector) take backward's
+coefficients with both old levels equal, 1.5 times Euler's at a constant step.
+The GPU keeps no old levels across a restart and writes no `*_0` fields: it refuses to
+start from a time that has them (foamRun would read them), and without them both
+restart with that first step.
+
+The transient tutorial again (tolerances 1e-13), `ddtSchemes backward`, 20 steps; the
+fields at the last write relative to their range, and `Pr 0.71` as the control:
+
+| Start | deltaT | U | p_rgh | T | k | epsilon | Control |
+|---|---|---|---|---|---|---|---|
+| t = 0, at rest | 2 | 8.7e-13 | 7.9e-13 | 1.1e-12 | 1.5e-12 | 1.3e-12 | 8e-6 to 2e-3 |
+| the flow at t = 40 s, phi from U | 2 | 2.6e-13 | 6.1e-13 | 6.2e-13 | 2.8e-12 | 3.4e-12 | 4e-4 to 6e-3 |
+| the same with its phi (a non-zero first-step `ddtCorr`) | 2 | 2.8e-13 | 8.4e-13 | 6.1e-13 | 2.8e-12 | 3.4e-12 | 4e-4 to 7e-3 |
+| the same, `adjustTimeStep`, `maxCo 0.05`, `adjustableRunTime` (25 steps, the same deltaT digits) | 0.06 to 0.083 | 2.6e-13 | 1.2e-10 | 1.1e-12 | 5.5e-12 | 4.5e-12 | 6e-7 to 8e-4 |
+| the same, `writeControl timeStep` (21 steps, deltaT within 5e-13) | 0.06 to 0.086 | 1.9e-12 | 2.2e-9 | 1.1e-12 | 6.2e-12 | 4.9e-12 | 5e-7 to 7e-4 |
+
+The initial residuals of U, e, p_rgh (both correctors), k and epsilon agree to 11-14
+digits from the first step on. In the last row the step follows the Courant number, so
+a difference in the 13th digit of the fields returns as one in deltaT, to which p_rgh
+is the most sensitive field at steps this small: `foamRun` with GAMG in place of PCG
+for p_rgh (both to 1e-13) ends 1.2e-9 from itself in p_rgh and its deltaT differs in the
+same digit. With the write times fixing the step, that pair of `foamRun` runs is 1e-11
+apart in p_rgh, and at a fixed `deltaT 0.08` over 40 steps p_rgh stays within 6e-11
+(the GPU against `foamRun`) and 2e-11 (`foamRun` against itself), neither growing.
+
+`slip` for U on walls and plain patches: `basicSymmetryFvPatchField`'s coefficients
+(the value and gradient coefficients `1 - |n|` and `-deltaCoeffs |n|` by component, so
+the three components' diagonals differ, also in `fvMatrix::relax`, `A()` and `H()`),
+`constrainHbyA` taking U's boundary value there (`slip` is not assignable), and the
+cell's gradient in `grad(U)`'s boundary value: on a wall the gradient field has a
+calculated patch, not the symmetry constraint's reflection. Fields at the last write
+relative to their range; the control is `Pr 0.71`:
+
+| Case | Slip on | U | p_rgh | T | Control |
+|---|---|---|---|---|---|
+| steady, laminar (`mu 0.05`), 50 iterations | every wall | 1.1e-13 | 4.7e-13 | 2.0e-13 | 2e-3 to 6e-3 |
+| the same | ceiling and side walls | 1.0e-13 | 4.5e-13 | 1.9e-13 | 2e-3 to 5e-3 |
+| steady, `kEpsilon` with wall functions, 50 iterations | ceiling and side walls | 3.0e-12 | 7.0e-12 | 4.2e-12 | 2e-3 to 1e-2 |
+| transient `Euler`, `kEpsilon`, 20 steps | ceiling and side walls | 1.2e-12 | 1.5e-12 | 2.2e-12 | 2e-5 to 2e-3 |
+| transient `Euler`, laminar, the box sheared (top moved by (2, 0, 1), ceiling tilted 1 in 10), 20 steps | every wall | 2.2e-12 | 1.7e-12 | 9.4e-13 | 5e-3 to 8e-3 |
+| the same, `backward` | every wall | 1.5e-12 | 1.9e-12 | 5.2e-13 | 5e-3 to 9e-3 |
+
+On the sheared box the walls' normals have two or three components, so the coefficients
+differ by component in value, not only in which are zero; k and epsilon in the RAS rows
+agree within 1.6e-11. The initial residuals of Ux, Uy and p_rgh agree to 11-14 digits.
+
+`div(phi,U) Gauss linearUpwind grad(U)`, bounded or not: the upwind matrix with the
+explicit correction `phi (Cf - C_upwind) & grad(U)_upwind` in the source
+(`linearUpwind::correction`, the gradient being `grad(U)`'s `Gauss linear`), which the
+core already had for gpuSimpleFoam. Fields at the last write relative to their range;
+the control is `Gauss upwind` in its place:
+
+| Case | U | p_rgh | T | k | epsilon | Control |
+|---|---|---|---|---|---|---|
+| steady, laminar, bounded, 50 iterations | 8.3e-14 | 4.9e-13 | 2.0e-13 | | | 4e-2 to 2e-1 |
+| steady, `kEpsilon`, bounded, 50 iterations | 2.4e-12 | 6.7e-12 | 2.8e-12 | 8.4e-12 | 6.6e-12 | 5e-2 to 4e-1 |
+| transient `Euler`, `kEpsilon`, from the flow at t = 40 s, 20 steps | 3.4e-13 | 7.5e-13 | 6.4e-13 | 1.3e-12 | 1.6e-12 | 7e-2 to 3e-1 |
+| transient `Euler`, laminar, the sheared box, 20 steps | 5.1e-13 | 1.3e-12 | 1.0e-13 | | | 3e-2 to 2e-1 |
+| transient `backward`, laminar, the sheared box, `slip` on every wall, 20 steps | 3.4e-12 | 3.6e-12 | 2.4e-12 | | | 1e-1 to 5e-1 |
+
+`nCorrectors` other than the tutorial's 2, with the density varying with T (Boussinesq):
+each corrector starts from `rho = thermo.rho()`, rebuilds `phiHbyA` (with `ddtCorr`),
+`ghGradRhof` and the `fvc::ddt(rho)` source from the current U and rho, the last one
+solving to `p_rghFinal`'s tolerances, and the log has one p_rgh line per corrector as
+`foamRun`'s. The transient tutorial (tolerances 1e-13), 20 steps of 2 s, at the last write:
+
+| nCorrectors | Scheme, start | U | p_rgh | T | k | epsilon | Control (`Pr 0.71`) |
+|---|---|---|---|---|---|---|---|
+| 1 | `Euler`, the flow at t = 40 s | 3.3e-13 | 9.3e-12 | 1.2e-12 | 2.2e-12 | 1.7e-12 | 4e-4 to 7e-3 |
+| 3 | `Euler`, the flow at t = 40 s | 9.3e-14 | 3.3e-13 | 5.9e-13 | 2.2e-12 | 1.9e-12 | 4e-4 to 6e-3 |
+| 4 | `Euler`, t = 0 | 3.2e-12 | 4.1e-12 | 5.0e-12 | 1.9e-12 | 1.9e-12 | 4e-4 to 1e-3 |
+| 3 | `backward`, the flow at t = 40 s | 1.4e-13 | 6.6e-13 | 6.1e-13 | 2.8e-12 | 3.4e-12 | 4e-4 to 6e-3 |
+| 8 | `backward`, t = 0 | 1.9e-12 | 1.3e-12 | 2.6e-12 | 4.4e-12 | 5.9e-12 | 4e-4 to 1e-3 |
+
+Every corrector's initial residual agrees with `foamRun`'s to 11-14 digits (9 where it
+has fallen to 1e-6). A density that also depends on pressure (transient `perfectGas`:
+`psi*correction(fvm::ddt(p_rgh))`, `thermo.correctRho`, and `dpdt` in the enthalpy
+equation) is still refused.
+
+Steady runs with internal energy (`eConst`, `sensibleInternalEnergy`): the pressure
+work `fvc::div(phi, p/rho)` of `fluid::thermophysicalPredictor` is in the steady
+equation too; it was only in the transient one, which left a steady `eConst` run 2e-5 of
+range from `foamRun` after two iterations and up to 3e-3 after 50.
+`hotRoomBoussinesqSteady` with `eConst` (`Cv 712`), tolerances 1e-13, 50 iterations:
+
+| Case | U | p_rgh | T | Control (`Pr 0.71`) |
+|---|---|---|---|---|
+| laminar (`mu 0.05`) | 8.9e-14 | 6.5e-13 | 2.4e-13 | 2e-3 to 5e-3 |
+| laminar, the sheared box | 1.3e-13 | 6.9e-13 | 1.9e-13 | 3e-3 to 8e-3 |
+| `kEpsilon` as shipped | 3.2e-12 | 7.6e-12 | 4.2e-12 | 3e-3 to 1e-2 |
+
+(k and epsilon within 1.7e-11; the initial residuals of e and p_rgh to 11-14 digits.)
+
+Enthalpy on walls that are not vertical: where T is `zeroGradient`, the energy's
+`gradientEnergy` condition has the gradient
+`deltaCoeffs*(he(T_b, patch) - he(T_b, faceCells))`, and `BasicThermo::he(T, cells)`
+takes the cells' pressure. With the Boussinesq enthalpy (`h = Cp (T - Tref) + p/rho`)
+that is `deltaCoeffs*(p_b - p_c)/rho`, which the GPU had as zero. It is zero on the
+tutorial's box, whose adiabatic walls are vertical (`gh` and `p_rgh` are the same at the
+face and in the cell), so the validations above did not see it; on the sheared box a
+steady `hConst` run was 4e-6 of range from `foamRun` after two iterations and 1e-5 after
+50. With the gradient as OpenFOAM has it, `hotRoomBoussinesqSteady` on the sheared box
+(tolerances 1e-13, 50 iterations):
+
+| Case | U | p_rgh | T | Control (`Pr 0.71`) |
+|---|---|---|---|---|
+| `hConst`, laminar | 1.3e-13 | 6.9e-13 | 1.9e-13 | 3e-3 to 8e-3 |
+| `hConst`, laminar, `slip` on every wall | 1.7e-13 | 9.2e-13 | 2.6e-13 | 3e-3 to 9e-3 |
+| `hConst`, `kEpsilon` | 5.6e-13 | 4.4e-13 | 1.9e-12 | 8e-5 to 8e-4 |
+| `eConst`, laminar, `slip` on the ceiling and side walls | 1.6e-13 | 7.5e-13 | 2.1e-13 | 3e-3 to 8e-3 |
+
+(`alphat` in the `kEpsilon` row 4.5e-11, k and epsilon 1.8e-12.) Internal energy and
+`perfectGas` do not depend on p here, so their gradient stays zero.
 
 Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
 shipped), transient `perfectGas`, then two-way conjugate heat transfer.

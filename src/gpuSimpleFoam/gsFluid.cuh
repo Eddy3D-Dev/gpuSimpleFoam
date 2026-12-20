@@ -148,11 +148,15 @@ __global__ void kFluidK(const int n, const double* U, double* K)
 
 //- The energy boundary conditions' updateCoeffs: fixedEnergy (T fixed):
 //  h = hs(p, T); gradientEnergy (T zeroGradient): T = T_c and the gradient
-//  Cp*snGrad(T) + deltaCoeffs*(hs(p_b, T_b) - hs(p_b, T_c)), here 0
+//  Cp*snGrad(T) + deltaCoeffs*(he(T_b, patch) - he(T_b, faceCells)), where
+//  the second takes the cells' pressure (BasicThermo::he(T, cells)):
+//  deltaCoeffs*(hs(p_b, T_b) - hs(p_c, T_b)). That is zero unless the energy
+//  depends on p (the Boussinesq enthalpy's p/rho) and p_b differs from p_c,
+//  as on a wall that is not vertical.
 __global__ void kFluidHBoundary
 (
     const DMesh m, const FluidThermo th, const int* bTFixed, const double* pb,
-    const double* T, double* Tb, double* hb, double* hGradB
+    const double* T, double* Tb, double* hb, double* hGradB, const double* p
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -168,7 +172,7 @@ __global__ void kFluidHBoundary
         Tb[b] = Tc;
         hGradB[b] =
             fCp(th)*0.0
-          + m.bDelta[b]*(fHs(th, pb[b], Tb[b]) - fHs(th, pb[b], Tc));
+          + m.bDelta[b]*(fHs(th, pb[b], Tb[b]) - fHs(th, p[m.bCell[b]], Tb[b]));
     }
 }
 
@@ -372,7 +376,8 @@ __global__ void kFluidPFaces
     ghGradRhof[f] = gg;
 }
 
-//- Boundary faces: phiHbyA (constrainHbyA: U on fixed-value U patches),
+//- Boundary faces: phiHbyA (constrainHbyA: U where it is not assignable,
+//  which is on fixed-value and on slip faces),
 //  ghGradRhof, rhorAUf (rho_b*rAU_c), and constrainPressure's fixedFluxPressure
 //  gradient snGrad(p_rgh) = (phiHbyA - rho_b (Sf & U_b))/(|Sf| rhorAUf);
 //  the p_rgh Laplacian's boundary coefficients for that fixed gradient
@@ -387,7 +392,8 @@ __global__ void kFluidPBFaces
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
     const int c = m.bCell[b];
-    const double* hu = m.bUType[b] == GS_FIXED_VALUE ? Ub + 3*b : HbyA + 3*c;
+    const int ut = m.bUType[b];
+    const double* hu = (ut == GS_FIXED_VALUE || ut == GS_SYMMETRY) ? Ub + 3*b : HbyA + 3*c;
     const double* sf = m.bSf + 3*b;
     const double sH = sf[0]*hu[0] + sf[1]*hu[1] + sf[2]*hu[2];
     const double sn = m.bDelta[b]*(rhob[b] - rho[c]);
@@ -511,12 +517,22 @@ __global__ void kFluidP
     p[i] = prgh[i] + rho[i]*gh[i] + pRef;
 }
 
-//- correctDensity: fvm::ddt(rho) + fvc::div(phi) == 0, Euler, solved by
-//  the diagonal solver: rho = (rDeltaT*rho0*V - V*div(phi))/(rDeltaT*V)
+//- backward's coefficients (backwardDdtScheme): coefft, coefft0, coefft00;
+//  Euler is {1, 1, 0}, which is also what backward takes with deltaT0 great
+struct DdtCoeffs
+{
+    double cT, cT0, cT00;
+};
+
+//- correctDensity: fvm::ddt(rho) + fvc::div(phi) == 0, solved by the
+//  diagonal solver. Euler: rho = (rDeltaT*rho0*V - V*div(phi))/(rDeltaT*V);
+//  backward: diag coefft*rDeltaT*V, source rDeltaT*V*(coefft0*rho0 -
+//  coefft00*rho00)
 __global__ void kFluidCorrectRho
 (
     const DMesh m, const double rDeltaT, const double* rho0, const double* phi,
-    const double* phiB, double* rho
+    const double* phiB, double* rho,
+    const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -532,28 +548,42 @@ __global__ void kFluidCorrectRho
         s += phiB[m.cbFace[q]];
     }
     const double V = m.V[c];
+    if (dc.cT00 != 0)
+    {
+        rho[c] =
+            (rDeltaT*V*(dc.cT0*rho0[c] - dc.cT00*rho00[c]) - V*(s/V))
+           /((dc.cT*rDeltaT)*V);
+        return;
+    }
     rho[c] = (rDeltaT*rho0[c]*V - V*(s/V))/(rDeltaT*V);
 }
 
-//- fvm::ddt(rho, U), Euler, added to the assembled momentum matrix (no
-//  relaxation in a transient run): diag rDeltaT*rho*V, source
-//  rDeltaT*rho0*U0*V
+//- fvm::ddt(rho, U), added to the assembled momentum matrix (no
+//  relaxation in a transient run). Euler: diag rDeltaT*rho*V, source
+//  rDeltaT*rho0*U0*V; backward: diag (coefft*rDeltaT)*rho*V, source
+//  rDeltaT*V*(coefft0*rho0*U0 - coefft00*rho00*U00)
 __global__ void kFluidDdtU
 (
     const DMesh m, const double rDeltaT, const double* rho, const double* rho0,
-    const double* U0, UCoeffs u
+    const double* U0, UCoeffs u,
+    const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr,
+    const double* U00 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= m.nC) return;
     const double V = m.V[c];
-    const double a = rDeltaT*rho[c]*V;
+    const bool bdf = dc.cT00 != 0;
+    const double a = bdf ? (dc.cT*rDeltaT)*rho[c]*V : rDeltaT*rho[c]*V;
     const double a0 = rDeltaT*rho0[c]*V;
     u.D[c] += a;
     for (int j = 0; j < 3; j++)
     {
         u.Dk[3*c+j] += a;
-        u.B[3*c+j] += a0*U0[3*c+j];
+        u.B[3*c+j] +=
+            bdf
+          ? rDeltaT*V*(dc.cT0*rho0[c]*U0[3*c+j] - dc.cT00*rho00[c]*U00[3*c+j])
+          : a0*U0[3*c+j];
     }
     u.DA[c] += a;
     u.rAU[c] = V/u.DA[c];
@@ -561,23 +591,44 @@ __global__ void kFluidDdtU
 
 //- The energy equation's time terms, added to the assembled matrix:
 //  fvm::ddt(rho, he), fvc::ddt(rho, K), and for internal energy the
-//  pressure work fvc::div(phi, p/rho) (Gauss linear)
+//  pressure work fvc::div(phi, p/rho) (Gauss linear). rDeltaT 0 (a steady
+//  run): the pressure work alone, which the steady equation has too.
 __global__ void kFluidDdtH
 (
     const DMesh m, const double rDeltaT, const double* rho, const double* rho0,
     const double* h0, const double* K, const double* K0, const int work,
     const double* phi, const double* phiB, const double* p, const double* pb,
-    const double* rhob, double* diag, double* rowSum, double* B
+    const double* rhob, double* diag, double* rowSum, double* B,
+    const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr,
+    const double* h00 = nullptr, const double* K00 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= m.nC) return;
     const double V = m.V[c];
-    const double a = rDeltaT*rho[c]*V;
+    const bool bdf = dc.cT00 != 0;
+    double S;
+    if (!(rDeltaT > 0))
+    {
+        S = 0;
+    }
+    else
+    {
+    const double a = bdf ? (dc.cT*rDeltaT)*rho[c]*V : rDeltaT*rho[c]*V;
     diag[c] += a;
     rowSum[c] += a;
-    double S = rDeltaT*rho0[c]*h0[c]*V;
-    S -= V*(rDeltaT*(rho[c]*K[c] - rho0[c]*K0[c]));
+    if (bdf)
+    {
+        // backward: fvm::ddt(rho, he)'s source, then fvc::ddt(rho, K)
+        S = rDeltaT*V*(dc.cT0*rho0[c]*h0[c] - dc.cT00*rho00[c]*h00[c]);
+        S -= V*(rDeltaT*(dc.cT*rho[c]*K[c] - dc.cT0*rho0[c]*K0[c] + dc.cT00*rho00[c]*K00[c]));
+    }
+    else
+    {
+        S = rDeltaT*rho0[c]*h0[c]*V;
+        S -= V*(rDeltaT*(rho[c]*K[c] - rho0[c]*K0[c]));
+    }
+    }
     if (work)
     {
         double s = 0;
@@ -602,35 +653,60 @@ __global__ void kFluidDdtH
 
 //- phiHbyA += rhorAUf*ddtCorr(rho, U, phi), Euler, internal faces (the
 //  coefficient is zero on every non-coupled boundary face):
-//  phiCorr = phi0 - Sf.interpolate(rho0*U0), coeff = 1 - min(|phiCorr|/(|phi0| + small), 1)
+//  phiCorr = phi0 - Sf.interpolate(rho0*U0), coeff = 1 - min(|phiCorr|/(|phi0| + small), 1).
+//  Backward: the same coefficient, times rDeltaT*((coefft0*phi0 -
+//  coefft00*phi00) - Sf.interpolate(coefft0*rho0*U0 - coefft00*rho00*U00))
 __global__ void kFluidDdtCorr
 (
     const DMesh m, const double rDeltaT, const double* rhorAUf, const double* rho0,
-    const double* U0, const double* phi0, double* phiHbyA
+    const double* U0, const double* phi0, double* phiHbyA,
+    const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr,
+    const double* U00 = nullptr, const double* phi00 = nullptr
 )
 {
     const int f = blockIdx.x*blockDim.x + threadIdx.x;
     if (f >= m.nF) return;
     const int o = m.own[f], n = m.nei[f];
     const double wf = m.w[f];
-    double sU = 0;
+    double sU = 0, sB = 0;
     for (int j = 0; j < 3; j++)
     {
         sU += m.Sf[3*f+j]*(wf*(rho0[o]*U0[3*o+j]) + (1.0 - wf)*(rho0[n]*U0[3*n+j]));
+        if (dc.cT00 != 0)
+        {
+            sB += m.Sf[3*f+j]
+               *(
+                    wf*(dc.cT0*(rho0[o]*U0[3*o+j]) - dc.cT00*(rho00[o]*U00[3*o+j]))
+                  + (1.0 - wf)*(dc.cT0*(rho0[n]*U0[3*n+j]) - dc.cT00*(rho00[n]*U00[3*n+j]))
+                );
+        }
     }
     const double phiCorr = phi0[f] - sU;
     const double coeff = 1.0 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + 1e-15), 1.0);
+    if (dc.cT00 != 0)
+    {
+        phiHbyA[f] +=
+            rhorAUf[f]*(coeff*rDeltaT*((dc.cT0*phi0[f] - dc.cT00*phi00[f]) - sB));
+        return;
+    }
     phiHbyA[f] += rhorAUf[f]*(coeff*rDeltaT*phiCorr);
 }
 
-//- V*fvc::ddt(rho) for the p_rgh equation's source, Euler
+//- V*fvc::ddt(rho) for the p_rgh equation's source: Euler, or backward's
+//  rDeltaT*(coefft*rho - coefft0*rho0 + coefft00*rho00)
 __global__ void kFluidDdtRho
 (
-    const DMesh m, const double rDeltaT, const double* rho, const double* rho0, double* out
+    const DMesh m, const double rDeltaT, const double* rho, const double* rho0, double* out,
+    const DdtCoeffs dc = DdtCoeffs{1, 1, 0}, const double* rho00 = nullptr
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= m.nC) return;
+    if (dc.cT00 != 0)
+    {
+        out[c] = m.V[c]*(rDeltaT*(dc.cT*rho[c] - dc.cT0*rho0[c] + dc.cT00*rho00[c]));
+        return;
+    }
     out[c] = m.V[c]*(rDeltaT*(rho[c] - rho0[c]));
 }
 
@@ -673,6 +749,50 @@ __global__ void kFluidNeg(const int n, const double* a, double* b)
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     b[i] = -a[i];
+}
+
+//- basicFluidSolver::correctCoNum(rho, phi): sumPhi =
+//  surfaceSum(|phi|)/rho in OpenFOAM's face order; acc[0] += sumPhi,
+//  acc[1] = max(sumPhi/V) (as the bits of a non-negative double, which
+//  order as unsigned integers)
+__global__ void kFluidCourant
+(
+    const DMesh m, const double* phi, const double* phiB, const double* rho, double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double s = 0, r = 0;
+    if (c < m.nC)
+    {
+        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+        {
+            const int e = m.cfFace[q];
+            s += fabs(e >= 0 ? phi[e] : phi[~e]);
+        }
+        for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+        {
+            s += fabs(phiB[m.cbFace[q]]);
+        }
+        s /= rho[c];
+        r = s/m.V[c];
+    }
+    __shared__ double smax[TPB];
+    smax[threadIdx.x] = r;
+    __syncthreads();
+    for (int w = TPB/2; w > 0; w >>= 1)
+    {
+        if (threadIdx.x < w) smax[threadIdx.x] = fmax(smax[threadIdx.x], smax[threadIdx.x + w]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        atomicMax
+        (
+            reinterpret_cast<unsigned long long*>(acc + 1),
+            static_cast<unsigned long long>(__double_as_longlong(smax[0]))
+        );
+    }
+    blockAdd2(s, 0.0, acc);
 }
 
 //- The compressible continuity errors' sums: acc[0] += V |rho - rhoThermo|,

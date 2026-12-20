@@ -532,7 +532,8 @@ typedef struct
                                      Cv and hsRef esRef; the energy equation
                                      takes the pressure work div(phi, p/rho) */
     int turbBounded;              /* div(phi,k), div(phi,epsilon) bounded */
-    int transient;                /* Euler time steps (gsFluidStep), PISO */
+    int transient;                /* time steps (gsFluidStep), PISO */
+    int backward;                 /* ddt backward (else Euler) */
     int nCorr;                    /* PIMPLE nCorrectors (transient) */
     double pTolFinal, pRelTolFinal;   /* p_rghFinal, for the last corrector */
     int pMaxIterFinal;
@@ -543,9 +544,15 @@ typedef struct
     double hInitial, hFinal;
     int hIters;
     double tEnergy;
-    double pInitial2, pFinal2;    /* transient: the second pressure corrector */
+    double pInitial2, pFinal2;    /* transient: the last pressure corrector
+                                     after the first */
     int pIters2;
+    /* transient: every pressure corrector (the first GS_FLUID_MAX_CORR) */
+    double pInitialC[8], pFinalC[8];
+    int pItersC[8];
 } gsFluidReport;
+
+#define GS_FLUID_MAX_CORR 8
 
 /* Cells (nCells), boundary faces (nBoundaryFaces), ghf on every face
    (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: 1 where T
@@ -562,11 +569,21 @@ GS_API int gsFluidInit
 /* One SIMPLE iteration: momentum, energy, buoyant pressure corrector */
 GS_API int gsFluidIterate(gsSolver s, gsReport* report, gsFluidReport* fluid);
 
-/* One Euler time step of length dt (gsFluidControls.transient): the
+/* One time step of length dt (gsFluidControls.transient): the
    density, momentum, energy, nCorr buoyant pressure correctors (each with
    ddtCorr and fvc::ddt(rho), then the density), turbulence, rho =
-   thermo.rho(); the fields at the start are the old time's. */
-GS_API int gsFluidStep(gsSolver s, double dt, gsReport* report, gsFluidReport* fluid);
+   thermo.rho(); the fields at the start are the old time's. dt0 is
+   Time::deltaT0Value() (backward; unused by Euler). A run's first step takes
+   OpenFOAM's first-step form of backward: Euler where a field's ddt is taken
+   for the first time, and backward's coefficients with the level before the
+   old one equal to the old one wherever the same field's ddt is taken again
+   (fvc::ddt(rho) in the pressure equation, ddtCorr, the density after it). */
+GS_API int gsFluidStep(gsSolver s, double dt, double dt0, gsReport* report, gsFluidReport* fluid);
+
+/* The compressible Courant number's parts from the current phi and rho
+   (basicFluidSolver::correctCoNum(rho, phi)), sumPhi being
+   surfaceSum(|phi|)/rho: out[0] = max(sumPhi/V), out[1] = sum(sumPhi). */
+GS_API int gsFluidCourant(gsSolver s, double* out);
 
 /* phi: nInternalFaces + nBoundaryFaces (mass flux) */
 GS_API int gsFluidGetFields
