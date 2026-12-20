@@ -32,40 +32,14 @@ void gsSpeciesOldTime(gsSolverImpl& s, gsf::State& f, const bool bdf)
     }
 }
 
-//- The mass-fraction equations: assembly per specie, Jacobi sweeps of all of
-//  them to OpenFOAM's normalised criterion (each specie stops at its own
-//  sweep, as the three components of U do), the boundary values, normaliseY
-void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
+//- Jacobi sweeps of all the solved species to OpenFOAM's normalised
+//  criterion, each specie stopping at its own sweep (as the three components
+//  of U do); the matrices, right-hand sides and strides are the state's
+void gsSpeciesJacobi(gsSolverImpl& s, gss::State& sp)
 {
-    gss::State& sp = *f.sp;
     const DMesh& m = s.m;
-    const size_t nC = m.nC, nB = m.nB;
-    const int corrected = s.ctl.laplacianCorrected ? 1 : 0;
+    const size_t nC = m.nC;
     const int nS = sp.nS;
-    for (int k = 0; k < nS; k++)
-    {
-        const int i = sp.specie[k];
-        const double* y = sp.Y + i*nC;
-        const int limited = sp.limiter[i] == GS_SPECIES_VANLEER ? 1 : 0;
-        if (corrected || limited)
-        {
-            kSpGrad<<<blocks(m.nC), TPB>>>(m, y, sp.Yb + i*nB, sp.gY);
-        }
-        // DEff = kappa/Cp of the last thermo.correct(): f.ahe
-        kSpFaces<<<blocks(m.nF), TPB>>>
-        (
-            m, corrected, limited, sp.dC, s.phi, f.ahe, sp.gY, y,
-            f.hLower, f.hUpper, f.hE
-        );
-        kSpCells<<<blocks(m.nC), TPB>>>
-        (
-            m, f.rDeltaT, f.dcA, s.phiB, f.hLower, f.hUpper, f.hE,
-            f.rho, f.rho0, f.rho00, sp.Y0 + i*nC, sp.Y00 ? sp.Y00 + i*nC : nullptr,
-            sp.offC + k*sp.offStride, sp.diag + k*sp.dStride, sp.rowSum + k*sp.dStride,
-            sp.B + k*nC
-        );
-    }
-
     const int R = int(sp.ring.size());
     const int maxBatch = R - 1;
     GS_CUDA(cudaMemsetAsync(sp.acc, 0, sp.accHost.size()*sizeof(double)));
@@ -78,7 +52,7 @@ void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
     }
     const int w = 3*nS;
     const int maxSweep =
-        std::min(std::max(sp.c.YMaxIter, 0), int(sp.accHost.size()/w) - 3);
+        std::min(std::max(sp.YMaxIter, 0), int(sp.accHost.size()/w) - 3);
     std::vector<int> accepted(nS, -1);
     std::vector<double> r0(nS, 0.0), target(nS, 0.0);
     int predicted = 1, left = nS, launched = 0;
@@ -113,7 +87,7 @@ void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
                 if (j == 0)
                 {
                     r0[k] = rj;
-                    target[k] = std::max(sp.c.YTolerance, sp.c.YRelTol*r0[k]);
+                    target[k] = std::max(sp.YTolerance, sp.YRelTol*r0[k]);
                 }
                 if (rj <= target[k] || j == maxSweep)
                 {
@@ -130,6 +104,43 @@ void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
         }
         launched += nb;
     }
+}
+
+//- The mass-fraction equations: assembly per specie, Jacobi sweeps of all of
+//  them to OpenFOAM's normalised criterion (each specie stops at its own
+//  sweep, as the three components of U do), the boundary values, normaliseY
+void gsSpeciesSolve(gsSolverImpl& s, gsf::State& f)
+{
+    gss::State& sp = *f.sp;
+    const DMesh& m = s.m;
+    const size_t nC = m.nC, nB = m.nB;
+    const int corrected = s.ctl.laplacianCorrected ? 1 : 0;
+    const int nS = sp.nS;
+    for (int k = 0; k < nS; k++)
+    {
+        const int i = sp.specie[k];
+        const double* y = sp.Y + i*nC;
+        const int limited = sp.limiter[i] == GS_SPECIES_VANLEER ? 1 : 0;
+        if (corrected || limited)
+        {
+            kSpGrad<<<blocks(m.nC), TPB>>>(m, y, sp.Yb + i*nB, sp.gY);
+        }
+        // DEff = kappa/Cp of the last thermo.correct(): f.ahe
+        kSpFaces<<<blocks(m.nF), TPB>>>
+        (
+            m, corrected, limited, sp.dC, s.phi, f.ahe, sp.gY, y,
+            f.hLower, f.hUpper, f.hE
+        );
+        kSpCells<<<blocks(m.nC), TPB>>>
+        (
+            m, f.rDeltaT, f.dcA, s.phiB, f.hLower, f.hUpper, f.hE,
+            f.rho, f.rho0, f.rho00, sp.Y0 + i*nC, sp.Y00 ? sp.Y00 + i*nC : nullptr,
+            sp.offC + k*sp.offStride, sp.diag + k*sp.dStride, sp.rowSum + k*sp.dStride,
+            sp.B + k*nC
+        );
+    }
+
+    gsSpeciesJacobi(s, sp);
     // YiEqn.solve() ends with Yi.correctBoundaryConditions() (zeroGradient)
     for (int k = 0; k < nS; k++)
     {
@@ -180,6 +191,9 @@ int gsSpeciesInit
         gss::State* sp = new gss::State();
         f.sp = sp;
         sp->c = *c;
+        sp->YTolerance = c->YTolerance;
+        sp->YRelTol = c->YRelTol;
+        sp->YMaxIter = c->YMaxIter;
         sp->N = N;
         sp->def = c->defaultSpecie;
         sp->limiter.assign(c->limiter, c->limiter + N);

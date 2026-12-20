@@ -68,7 +68,7 @@ struct State
     gss::State* sp = nullptr;
     int upwindK = 0, upwindWork = 0;
     int rm[3] = {0, 0, 0};
-    ~State() { delete sp; }
+    ~State() { if (sp) delete sp->gas; delete sp; }
 };
 
 } // namespace gsf

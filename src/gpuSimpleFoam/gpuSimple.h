@@ -652,6 +652,89 @@ GS_API int gsSpeciesGetFields(gsSolver s, double* Y, double* Yb);
    specie's entries are left alone) */
 GS_API int gsSpeciesGetReport(gsSolver s, double* initial, double* final, int* iters);
 
+/* gpuSpeciesFoam, the ideal-gas path: hePsiThermo, multicomponentMixture,
+   sutherland, janaf, perfectGas, sensibleEnthalpy, no buoyancy (a case with
+   p, not p_rgh), Euler. gsCreate (p is the absolute pressure; U's
+   pressureInletOutletVelocity faces GS_VOF_PIOV), gsSetFields with the mass
+   flux, gsFluidInit (transient, not backward, internalE 0; rho = p*psi; gh,
+   ghf and netForce are not read), then gsGasInit; gsGasStep takes the steps
+   and gsFluidGetFields returns p in its prgh arguments. */
+
+/* T, species and p boundary conditions per face */
+enum
+{
+    GS_GAS_T_ZERO_GRADIENT = 0,
+    GS_GAS_T_FIXED = 1,
+    GS_GAS_T_INLET_OUTLET = 2     /* inletValue in bTRef */
+};
+enum
+{
+    GS_GAS_Y_ZERO_GRADIENT = 0,
+    GS_GAS_Y_FIXED = 1,           /* the value in yRef */
+    GS_GAS_Y_INLET_OUTLET = 2     /* inletValue in yRef */
+};
+enum
+{
+    GS_GAS_P_ZERO_GRADIENT = 0,
+    GS_GAS_P_FIXED = 1,
+    GS_GAS_P_TOTAL = 2            /* totalPressure with rho (psi none), p0 in bPRef */
+};
+/* convection schemes */
+enum
+{
+    GS_GAS_UPWIND = 0,
+    GS_GAS_LIMITED_LINEAR = 1,    /* limitedLinear k (U: limitedLinearV k) */
+    GS_GAS_VANLEER = 2,
+    GS_GAS_LINEAR = 3,
+    GS_GAS_LINEAR_UPWIND = 4      /* U only: linearUpwind grad(U) */
+};
+
+typedef struct
+{
+    int nSpecies;
+    int defaultSpecie;
+    /* per specie (nSpecies each; the Cp coefficients 7 per specie, on a mass
+       basis: the file's values times RR/molWeight) */
+    const double* W;              /* molWeight */
+    const double* Tlow;
+    const double* Thigh;
+    const double* Tcommon;
+    const double* highCp;
+    const double* lowCp;
+    const double* As;
+    const double* Ts;
+    double RR, Tstd;              /* OpenFOAM's constants */
+    int schemeY;                  /* div(phi,Yi_h): upwind, limitedLinear or
+                                     vanLeer, one limiter for the species and h */
+    double kY;                    /* limitedLinear's coefficient */
+    int schemeK;                  /* div(phi,K): upwind, linear, limitedLinear, vanLeer */
+    double kK;
+    int boundedK;
+    int schemeU;                  /* div(phi,U): upwind, linear, linearUpwind,
+                                     limitedLinear (V) */
+    double kU;
+    int momentumPredictor;        /* 0: the matrix is assembled, not solved */
+    int dpdt;                     /* thermo dpdt (yes by default) */
+    double YTolerance, YRelTol;
+    int YMaxIter;
+} gsGasControls;
+
+/* Y, Yb as gsSpeciesInit; yType, yRef: nSpecies*nBoundaryFaces; bTType,
+   bTRef, bPType, bPRef: nBoundaryFaces; dC: C_neighbour - C_owner per
+   internal face */
+GS_API int gsGasInit
+(
+    gsSolver s, const gsGasControls* c, const double* Y, const double* Yb,
+    const int* yType, const double* yRef, const int* bTType, const double* bTRef,
+    const int* bPType, const double* bPRef, const double* dC
+);
+
+/* One time step (Euler) of multicomponentFluid without buoyancy: the
+   density, the momentum matrix (solved if momentumPredictor), the mass
+   fractions, the enthalpy with dpdt, the thermo, nCorr pressure correctors,
+   rho = p*psi */
+GS_API int gsGasStep(gsSolver s, double dt, gsReport* report, gsFluidReport* fluid);
+
 /* ---------------------------------------------------- gpuVoFFoam: VoF */
 
 /* alpha's boundary conditions */

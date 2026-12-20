@@ -405,6 +405,8 @@ __global__ void kSpNormalise(const int n, const int N, const int def, double* Y)
     Y[def*st + c] = yd > 0 ? yd : 0.0;
 }
 
+namespace gsg { struct State; }
+
 namespace gss
 {
 
@@ -431,6 +433,10 @@ struct State
     std::vector<int> prevIters;
     std::vector<double> rInit, rFinal;
     std::vector<int> iters;
+    //- the ideal-gas path (gsGasInit), NULL for the rhoConst mixture
+    gsg::State* gas = nullptr;
+    double YTolerance = 0, YRelTol = 0;
+    int YMaxIter = 0;
 };
 
 } // namespace gss
