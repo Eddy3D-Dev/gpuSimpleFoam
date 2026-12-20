@@ -5,7 +5,8 @@
   cases, laminar or RAS kEpsilon with wall functions, with heRhoThermo, pureMixture, constTransport, hConstThermo,
   the Boussinesq or perfectGas equation of state and sensibleEnthalpy (or,
   Boussinesq, eConst with sensibleInternalEnergy); steady, or transient with
-  Euler time steps and PISO correctors.  The case is read and
+  Euler or backward time steps, fixed or adjustable, and PISO correctors.
+  The case is read and
   set up by OpenFOAM's own `fluid` solver object (thermo, p, p_rgh, rho, phi,
   netForce, gh, ghf exactly as foamRun makes them), then every SIMPLE
   iteration (momentum, energy, buoyant pressure corrector) runs on the GPU in
@@ -145,15 +146,41 @@ int main(int argc, char *argv[])
         IOobject("fvSchemes", runTime.system(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
     );
     const string ddtScheme = entryText(schemes.subDict("ddtSchemes"), "default");
-    if (ddtScheme != "steadyState" && ddtScheme != "Euler")
+    if (ddtScheme != "steadyState" && ddtScheme != "Euler" && ddtScheme != "backward")
     {
-        refuse("ddtSchemes " + ddtScheme + " (steadyState or Euler)");
+        refuse("ddtSchemes " + ddtScheme + " (steadyState, Euler or backward)");
     }
-    const bool transient = ddtScheme == "Euler";
-    if (transient && runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false))
+    const bool backward = ddtScheme == "backward";
+    const bool transient = ddtScheme != "steadyState";
     {
-        refuse("adjustTimeStep yes (a fixed deltaT only, for now)");
+        const dictionary& d = schemes.subDict("ddtSchemes");
+        forAllConstIter(dictionary, d, iter)
+        {
+            if (iter().keyword() != "default")
+            {
+                refuse("ddtSchemes " + iter().keyword() + " (the default only)");
+            }
+        }
     }
+    if (backward && isFile(runTime.timePath()/"U_0"))
+    {
+        // foamRun would read the old-old levels it finds and take a full
+        // backward step at once; the GPU keeps none across a restart
+        refuse
+        (
+            "a backward restart from old time levels (U_0 in " + runTime.name()
+          + "); without the *_0 files foamRun and " + gsName + " both restart"
+            " with backward's first step"
+        );
+    }
+    // foamRun's setDeltaT/adjustDeltaT with basicFluidSolver::maxDeltaT
+    const bool adjustTimeStep =
+        transient && runTime.controlDict().lookupOrDefault<Switch>("adjustTimeStep", false);
+    const scalar maxCo = runTime.controlDict().lookupOrDefault<scalar>("maxCo", vGreat);
+    const scalar maxDeltaTUser =
+        runTime.controlDict().found("maxDeltaT")
+      ? runTime.controlDict().lookup<scalar>("maxDeltaT", runTime.userUnits())
+      : vGreat;
     // the energy variable: h (sensibleEnthalpy) or e (sensibleInternalEnergy)
     IOdictionary phys0
     (
@@ -179,6 +206,7 @@ int main(int argc, char *argv[])
         }
     }
     bool boundedU = false, boundedH = false, boundedK = false;
+    int convectionU = GS_UPWIND;
     {
         const dictionary& d = schemes.subDict("divSchemes");
         auto div = [&](const word& k, const string& scheme, bool& bounded)
@@ -188,7 +216,29 @@ int main(int argc, char *argv[])
             else if (s == scheme) bounded = false;
             else refuse("divSchemes " + k + " " + s + " (" + scheme + ", bounded or not)");
         };
-        div("div(phi,U)", "Gauss upwind", boundedU);
+        {
+            // upwind, or linearUpwind with the gradient scheme of grad(U)
+            // (Gauss linear, checked above)
+            const string s = entryText(d, "div(phi,U)");
+            const string lu = "Gauss linearUpwind grad(U)";
+            if (s == lu || s == "bounded " + lu)
+            {
+                convectionU = GS_LINEAR_UPWIND;
+                boundedU = s != lu;
+            }
+            else if (s == "Gauss upwind" || s == "bounded Gauss upwind")
+            {
+                boundedU = s != "Gauss upwind";
+            }
+            else
+            {
+                refuse
+                (
+                    "divSchemes div(phi,U) " + s
+                  + " (Gauss upwind or Gauss linearUpwind grad(U), bounded or not)"
+                );
+            }
+        }
         div("div(phi," + heName + ")", "Gauss upwind", boundedH);
         if (internalE)
         {
@@ -339,6 +389,7 @@ int main(int argc, char *argv[])
     const label nCorr = pimpleDict.lookupOrDefault<label>("nCorrectors", 1);
     if (!transient && nCorr != 1) refuse("nCorrectors > 1 in a steady run");
     if (nCorr < 1) refuse("nCorrectors < 1");
+    if (nCorr > GS_FLUID_MAX_CORR) refuse("nCorrectors > " + Foam::name(label(GS_FLUID_MAX_CORR)));
     if (pimpleDict.lookupOrDefault<Switch>("transonic", false)) refuse("transonic");
     if (pimpleDict.lookupOrDefault<Switch>("consistent", false)) refuse("consistent");
     if (!pimpleDict.lookupOrDefault<Switch>("momentumPredictor", true)) refuse("momentumPredictor no");
@@ -433,10 +484,13 @@ int main(int argc, char *argv[])
             refuse("patch " + fvp.name() + " of type " + ptype);
         }
         const word ut = U.boundaryField()[patchi].type();
-        if (ut != "noSlip" && ut != "fixedValue")
+        if (ut != "noSlip" && ut != "fixedValue" && ut != "slip")
         {
-            refuse("U " + ut + " on " + fvp.name() + " (noSlip or a constant fixedValue)");
+            refuse("U " + ut + " on " + fvp.name() + " (noSlip, slip or a constant fixedValue)");
         }
+        // slip: basicSymmetry's coefficients, as the core has them for
+        // symmetry, on a wall or a plain patch
+        const int uType = ut == "slip" ? GS_SYMMETRY : GS_FIXED_VALUE;
         const word pt = p_rgh.boundaryField()[patchi].type();
         if (pt != "fixedFluxPressure")
         {
@@ -527,7 +581,7 @@ int main(int argc, char *argv[])
         {
             const label b = b0 + i;
             bCell[b] = fvp.faceCells()[i];
-            bUType[b] = GS_FIXED_VALUE;
+            bUType[b] = uType;
             bPType[b] = GS_ZERO_GRADIENT;
             bTFixed[b] = tFixed;
             bMagSf[b] = fvp.magSf()[i];
@@ -609,7 +663,7 @@ int main(int argc, char *argv[])
     gsControls ctl;
     std::memset(&ctl, 0, sizeof(ctl));
     ctl.nu = 0;
-    ctl.convection = GS_UPWIND;
+    ctl.convection = convectionU;
     ctl.bounded = boundedU ? 1 : 0;
     ctl.laplacianCorrected = laplacianCorrected;
     ctl.nNonOrthCorr = pimpleDict.lookupOrDefault<label>("nNonOrthogonalCorrectors", 0);
@@ -725,7 +779,11 @@ int main(int argc, char *argv[])
     fc.turbulence = ras ? 1 : 0;
     fc.turbBounded = ras ? turbBounded : 1;
     fc.transient = transient ? 1 : 0;
+    fc.backward = backward ? 1 : 0;
     fc.nCorr = nCorr;
+    // transient enthalpy: pressureWork(-dpdt), unless the thermo has dpdt no
+    fc.dpdt =
+        transient && !internalE && phys0.lookupOrDefault<Switch>("dpdt", true) ? 1 : 0;
     {
         const dictionary& sp = mesh.solution().solverDict(sel("p_rgh"));
         fc.pTolFinal = sp.lookup<scalar>("tolerance");
@@ -751,10 +809,11 @@ int main(int argc, char *argv[])
     }
     Info<< ", Cp " << fc.Cp << ", mu " << fc.mu
         << (ras ? ", RAS kEpsilon" : ", laminar")
-        << (transient ? ", transient (Euler, nCorrectors " + Foam::name(nCorr) + ")" : string(", steady")).c_str()
+        << (transient ? ", transient (" + ddtScheme + ", nCorrectors " + Foam::name(nCorr) + ")" : string(", steady")).c_str()
         << ", relaxation U " << ctl.alphaU << " " << heName << " " << fc.alphaH
         << " p_rgh " << fc.alphaNetForce << ", pRefCell " << ctl.pRefCell
         << ", Laplacian " << (laplacianCorrected ? "corrected" : "uncorrected")
+        << ", div(phi,U) " << (convectionU == GS_LINEAR_UPWIND ? "linearUpwind" : "upwind")
         << nl << endl;
 
     // ------------------------------------------------------------- upload
@@ -904,9 +963,47 @@ int main(int argc, char *argv[])
         }
     };
 
+    // foamRun's setDeltaT: the solver's own maxDeltaT before the first step
+    if (runTime.timeIndex() == 0 && adjustTimeStep && solverPtr->transient())
+    {
+        const scalar deltaT = min(solverPtr->maxDeltaT(), runTime.functionObjects().maxDeltaT());
+        if (deltaT < rootVGreat)
+        {
+            runTime.setDeltaT(min(runTime.deltaTValue(), deltaT));
+        }
+    }
+    const scalar sumV = gSum(mesh.V().primitiveField());
+
     const auto tStart = std::chrono::steady_clock::now();
     while (runTime.run())
     {
+        if (transient)
+        {
+            // isothermalFluid::preSolve: basicFluidSolver::correctCoNum(rho, phi)
+            double co[2];
+            if (gsFluidCourant(gs, co))
+            {
+                FatalErrorInFunction << "GPU Courant number failed: " << gsLastError() << exit(FatalError);
+            }
+            const scalar dt = runTime.deltaTValue();
+            const scalar CoNum = 0.5*co[0]*dt;
+            Info<< "Courant Number mean: " << 0.5*(co[1]/sumV)*dt << " max: " << CoNum << endl;
+            if (adjustTimeStep)
+            {
+                // adjustDeltaT with basicFluidSolver::maxDeltaT (no fvModels)
+                scalar deltaT = min(vGreat, maxDeltaTUser);
+                if (maxCo < vGreat && CoNum > small)
+                {
+                    deltaT = min(deltaT, maxCo/CoNum*dt);
+                }
+                deltaT = min(deltaT, runTime.functionObjects().maxDeltaT());
+                if (deltaT < rootVGreat)
+                {
+                    runTime.setDeltaT(min(solver::deltaTFactor*dt, deltaT));
+                    Info<< "deltaT = " << runTime.deltaTValue() << endl;
+                }
+            }
+        }
         runTime++;
         Info<< "Time = " << runTime.userTimeName() << nl << endl;
         gsReport rep;
@@ -914,7 +1011,7 @@ int main(int argc, char *argv[])
         if
         (
             transient
-          ? gsFluidStep(gs, runTime.deltaTValue(), &rep, &frep)
+          ? gsFluidStep(gs, runTime.deltaTValue(), runTime.deltaT0Value(), &rep, &frep)
           : gsFluidIterate(gs, &rep, &frep)
         )
         {
@@ -930,19 +1027,21 @@ int main(int argc, char *argv[])
             << ", Final residual = " << frep.hFinal << ", No Iterations " << frep.hIters << nl
             << "GPU " << (ctl.pGpuAmg ? "gpuAMG" : "AmgX") << ":  Solving for p_rgh, Initial residual = "
             << rep.pInitial << ", Final residual = " << rep.pFinal << ", No Iterations " << rep.pIters << nl;
-        if (transient && nCorr > 1)
+        // the PISO correctors after the first, one line each as foamRun
+        for (label corr = 1; transient && corr < nCorr; corr++)
         {
             Info<< "GPU " << (ctl.pGpuAmg ? "gpuAMG" : "AmgX") << ":  Solving for p_rgh, Initial residual = "
-                << frep.pInitial2 << ", Final residual = " << frep.pFinal2 << ", No Iterations " << frep.pIters2 << nl;
+                << frep.pInitialC[corr] << ", Final residual = " << frep.pFinalC[corr]
+                << ", No Iterations " << frep.pItersC[corr] << nl;
         }
         Info
             << "time step continuity errors : sum local = " << rep.contLocal
             << ", global = " << rep.contGlobal << nl;
         if (ras)
         {
-            Info<< "GPU Jacobi:  Solving for epsilon, Initial residual = " << rep.epsInitial
+            Info<< (rep.epsSolver ? "GPU BiCGStab" : "GPU Jacobi") << ":  Solving for epsilon, Initial residual = " << rep.epsInitial
                 << ", Final residual = " << rep.epsFinal << ", No Iterations " << rep.epsIters << nl
-                << "GPU Jacobi:  Solving for k, Initial residual = " << rep.kInitial
+                << (rep.kSolver ? "GPU BiCGStab" : "GPU Jacobi") << ":  Solving for k, Initial residual = " << rep.kInitial
                 << ", Final residual = " << rep.kFinal << ", No Iterations " << rep.kIters << nl;
         }
         if (runTime.writeTime())
