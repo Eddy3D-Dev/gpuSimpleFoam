@@ -289,10 +289,15 @@ struct gsSolverImpl
         return rFinal <= target || l1 <= num0;
     }
 
-    //- Jacobi sweeps of tDiag/tRowSum/offC x = tB to OpenFOAM's criterion,
-    //  stopping on the device (JStop; accS holds the state slot, then the
-    //  residual slots); mode picks the sweep count the first batch is sized
-    //  from
+    //- Solve the assembled scalar system (kSFix) for x to max(tol, relTol
+    //  r0): Jacobi sweeps to OpenFOAM's criterion, stopping on the device
+    //  (JStop; accS holds the state slot, then the residual slots; mode
+    //  picks the sweep count the first batch is sized from). Where they
+    //  diverge (a matrix that is not diagonally dominant, such as unbounded
+    //  limitedLinear convection at a Courant number above 1, on which
+    //  foamRun's Gauss-Seidel still converges), JStop's guard stops them
+    //  with x untouched and BiCGStab solves from the same start, and for
+    //  that equation from then on.
     void sweepS
     (
         const int mode, double* x, const double tol, const double relTol,
@@ -302,35 +307,94 @@ struct gsSolverImpl
         double* acc = accS + 1;
         const int maxSweep =
             std::min(std::max(maxIter, 0), int((accSHost.size() - 1)/3) - 3);
-        const JStop js{tol, relTol, maxSweep, accS};
+        const JStop js{tol, relTol, maxSweep, accS, 2};
         const JRing jr{{xRing[0], xRing[1], xRing[2]}, nullptr};
-        jacobiSolve
-        (
-            jgraphs, jcap, {accS, x, xRing[0], xRing[1], xRing[2], offC, tDiag, tRowSum, tB},
-            tol, relTol, maxSweep, prevSIters[mode], accS, accSHost, 1, 3, jsum, jout,
-            [&](cudaStream_t cs)
+        const auto nonFinite = [&]
+        {
+            return std::string("the ") + sName(mode)
+              + " equation has a non-finite residual before its solve";
+        };
+        double num0 = 0, nf0 = 0;
+        if (!sKrylov[mode])
+        {
+            jacobiSolve
+            (
+                jgraphs, jcap, {accS, x, xRing[0], xRing[1], xRing[2], offC, tDiag, tRowSum, tB},
+                tol, relTol, maxSweep, prevSIters[mode], accS, accSHost, 1, 3, jsum, jout,
+                [&](cudaStream_t cs)
+                {
+                    GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double), cs));
+                    kGatherS<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, x, xRing[0], acc);
+                },
+                [&](cudaStream_t cs, const int i, const double* ctl)
+                {
+                    kJacobiRes1<<<blocks(m.nC), TPB, 0, cs>>>
+                    (
+                        m, offC, tDiag, tRowSum, xRing[(i + 2) % 3], xRing[i % 3],
+                        xRing[(i + 1) % 3], tB, acc, i, js, JRing{jr.r[0], jr.r[1], jr.r[2], ctl}
+                    );
+                },
+                [&](cudaStream_t cs, const double* sum, const int last)
+                {
+                    kJCopy<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, jr, 0, sum, last, x);
+                }
+            );
+            if (!jout.bailed)
             {
-                GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double), cs));
-                kGatherS<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, x, xRing[0], acc);
-            },
-            [&](cudaStream_t cs, const int i, const double* ctl)
-            {
-                kJacobiRes1<<<blocks(m.nC), TPB, 0, cs>>>
-                (
-                    m, offC, tDiag, tRowSum, xRing[(i + 2) % 3], xRing[i % 3],
-                    xRing[(i + 1) % 3], tB, acc, i, js, JRing{jr.r[0], jr.r[1], jr.r[2], ctl}
-                );
-            },
-            [&](cudaStream_t cs, const double* sum, const int last)
-            {
-                kJCopy<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, jr, 0, sum, last, x);
+                rInit = jout.r0[0];
+                rFinal = jout.rF[0];
+                iters = jout.j[0];
+                prevSIters[mode] = jout.j[0];
+                sUsed[mode] = false;
+                return;
             }
-        );
-        rInit = jout.r0[0];
-        rFinal = jout.rF[0];
-        iters = jout.j[0];
-        prevSIters[mode] = jout.j[0];
-        sUsed[mode] = false;
+            // stopped at sweep 0 with guard 2: only a non-finite residual
+            // (num > 1e3 num0 cannot hold there, and at maxSweep 0 the solve
+            // is accepted)
+            if (jout.stop[0] == 0) throw nonFinite();
+            num0 = jout.n0[0];
+            nf0 = jout.d0[0];
+        }
+        else
+        {
+            // BiCGStab from now on: sweep 0 only, for r0 and the "already
+            // converged" test
+            GS_CUDA(cudaMemsetAsync(accS, 0, accSHost.size()*sizeof(double)));
+            kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, xRing[0], acc);
+            kJacobiRes1<<<blocks(m.nC), TPB>>>
+            (
+                m, offC, tDiag, tRowSum, xRing[2], xRing[0], xRing[1], tB, acc, 0, js,
+                JRing{jr.r[0], jr.r[1], jr.r[2], nullptr}
+            );
+            double h[2];
+            GS_CUDA(cudaMemcpy(h, acc, 2*sizeof(double), cudaMemcpyDeviceToHost));
+            num0 = h[0];
+            nf0 = h[1];
+            if (!(std::isfinite(num0) && std::isfinite(nf0))) throw nonFinite();
+            const double r0 = num0/(nf0 + 1e-20);
+            if (r0 <= std::max(tol, relTol*r0) || maxSweep == 0)
+            {
+                rInit = rFinal = r0;
+                iters = 0;
+                prevSIters[mode] = 0;
+                sUsed[mode] = false;
+                return;
+            }
+        }
+        const double r0 = num0/(nf0 + 1e-20);
+        const double target = std::max(tol, relTol*r0);
+        rInit = r0;
+        sUsed[mode] = true;
+        sKrylov[mode] = true;
+        if (!krylovS(x, target, num0, nf0, maxSweep, rFinal, iters))
+        {
+            throw std::string("the ") + sName(mode)
+              + " equation's solve diverged: its matrix is not diagonally"
+                " dominant, and neither the Jacobi sweeps nor BiCGStab"
+                " converged on it (unbounded central convection at a large"
+                " Courant number does this; a bounded or upwind"
+                " div(phi," + sName(mode) + "), or a smaller time step, avoids it)";
+        }
     }
 
     const char* sName(const int mode) const
@@ -1618,7 +1682,7 @@ static void gsMomentumSolve(gsSolverImpl& s, gsReport* rep, const double tol, co
     double* acc = s.accU + 3;
     {
         const int maxSweep = std::max(ctl.UMaxIter, 0);
-        const JStop js{tol, relTol, maxSweep, s.accU};
+        const JStop js{tol, relTol, maxSweep, s.accU, 1};
         const JRing jr{{s.xRing[0], s.xRing[1], s.xRing[2]}, nullptr};
         double* r[3] = {s.xRing[0], s.xRing[1], s.xRing[2]};
         jacobiSolve
@@ -1646,6 +1710,14 @@ static void gsMomentumSolve(gsSolverImpl& s, gsReport* rep, const double tol, co
                 kJCopy<<<blocks(3*m.nC), TPB, 0, cs>>>(3*m.nC, jr, 0, sum, last, s.U);
             }
         );
+        if (s.jout.bailed)
+        {
+            throw std::string
+            (
+                "the momentum predictor's Jacobi sweeps diverged"
+                " (non-finite residual)"
+            );
+        }
         for (int k = 0; k < 3; k++)
         {
             rep->UInitial[k] = s.jout.r0[k];

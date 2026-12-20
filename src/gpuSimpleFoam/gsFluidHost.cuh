@@ -93,7 +93,7 @@ void gsFluidSolveH
     double* acc = f.accS + 1;
     const int maxSweep =
         std::min(std::max(f.c.hMaxIter, 0), int((f.accSHost.size() - 1)/3) - 3);
-    const JStop js{f.c.hTolerance, f.c.hRelTol, maxSweep, f.accS};
+    const JStop js{f.c.hTolerance, f.c.hRelTol, maxSweep, f.accS, 1};
     double* const* r = f.ring;
     const JRing jr{{r[0], r[1], r[2]}, nullptr};
     jacobiSolve
@@ -119,6 +119,11 @@ void gsFluidSolveH
             kJCopy<<<blocks(m.nC), TPB, 0, cs>>>(m.nC, jr, 0, sum, last, f.h);
         }
     );
+    if (s.jout.bailed)
+    {
+        throw std::string("the energy equation's Jacobi sweeps diverged")
+          + (f.c.internalE ? " (e" : " (h") + ", non-finite residual)";
+    }
     rInit = s.jout.r0[0];
     rFinal = s.jout.rF[0];
     iters = s.jout.j[0];
