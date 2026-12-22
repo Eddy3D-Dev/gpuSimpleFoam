@@ -15,8 +15,10 @@
   `foamRun -solver incompressibleFluid` for a steady case term by term (see
   README.md): Gauss linear (or cellLimited) gradients with
   OpenFOAM's boundary correction, bounded Gauss upwind / linear /
-  linearUpwind convection, the linear-viscous-stress correction
-  interpolate(nuEff) (Sf & interpolate(dev2(T(grad(U))))), Gauss linear
+  linearUpwind / linearUpwindV convection, the linear-viscous-stress correction
+  Sf & interpolate(nuEff * dev2(T(grad(U)))) (OpenFOAM 12's cell-product form;
+  OpenFOAM 13/14's separate face interpolations blow up realizableKE at sharp
+  building-ground corners, OpenFOAM-13#2), Gauss linear
   corrected (or uncorrected) Laplacians, fvMatrix::relax, H/A, Rhie-Chow by
   flux(HbyA), the pressure equation with OpenFOAM's reference cell, the
   explicit pressure relaxation, fixedValue / noSlip / zeroGradient / slip /
@@ -71,7 +73,8 @@ enum gsConvection
 {
     GS_UPWIND = 0,
     GS_LINEAR = 1,
-    GS_LINEAR_UPWIND = 2
+    GS_LINEAR_UPWIND = 2,
+    GS_LINEAR_UPWIND_V = 3
 };
 
 /* Mesh, as OpenFOAM sees it.  Vectors are interleaved xyz (3 per item). */

@@ -328,24 +328,48 @@ __global__ void kUFaces
     u.lower[f] = lower;
     u.upper[f] = lower + ph;
 
-    // grad(U) at the face: the Laplacian correction and the deviatoric
-    // stress correction interpolate(nuEff)*(Sf & interpolate(dev2(T(grad(U)))))
-    // (linearViscousStress::DivDevTau)
+    // grad(U) at the face for the Laplacian non-orthogonal correction
     double Gf[9];
     for (int k = 0; k < 9; k++) Gf[k] = wf*G[9*o+k] + (1.0 - wf)*G[9*n+k];
 
     double e[3] = {0, 0, 0};
-    if (ctl.convection == GS_LINEAR_UPWIND)
+    if (ctl.convection == GS_LINEAR_UPWIND || ctl.convection == GS_LINEAR_UPWIND_V)
     {
         const bool fromOwner = ph > 0;
         const int cu = fromOwner ? o : n;
         const double* d = fromOwner ? m.dO + 3*f : m.dN + 3*f;
+        double cj[3] = {0, 0, 0};
         for (int j = 0; j < 3; j++)
         {
-            double cj = 0;
-            for (int i = 0; i < 3; i++) cj += d[i]*G[9*cu+3*i+j];
-            e[j] -= ph*cj;
+            for (int i = 0; i < 3; i++) cj[j] += d[i]*G[9*cu+3*i+j];
         }
+        if (ctl.convection == GS_LINEAR_UPWIND_V)
+        {
+            // Exact OpenFOAM linearUpwindV directional limiter (linearUpwindV.C)
+            const double wMax = fromOwner ? (1.0 - wf) : wf;
+            const double sgn = fromOwner ? 1.0 : -1.0;
+            double maxCorr[3];
+            double sfCorrs = 0.0, maxCorrs = 0.0;
+            for (int j = 0; j < 3; j++)
+            {
+                maxCorr[j] = wMax*sgn*(U[3*n+j] - U[3*o+j]);
+                sfCorrs += cj[j]*cj[j];
+                maxCorrs += cj[j]*maxCorr[j];
+            }
+            if (sfCorrs > 0.0)
+            {
+                if (maxCorrs < 0.0)
+                {
+                    cj[0] = cj[1] = cj[2] = 0.0;
+                }
+                else if (sfCorrs > maxCorrs)
+                {
+                    const double lim = maxCorrs/(sfCorrs + 1.0e-300);
+                    cj[0] *= lim; cj[1] *= lim; cj[2] *= lim;
+                }
+            }
+        }
+        for (int j = 0; j < 3; j++) e[j] -= ph*cj[j];
     }
     if (ctl.laplacianCorrected)
     {
@@ -376,9 +400,15 @@ __global__ void kUFaces
         }
         for (int j = 0; j < 3; j++) e[j] += gm*cj[j];
     }
-    double sd[3];
-    sDotDev2T(m.Sf + 3*f, Gf, sd);
-    for (int j = 0; j < 3; j++) e[j] += nuf*sd[j];
+    // Cell-product deviatoric stress correction:
+    // fvc::dotInterpolate(Sf, -(rho*nuEff)*dev2(T(grad(U)))) (OpenFOAM 12).
+    // Interpolating nuEff and dev2(T(grad(U))) separately (OpenFOAM 13/14,
+    // OpenFOAM-13#2) pairs one cell's large nuEff with the neighbour's large
+    // velocity gradient and blows up realizableKE at facade-ground corners.
+    double Gnu[9], sd[3];
+    for (int k = 0; k < 9; k++) Gnu[k] = wf*nuO*G[9*o+k] + (1.0 - wf)*nuN*G[9*n+k];
+    sDotDev2T(m.Sf + 3*f, Gnu, sd);
+    for (int j = 0; j < 3; j++) e[j] += sd[j];
 
     u.e[3*f] = e[0]; u.e[3*f+1] = e[1]; u.e[3*f+2] = e[2];
 }

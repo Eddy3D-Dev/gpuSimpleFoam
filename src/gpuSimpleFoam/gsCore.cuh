@@ -44,7 +44,7 @@ std::string lastError_;
 // BiCGStab or CG needs 20-80 iterations and multicolour Gauss-Seidel costs
 // more per iteration (README.md).
 const char* const defaultPConfig =
-    "config_version=2, exception_handling=1, "
+    "config_version=2, exception_handling=1, determinism_flag=1, "
     "solver(main)=PCG, "
     "main:convergence=RELATIVE_INI_CORE, main:norm=L2, "
     "main:monitor_residual=1, main:print_solve_stats=0, "
