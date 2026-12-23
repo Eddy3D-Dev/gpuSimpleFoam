@@ -1744,6 +1744,18 @@ static void gsPressureSolve
         return std::chrono::duration<double>(b - a).count();
     };
     const auto ts = clock::now();
+    // a non-finite initial residual means the matrix or the right-hand side
+    // already holds a NaN or Inf (from U, k or epsilon); no linear solver
+    // can recover from that, so stop here with the cause rather than in
+    // the solver with a misleading one
+    if (!std::isfinite(r0))
+    {
+        throw std::string
+        (
+            "the pressure equation is non-finite before its solve"
+            " (U, k or epsilon diverged)"
+        );
+    }
     const double target = std::max(tol, relTol*r0);
     r = r0;
     its = 0;
