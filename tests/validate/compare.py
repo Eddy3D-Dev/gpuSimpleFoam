@@ -2,8 +2,8 @@
 """compare.py: compare the fields of two OpenFOAM case directories.
 
 For each field written in both cases at the time compared (by default the
-latest time both have), the internal field values are read from the ASCII
-files and the largest absolute difference is reported against the range of
+latest time both have), volume and surface (phi), the internal values are
+read from the ASCII files and the largest absolute difference is reported against the range of
 the first case's values (max - min over every cell and component):
 
     field  cells  max|diff|  range  max|diff|/range
@@ -81,7 +81,7 @@ def field_names(tdir):
         if not p.is_file() or p.suffix or p.name.endswith("_0"):
             continue
         head = p.read_text(errors="replace")[:1500]
-        if re.search(r"class\s+vol\w+Field", head):
+        if re.search(r"class\s+(vol|surface)\w+Field", head):
             out.append(p.name)
     return out
 
