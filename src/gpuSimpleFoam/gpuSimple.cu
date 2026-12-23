@@ -132,6 +132,11 @@ struct gsSolverImpl
     //- AmgX: one bit per pressure solve, the last ten, set where the lagged
     //  hierarchy failed a pass and had to be rebuilt
     unsigned lagFailHist = 0;
+    //- gsIterate: G (grad U) and gp (grad p) hold the gradients of the
+    //  current fields, as the next predictor would compute them; cleared by
+    //  every call that changes a field or a boundary value
+    bool gradUValid = false;
+    bool gradPValid = false;
     bool uploaded;
     //- the coupled p-U state (gsCoupledInit), NULL in SIMPLE mode
     struct gscState* coupled = nullptr;
@@ -1679,6 +1684,7 @@ int gsSetFields
     try
     {
         const DMesh& m = s->m;
+        s->gradUValid = s->gradPValid = false;
         GS_CUDA(cudaMemcpy(s->U, U, 3*size_t(m.nC)*sizeof(double), cudaMemcpyHostToDevice));
         GS_CUDA(cudaMemcpy(s->p, p, size_t(m.nC)*sizeof(double), cudaMemcpyHostToDevice));
         GS_CUDA(cudaMemcpy(s->phi, phi, size_t(m.nF)*sizeof(double), cudaMemcpyHostToDevice));
@@ -2032,10 +2038,18 @@ int gsIterate(gsSolver sp, gsReport* rep)
         }
 
         // ------------------------------------------------ momentum predictor
-        kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
-        if (ctl.gradULimit > 0)
+        // grad(U) and grad(p) as the last iteration left them (kEpsilon's
+        // production term and the momentum corrector computed them from the
+        // same U, p and boundary values, which nothing has touched since)
+        const bool gradUValid = s.gradUValid, gradPValid = s.gradPValid;
+        s.gradUValid = s.gradPValid = false;
+        if (!gradUValid)
         {
-            kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+            kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
+            if (ctl.gradULimit > 0)
+            {
+                kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+            }
         }
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
@@ -2044,7 +2058,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
         (
             m, ctl, s.phi, s.phiB, s.U, s.u, 0, nullptr, 1, 1, 0, nullptr, s.spU
         );
-        kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        if (!gradPValid)
+        {
+            kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        }
 
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
         if (std::getenv("GS_DEBUG"))
@@ -2190,6 +2207,13 @@ int gsIterate(gsSolver sp, gsReport* rep)
         }
         rep->tTurbulence = sec(t3, clock::now());
 
+        // the next iteration's predictor may take these as they are: grad(p)
+        // from the corrector above, grad(U) from kEpsilon's G (the same
+        // kernels on the final U, p and boundary values). Not with deferred
+        // turbulence (the adjoint pass runs in between), not kOmegaSST's.
+        s.gradPValid = !s.deferTurbulence;
+        s.gradUValid = ctl.turbulence && !s.deferTurbulence && !ctl.sst;
+
         rep->tMomentum = sec(t0, t1);
         rep->tPressure = sec(t1, t2);
         rep->tPSolve = tSolve;
@@ -2276,6 +2300,7 @@ static int gsSetBoundary(gsSolver sp, int n, const int* faces, const double* v, 
     try
     {
         gsSolverImpl& s = *sp;
+        s.gradUValid = s.gradPValid = false;
         if (n <= 0) return 0;
         if (n > s.m.nB)
         {
@@ -2309,6 +2334,7 @@ int gsSetPBoundary(gsSolver sp, int n, const int* faces, const double* p)
     try
     {
         gsSolverImpl& s = *sp;
+        s.gradUValid = s.gradPValid = false;
         if (n <= 0) return 0;
         if (n > s.m.nB)
         {
@@ -2337,6 +2363,7 @@ int gsSetTotalPressure(gsSolver sp, int n, const int* faces, const double* p0)
     try
     {
         gsSolverImpl& s = *sp;
+        s.gradUValid = s.gradPValid = false;
         if (n < 0 || n > s.m.nB)
         {
             throw std::string("gsSetTotalPressure: more faces than boundary faces");
@@ -2456,6 +2483,7 @@ int gsCourant(gsSolver sp, double dt, double* maxCo, double* meanCo)
 int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
 {
     gsSolverImpl& s = *sp;
+    s.gradUValid = s.gradPValid = false;
     const DMesh& m = s.m;
     const gsControls& ctl = s.ctl;
     using clock = std::chrono::steady_clock;
