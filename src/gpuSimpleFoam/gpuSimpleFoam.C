@@ -54,6 +54,7 @@ Description
 #include "OStringStream.H"
 #include "Switch.H"
 #include "mixedFvPatchFields.H"
+#include "directionMixedFvPatchFields.H"
 #include "coordinateSystem.H"
 #include "viscosityModel.H"
 #include "timeControlFunctionObject.H"
@@ -1909,6 +1910,9 @@ void solveRegion
     std::vector<int> bCell(nB), bUType(nB), bPType(nB), bUSlip(nB, 0);
     // patches whose fixed value changes with time (gpuPimpleFoam)
     DynamicList<label> uVarying, pVarying;
+    // p's totalPressure faces (boundary-face index) and their p0
+    std::vector<int> ptFaces;
+    std::vector<double> ptP0;
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
     std::vector<double> bURef(3*nB), bD(3*nB);
     const atmosphericBoundaryLayer* abl = nullptr;
@@ -1965,7 +1969,67 @@ void solveRegion
             refuse("the patch type " + fvp.type() + " (" + fvp.name() + ")");
         }
         const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true, fvp.name());
-        const int pType = bcCode(p.boundaryField()[patchi].type(), "p", false, fvp.name());
+        // totalPressure: a fixed value to every kernel, set on the GPU when
+        // the pressure equation is built (gsSetTotalPressure)
+        const bool pTotal = p.boundaryField()[patchi].type() == "totalPressure";
+        const int pType =
+            pTotal
+          ? int(GS_FIXED_VALUE)
+          : bcCode(p.boundaryField()[patchi].type(), "p", false, fvp.name());
+        if (pTotal)
+        {
+            if (coupledMode)
+            {
+                refuse("totalPressure on p (patch " + fvp.name() + ") with the COUPLED p-U solve");
+            }
+            const dictionary pd(patchFieldDict(p.boundaryField()[patchi]));
+            if
+            (
+                pd.lookupOrDefault<word>("U", "U") != "U"
+             || pd.lookupOrDefault<word>("phi", "phi") != "phi"
+            )
+            {
+                refuse("totalPressure on " + fvp.name() + " with U or phi other than U and phi");
+            }
+            if
+            (
+                U.boundaryField()[patchi].type() == "pressureInletOutletVelocity"
+             && gMax
+                (
+                    mag
+                    (
+                        refCast<const directionMixedFvPatchVectorField>
+                        (
+                            U.boundaryField()[patchi]
+                        ).refValue()
+                    )
+                ) != 0
+            )
+            {
+                refuse("pressureInletOutletVelocity with a tangentialVelocity (patch " + fvp.name() + ")");
+            }
+            if
+            (
+                pd.lookupOrDefault<word>("rho", "rho") != "rho"
+             || pd.lookupOrDefault<word>("psi", "none") != "none"
+             || pd.lookupOrDefault<scalar>("gamma", 1) != 1
+            )
+            {
+                notice
+                (
+                    "ignored",
+                    "totalPressure at " + fvp.name()
+                  + ": rho, psi and gamma (p is kinematic; p_b = p0 - 0.5 neg(phi) |U|^2)"
+                );
+            }
+            const scalarField p0("p0", p.dimensions(), pd, fvp.size());
+            const label b0 = fvp.start() - nF;
+            forAll(fvp, i)
+            {
+                ptFaces.push_back(int(b0 + i));
+                ptP0.push_back(p0[i]);
+            }
+        }
         // One log line per patch with the conditions as the case names them,
         // so a run shows which inlet, wall-function and roughness conditions
         // it took on.
@@ -2332,6 +2396,14 @@ void solveRegion
 
     pack();
     if (gsSetFields(gs, hU.data(), hp.data(), hphi.data(), Ub.data(), pb.data()))
+    {
+        FatalErrorInFunction << gsLastError() << exit(FatalError);
+    }
+    if
+    (
+        !ptFaces.empty()
+     && gsSetTotalPressure(gs, int(ptFaces.size()), ptFaces.data(), ptP0.data())
+    )
     {
         FatalErrorInFunction << gsLastError() << exit(FatalError);
     }

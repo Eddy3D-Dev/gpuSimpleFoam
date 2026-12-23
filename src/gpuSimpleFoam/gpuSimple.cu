@@ -158,6 +158,13 @@ struct gsSolverImpl
     int* pStageFaces = nullptr;
     double* pStageVals = nullptr;
     int pPending = 0;
+    //- p's totalPressure faces (gsSetTotalPressure): their boundary-face
+    //  indices, p0, and the value at the start of the iteration (for its
+    //  relaxation)
+    int nPTot = 0;
+    int* pTotFaces = nullptr;
+    double* pTotP0 = nullptr;
+    double* pTotPrev = nullptr;
 
     std::vector<void*> allocs;
 
@@ -1516,6 +1523,12 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
         s->G = s->track(dalloc<double>(9*nC));
         s->Gb = s->track(dalloc<double>(9*nB));
         s->gp = s->track(dalloc<double>(3*nC));
+        // totalPressure faces (gsSetTotalPressure), allocated whether used
+        // or not: the device layout, and so the order of the reductions'
+        // atomic sums, is then the same with and without them
+        s->pTotFaces = s->track(dalloc<int>(nB));
+        s->pTotP0 = s->track(dalloc<double>(nB));
+        s->pTotPrev = s->track(dalloc<double>(nB));
 
         s->u.upper = s->track(dalloc<double>(nF));
         s->u.lower = s->track(dalloc<double>(nF));
@@ -1943,6 +1956,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
 
         // p at the start of the iteration, for its relaxation
         GS_CUDA(cudaMemcpyAsync(s.pPrev, s.p, size_t(m.nC)*sizeof(double), cudaMemcpyDeviceToDevice));
+        if (s.nPTot > 0)
+        {
+            kTotalSave<<<blocks(s.nPTot), TPB>>>(s.nPTot, s.pTotFaces, s.pb, s.pTotPrev);
+        }
 
         // ------------------------------------------------ momentum predictor
         kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
@@ -2010,6 +2027,15 @@ int gsIterate(gsSolver sp, gsReport* rep)
             kConsistentBFaces<<<blocks(m.nB), TPB>>>(m, s.u.rAU, s.rAtU, s.p, s.pb, s.phiHbyAB);
             kConsistentHbyA<<<blocks(m.nC), TPB>>>(m.nC, s.u.rAU, s.rAtU, s.gp, s.HbyA);
         }
+        // totalPressure takes its value when the pressure equation is built
+        // (after the consistent flux, which uses p's boundary as it stood)
+        if (s.nPTot > 0)
+        {
+            kTotalPB<<<blocks(s.nPTot), TPB>>>
+            (
+                s.nPTot, s.pTotFaces, s.pTotP0, s.phiB, s.Ub, s.pic, s.pb, s.pbc
+            );
+        }
         kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 
         double tSolve = 0, tSetup = 0;
@@ -2064,6 +2090,13 @@ int gsIterate(gsSolver sp, gsReport* rep)
         if (ctl.alphaP > 0)
         {
             kRelaxP<<<blocks(m.nC), TPB>>>(m.nC, ctl.alphaP, s.pPrev, s.p);
+            if (s.nPTot > 0)
+            {
+                kTotalRelax<<<blocks(s.nPTot), TPB>>>
+                (
+                    s.nPTot, s.pTotFaces, ctl.alphaP, s.pTotPrev, s.pb
+                );
+            }
         }
         kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
@@ -2219,6 +2252,38 @@ int gsSetPBoundary(gsSolver sp, int n, const int* faces, const double* p)
         GS_CUDA(cudaMemcpy(s.pStageFaces, faces, size_t(n)*sizeof(int), cudaMemcpyHostToDevice));
         GS_CUDA(cudaMemcpy(s.pStageVals, p, size_t(n)*sizeof(double), cudaMemcpyHostToDevice));
         s.pPending = n;
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsSetTotalPressure(gsSolver sp, int n, const int* faces, const double* p0)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (n < 0 || n > s.m.nB)
+        {
+            throw std::string("gsSetTotalPressure: more faces than boundary faces");
+        }
+        for (int i = 0; i < n; i++)
+        {
+            if (faces[i] < 0 || faces[i] >= s.m.nB)
+            {
+                throw std::string("gsSetTotalPressure: a face index out of range");
+            }
+        }
+        if (n > 0)
+        {
+            GS_CUDA(cudaMemcpy(s.pTotFaces, faces, size_t(n)*sizeof(int), cudaMemcpyHostToDevice));
+            GS_CUDA(cudaMemcpy(s.pTotP0, p0, size_t(n)*sizeof(double), cudaMemcpyHostToDevice));
+        }
+        s.nPTot = n;
         return 0;
     }
     catch (const std::string& e)
@@ -2440,6 +2505,14 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
             kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA, cC0, cC00, U00c, phi00c);
             kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
+            // totalPressure, from the previous corrector's flux and U
+            if (s.nPTot > 0)
+            {
+                kTotalPB<<<blocks(s.nPTot), TPB>>>
+                (
+                    s.nPTot, s.pTotFaces, s.pTotP0, s.phiB, s.Ub, s.pic, s.pb, s.pbc
+                );
+            }
             kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 
             for (int nonOrth = 0; nonOrth <= ctl.nNonOrthCorr; nonOrth++)

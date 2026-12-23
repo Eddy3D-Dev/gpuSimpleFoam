@@ -293,6 +293,17 @@ GS_API int gsSetOldFields(gsSolver s, const double* U0, const double* phi0);
 GS_API int gsSetUBoundary(gsSolver s, int n, const int* faces, const double* U);
 GS_API int gsSetPBoundary(gsSolver s, int n, const int* faces, const double* p);
 
+/* p's totalPressure faces (kinematic p): n faces, their indices among the
+   boundary faces (each GS_FIXED_VALUE in gsMesh.bPType), and p0 per face.
+   Their value is set where OpenFOAM's totalPressureFvPatchScalarField sets
+   it, when the pressure equation is built (each corrector in gsStep):
+       p_b = p0 - 0.5 neg(phi_b) |U_b|^2
+   with the flux of the previous corrector or iteration and U's boundary
+   value after the momentum predictor.  gsIterate relaxes it with p, as
+   p.relax() relaxes the patch value; gsStep does not relax p.  Call once
+   after gsSetFields; n 0 removes them. */
+GS_API int gsSetTotalPressure(gsSolver s, int n, const int* faces, const double* p0);
+
 /* The old time level (for writing U_0, phi_0); 1 if there is none yet. */
 GS_API int gsGetOldFields(gsSolver s, double* U0, double* phi0);
 

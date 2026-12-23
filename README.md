@@ -49,7 +49,7 @@ cases.
 | Field | Supported |
 | --- | --- |
 | `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity`; `flowRateInletVelocity` (its value, as a fixed value) and `pressureInletOutletVelocity` (as `inletOutlet` with zero inflow velocity, with a notice) |
-| `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`; in a `foamMultiRun` fluid, `p_rgh` in its place: fixed-value patches stay fixed, every other (`fixedFluxPressure`) becomes zero-gradient |
+| `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `totalPressure` (segregated SIMPLE and gpuPimpleFoam; `p0` uniform or non-uniform, `U` and `phi` named `U` and `phi`, not with a `pressureInletOutletVelocity` that has a `tangentialVelocity`; see [below](#totalpressure)); in a `foamMultiRun` fluid, `p_rgh` in its place: fixed-value patches stay fixed, every other (`fixedFluxPressure`) becomes zero-gradient |
 | `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `turbulentKineticEnergy` (its value from the start velocity), `kqRWallFunction`, `kLowReWallFunction` (kOmegaSST) |
 | `epsilon` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentEpsilon`, `turbulentEpsilon` (its value from the start velocity), `epsilonWallFunction` |
 | `omega` (kOmegaSST) | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `omegaWallFunction` (not `blended`; one `beta1` for all patches) |
@@ -75,6 +75,16 @@ against `foamRun` (U, p, phi relative to their range; raising `nu` by 1% moves t
 | `pitzDaily` (gpuPimpleFoam, `kEpsilon`, Euler, `maxCo 5`), 21 steps | 8.0e-5, 5.5e-6, 1.4e-5 | 9.4e-12, 1.0e-11, 6.0e-12 | 4.6e-11, 1.6e-11, 1.8e-11 |
 
 (k and epsilon agree to 4e-11 in the fixed columns.)
+
+### totalPressure
+
+`totalPressure` on `p` is OpenFOAM's incompressible form, `p_b = p0 - 0.5 neg(phi) |U_b|^2`:
+the patch value is `p0` where the flux leaves the domain and `p0` less the dynamic head of the
+patch velocity where it enters. As in `foamRun` the value is set when the pressure equation is
+built, from the previous iteration's (or corrector's) flux and U's patch value after the
+momentum predictor, and SIMPLE's `p` relaxation relaxes it with the cells. `rho`, `psi` and
+`gamma` do not enter (p is kinematic); a non-default entry is reported as ignored. It is not
+available in the coupled p-U mode.
 
 ### Where a run differs from `foamRun`
 

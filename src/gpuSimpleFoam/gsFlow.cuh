@@ -1147,6 +1147,47 @@ __global__ void kBFlux
     phiB[b] = phiHbyAB[b] - (pic[b]*p[m.bCell[b]] - pbc[b]);
 }
 
+//- p's totalPressure faces (kinematic p), OpenFOAM's
+//  totalPressureFvPatchScalarField::updateCoeffs on building the pressure
+//  equation: p0 + K0mKp with K0mKp = -0.5 neg(phi) |U_b|^2 (neg strict);
+//  then the Laplacian's boundary coefficient of the new value, as kPBFaces
+//  sets it for a fixed value (pbc = -gb p_b, pic = -gb)
+__global__ void kTotalPB
+(
+    const int n, const int* faces, const double* p0, const double* phiB,
+    const double* Ub, const double* pic, double* pb, double* pbc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    const double* u = Ub + 3*b;
+    const double ng = phiB[b] < 0 ? 1.0 : 0.0;
+    const double mU = u[0]*u[0] + u[1]*u[1] + u[2]*u[2];
+    const double v = p0[i] + (-0.5*ng)*mU;
+    pb[b] = v;
+    pbc[b] = pic[b]*v;
+}
+
+//- The totalPressure values at the start of the iteration (prevIter)
+__global__ void kTotalSave(const int n, const int* faces, const double* pb, double* prev)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) prev[i] = pb[faces[i]];
+}
+
+//- p.relax() on the totalPressure faces: p_b = prev + alpha (p_b - prev)
+__global__ void kTotalRelax
+(
+    const int n, const int* faces, const double alpha, const double* prev, double* pb
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    pb[b] = prev[i] + alpha*(pb[b] - prev[i]);
+}
+
 //- p = pPrev + alpha (p - pPrev)
 __global__ void kRelaxP(const int n, const double alpha, const double* pPrev, double* p)
 {
