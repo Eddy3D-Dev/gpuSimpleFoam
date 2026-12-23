@@ -1711,9 +1711,12 @@ first case's values. `--exact` asks for equal values (write both with `writePrec
     python3 tests/validate/compare.py foamRunCase gpuCase --time 30 --tol 1e-9
 
 The GPU reductions (residuals, continuity) add with atomics, so their last bits depend on the
-order the blocks finish in. Fields are equal bit for bit from run to run of the same build, but a
-change that alters the kernels launched can move a residual by an ulp, and much later a solver's
-stopping decision; a bit-for-bit comparison across such a change holds until that point.
+order the blocks finish in, and two runs of the same build are not bit-for-bit repeatable: a
+residual that differs by an ulp can change a solver's stopping decision, and from there the
+fields drift apart. On a case that has not converged the drift grows: two 300-iteration runs of
+laminar `pitzDaily` differed by up to 4% of U's range. So compare builds over a few tens of
+iterations with tight linear tolerances, as in the table above, and not by the fields of a long
+unconverged run.
 
 ### Launch overhead on small meshes
 
