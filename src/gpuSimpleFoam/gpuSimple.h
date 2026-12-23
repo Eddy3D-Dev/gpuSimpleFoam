@@ -61,9 +61,12 @@ enum gsBc
                                   roughness Ks and constant Cs per face) */
     GS_KLOWRE = 8,          /* k: kLowReWallFunction (a fixed value set
                                from the wall cell's yPlus) */
-    GS_LOWRE_WALL_FUNCTION = 9 /* nut: nutLowReWallFunction (0 at the wall;
+    GS_LOWRE_WALL_FUNCTION = 9, /* nut: nutLowReWallFunction (0 at the wall;
                                   its constants still serve omega's wall
                                   function) */
+    GS_PIOV = 10            /* U: pressureInletOutletVelocity without a
+                               tangential velocity (directionMixed,
+                               valueFraction neg(phi) (I - n n), refValue 0) */
 };
 
 /* Convection scheme of div(phi,U) */
@@ -787,8 +790,9 @@ enum
     GS_VOF_FIXED_VALUE = 2     /* the value in bRef */
 };
 
-/* U's pressureInletOutletVelocity in gsMesh.bUType (gpuVoFFoam only) */
-#define GS_VOF_PIOV 10
+/* U's pressureInletOutletVelocity in gsMesh.bUType (GS_PIOV, the same
+   condition in gpuSimpleFoam, gpuPimpleFoam, gpuVoFFoam and gpuSpeciesFoam) */
+#define GS_VOF_PIOV GS_PIOV
 
 typedef struct
 {

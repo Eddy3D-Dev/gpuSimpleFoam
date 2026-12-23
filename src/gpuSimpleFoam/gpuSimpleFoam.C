@@ -470,16 +470,16 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
     {
         return GS_INLET_OUTLET;
     }
-    // foamMultiRun inlets and outlets: the velocity of a flow-rate inlet is a
-    // fixed value (rho is constant), and a pressure inlet-outlet takes the
-    // inletOutlet form, zero velocity on inflow (see the notice it prints)
+    // the velocity of a flow-rate inlet (foamMultiRun) is a fixed value (rho
+    // is constant); a pressure inlet-outlet is OpenFOAM's directionMixed
+    // form (the normal part of the cell's velocity on inflow)
     if (vector && type == "flowRateInletVelocity")
     {
         return GS_FIXED_VALUE;
     }
     if (vector && type == "pressureInletOutletVelocity")
     {
-        return GS_INLET_OUTLET;
+        return GS_PIOV;
     }
     refuse(string("the boundary condition ") + type + " on " + field + " at patch " + patch);
     return -1;
@@ -1993,23 +1993,6 @@ void solveRegion
             }
             if
             (
-                U.boundaryField()[patchi].type() == "pressureInletOutletVelocity"
-             && gMax
-                (
-                    mag
-                    (
-                        refCast<const directionMixedFvPatchVectorField>
-                        (
-                            U.boundaryField()[patchi]
-                        ).refValue()
-                    )
-                ) != 0
-            )
-            {
-                refuse("pressureInletOutletVelocity with a tangentialVelocity (patch " + fvp.name() + ")");
-            }
-            if
-            (
                 pd.lookupOrDefault<word>("rho", "rho") != "rho"
              || pd.lookupOrDefault<word>("psi", "none") != "none"
              || pd.lookupOrDefault<scalar>("gamma", 1) != 1
@@ -2043,18 +2026,27 @@ void solveRegion
             Info<< bcLine.c_str() << endl;
         }
         vectorField URef(U.boundaryField()[patchi]);
-        if (U.boundaryField()[patchi].type() == "pressureInletOutletVelocity")
+        if (uType == GS_PIOV)
         {
-            // zero velocity on inflow; OpenFOAM's condition keeps the normal
-            // component of an inflow (directionMixed), so this differs only
-            // where the patch has backflow
-            URef = Zero;
-            notice
+            // directionMixed with refValue zero: a tangentialVelocity would
+            // give a non-zero refValue (and a term in totalPressure)
+            if
             (
-                "approximated",
-                "U pressureInletOutletVelocity at " + fvp.name()
-              + ": inletOutlet with zero inflow velocity"
-            );
+                gMax
+                (
+                    mag
+                    (
+                        refCast<const directionMixedFvPatchVectorField>
+                        (
+                            U.boundaryField()[patchi]
+                        ).refValue()
+                    )
+                ) != 0
+            )
+            {
+                refuse("pressureInletOutletVelocity with a tangentialVelocity (patch " + fvp.name() + ")");
+            }
+            URef = Zero;
         }
         else if (uType == GS_INLET_OUTLET)
         {

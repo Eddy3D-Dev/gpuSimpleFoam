@@ -1068,6 +1068,22 @@ __global__ void kCBound
             }
             break;
         }
+        case GS_PIOV:
+        {
+            // directionMixed: 1 - sqrt(|valueFraction_jj|) componentwise
+            const double* uc = U + 3*c;
+            double n[3], vf[6];
+            for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+            piovFraction(n, phiB[b], vf);
+            const double dg[3] = {sqrt(fabs(vf[0])), sqrt(fabs(vf[3])), sqrt(fabs(vf[5]))};
+            for (int j = 0; j < 3; j++)
+            {
+                const double vic = 1.0 - dg[j];
+                uic[3*b+j] = vic;
+                ubc[3*b+j] = ub[j] - vic*uc[j];
+            }
+            break;
+        }
         case GS_SYMMETRY:
         {
             // basicSymmetry: 1 - |n| componentwise (the continuity row and

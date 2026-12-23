@@ -247,27 +247,8 @@ __global__ void kVPShift
     prgh[i] = p[i] - rho[i]*gh[i];
 }
 
-//- U's boundary: pressureInletOutletVelocity (no tangential velocity) is
-//  directionMixed with valueFraction neg(phi) (I - n n), refValue 0
-__device__ inline void piovFraction(const double* n, const double ph, double* vf)
-{
-    const double ng = ph < 0 ? 1.0 : 0.0;
-    // symmTensor I - sqr(n), times neg(phi): xx xy xz yy yz zz
-    vf[0] = ng*(1.0 - n[0]*n[0]); vf[1] = ng*(0.0 - n[0]*n[1]); vf[2] = ng*(0.0 - n[0]*n[2]);
-    vf[3] = ng*(1.0 - n[1]*n[1]); vf[4] = ng*(0.0 - n[1]*n[2]); vf[5] = ng*(1.0 - n[2]*n[2]);
-}
-
-//- transform(I - vf, U): (I - vf) & U
-__device__ inline void piovValue(const double* vf, const double* u, double* out)
-{
-    const double t[9] =
-    {
-        1.0 - vf[0], 0.0 - vf[1], 0.0 - vf[2],
-        0.0 - vf[1], 1.0 - vf[3], 0.0 - vf[4],
-        0.0 - vf[2], 0.0 - vf[4], 1.0 - vf[5]
-    };
-    for (int i = 0; i < 3; i++) out[i] = t[3*i]*u[0] + t[3*i+1]*u[1] + t[3*i+2]*u[2];
-}
+//- (piovFraction and piovValue, pressureInletOutletVelocity's valueFraction
+//  and value, are in gsFlow.cuh)
 
 //- The momentum matrix's boundary coefficients (kUBFaces with
 //  pressureInletOutletVelocity, whose valueFraction follows the volumetric

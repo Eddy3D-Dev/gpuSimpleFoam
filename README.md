@@ -48,8 +48,8 @@ cases.
 
 | Field | Supported |
 | --- | --- |
-| `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity`; `flowRateInletVelocity` (its value, as a fixed value) and `pressureInletOutletVelocity` (as `inletOutlet` with zero inflow velocity, with a notice) |
-| `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `totalPressure` (segregated SIMPLE and gpuPimpleFoam; `p0` uniform or non-uniform, `U` and `phi` named `U` and `phi`, not with a `pressureInletOutletVelocity` that has a `tangentialVelocity`; see [below](#totalpressure)); in a `foamMultiRun` fluid, `p_rgh` in its place: fixed-value patches stay fixed, every other (`fixedFluxPressure`) becomes zero-gradient |
+| `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity`; `flowRateInletVelocity` (its value, as a fixed value); `pressureInletOutletVelocity` without a `tangentialVelocity` (OpenFOAM's `directionMixed` form: on inflow the normal part of the cell's velocity) |
+| `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `totalPressure` (segregated SIMPLE and gpuPimpleFoam; `p0` uniform or non-uniform, `U` and `phi` named `U` and `phi`; see [below](#totalpressure)); in a `foamMultiRun` fluid, `p_rgh` in its place: fixed-value patches stay fixed, every other (`fixedFluxPressure`) becomes zero-gradient |
 | `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `turbulentKineticEnergy` (its value from the start velocity), `kqRWallFunction`, `kLowReWallFunction` (kOmegaSST) |
 | `epsilon` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentEpsilon`, `turbulentEpsilon` (its value from the start velocity), `epsilonWallFunction` |
 | `omega` (kOmegaSST) | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `omegaWallFunction` (not `blended`; one `beta1` for all patches) |
