@@ -807,7 +807,8 @@ __global__ void kJacobiRes3
         xNew = jr.r[(i + 1) % 3];
     }
     int mode[3];
-    for (int k = 0; k < 3; k++) mode[k] = jStop(js, acc, 9, k, i);
+    double mean[3];
+    jStopBlock<3>(js, acc, 9, 0, 3, i, m.nC, mode, mean);
     if (mode[0] == 2 && mode[1] == 2 && mode[2] == 2) return;
     if (c == 0)
     {
@@ -839,7 +840,7 @@ __global__ void kJacobiRes3
             const double d = diag[3*c + k];
             const double rs = rowSum[3*c + k];
             const double bk = b[k*m.nC + c];
-            const double xRef = acc[9*i + 3*k + 2]/m.nC;
+            const double xRef = mean[k];
             const double Ax = d*x[3*c + k] + off[k];
             const double sA = rs*xRef;
             v[3*k] = fabs(bk - Ax);
