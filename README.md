@@ -1694,6 +1694,27 @@ otherwise idle machine (the GPU solvers' host side is sensitive to CPU load):
 
     python3 tests/bench/bench.py --cases damBreak,hotRoom --refine 1,4,8 --cores 8 --out bench.csv
 
+`windAroundBuildings` (gpuSimpleFoam, 185k cells, meshed by the tutorial's snappyHexMesh and not
+refined) adds gpuSimpleFoam's mean time per iteration in each phase to the CSV. `--repeat 3`
+times three GPU runs after a discarded warm-up and keeps the median; `--gpu-amg yes|no` picks
+the p solver:
+
+    python3 tests/bench/bench.py --cases windAroundBuildings --refine 1 --steps 400 --no-cpu --repeat 3 --gpu-amg yes
+
+### Comparing fields
+
+`tests/validate/compare.py` (Python standard library only) compares two case directories at a time
+both have written: per volume field, the largest absolute difference against the range of the
+first case's values. `--exact` asks for equal values (write both with `writePrecision 17`),
+`--tol` fails above a relative difference:
+
+    python3 tests/validate/compare.py foamRunCase gpuCase --time 30 --tol 1e-9
+
+The GPU reductions (residuals, continuity) add with atomics, so their last bits depend on the
+order the blocks finish in. Fields are equal bit for bit from run to run of the same build, but a
+change that alters the kernels launched can move a residual by an ulp, and much later a solver's
+stopping decision; a bit-for-bit comparison across such a change holds until that point.
+
 ### Launch overhead on small meshes
 
 Below a few tens of thousands of cells a time step's arithmetic takes less time than launching its
