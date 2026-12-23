@@ -231,6 +231,10 @@ typedef struct
     int kIters, epsIters;
     int kSolver, epsSolver;       /* 0 Jacobi, 1 BiCGStab (where Jacobi diverges) */
     double tTurbulence;
+    int pGpuAmg;                  /* p was solved with gpuAMG (1) or AmgX (0);
+                                     AmgX hands p to gpuAMG for the rest of
+                                     the run where it fails (a warning on
+                                     stderr says why) */
 } gsReport;
 
 /* The name of a k, epsilon or omega solve's solver for the log */

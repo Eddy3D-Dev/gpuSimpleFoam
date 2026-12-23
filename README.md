@@ -154,6 +154,20 @@ that factor times the iterations it took right after the last setup: no single
 fixed interval was best on both the 185k-cell and the 69k-cell Eddy3D cases,
 but staleness is measurable per solve.
 
+Where AmgX cannot solve the pressure equation, p moves to gpuAMG (below) for the rest
+of the run, with a warning in the log and the reason on stderr: when a pass with a fresh
+hierarchy fails to converge (or diverges) short of OpenFOAM's criterion, the solve restarts
+from the last good p with gpuAMG; and when the lagged hierarchy has failed a pass (100
+iterations, then a rebuild) in three of the last ten solves, gpuAMG takes over from the next
+solve. On `windAroundBuildings` (185k cells) with a `fixedValue` p outlet, U `inletOutlet`
+there (zero inflow velocity) and the default interval of 20, the lagged hierarchy failed
+more and more often from about iteration 200 (100 iterations each time, then a rebuild that
+solved in two or three); without the fallback the run diverged at iteration 292, the
+momentum predictor's sweeps going non-finite. With it, gpuAMG took over at iteration 225
+and the run completed its 400 iterations. `amgxSetupInterval 1` also ran all 400 on AmgX,
+three iterations per solve. `GS_DEBUG=1` in the environment prints each AmgX pass
+(iterations, status, OpenFOAM's residual before and after).
+
 ### gpuAMG: the built-in pressure solver (experimental)
 
 `gpuAMG yes;` in the `p` solver dictionary solves p with gpuSimpleFoam's own solver

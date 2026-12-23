@@ -125,6 +125,19 @@ void refuse(const string& what)
         << exit(FatalError);
 }
 
+//- AmgX failed on the pressure equation (gsReport.pGpuAmg turned on); the
+//  library has printed why on stderr
+void amgxFallbackWarning(const Time& runTime)
+{
+    WarningInFunction
+        << "AmgX failed on the pressure equation at time "
+        << runTime.userTimeName() << " (the reason is on stderr);" << nl
+        << "    p is solved with gpuAMG from here on. gpuAMG yes; in the p"
+        << " solver dictionary" << nl
+        << "    starts with it, or amgxSetupInterval 1; keeps AmgX with a"
+        << " fresh hierarchy every solve." << endl;
+}
+
 //- A start-up notice: the case asked for something gpuSimpleFoam does
 //  differently from foamRun.  [approximated]: related but not the same;
 //  [ignored]: read and not acted on; [unread]: never read at all.
@@ -3502,7 +3515,7 @@ void solveRegion
 
         Info<< "\nStarting time loop\n" << endl;
         const char* cmptT[3] = {"Ux", "Uy", "Uz"};
-        const word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
+        word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
         const auto tStartT = std::chrono::steady_clock::now();
         label steps = 0;
         runTime.functionObjects().start();
@@ -3531,6 +3544,12 @@ void solveRegion
             if (gsStep(gs, runTime.deltaTValue(), runTime.deltaT0Value(), &rep))
             {
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            if (rep.pGpuAmg && !ctl.pGpuAmg)
+            {
+                ctl.pGpuAmg = 1;
+                pName = "gpuAMG";
+                amgxFallbackWarning(runTime);
             }
             if (tcs.momentumPredictor)
             {
@@ -3620,7 +3639,7 @@ void solveRegion
     Info<< "\nStarting time loop\n" << endl;
     const char* cmpt[3] = {"Ux", "Uy", "Uz"};
     label iter = 0;
-    const word pSolverName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
+    word pSolverName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
     bool converged = false;
     const auto tStart = std::chrono::steady_clock::now();
 
@@ -3635,6 +3654,12 @@ void solveRegion
         if (gsIterate(gs, &rep))
         {
             FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+        if (rep.pGpuAmg && !ctl.pGpuAmg)
+        {
+            ctl.pGpuAmg = 1;
+            pSolverName = "gpuAMG";
+            amgxFallbackWarning(runTime);
         }
 
         // OpenFOAM's per-time-step store, which the `residuals` function

@@ -129,6 +129,9 @@ struct gsSolverImpl
     //  the last full setup
     int lastPassIters = 0;
     int refPassIters = 0;
+    //- AmgX: one bit per pressure solve, the last ten, set where the lagged
+    //  hierarchy failed a pass and had to be rebuilt
+    unsigned lagFailHist = 0;
     bool uploaded;
     //- the coupled p-U state (gsCoupledInit), NULL in SIMPLE mode
     struct gscState* coupled = nullptr;
@@ -1789,7 +1792,8 @@ static void gsPressureSolve
     r = r0;
     its = 0;
 
-    if (ctl.pGpuAmg)
+    // gpuAMG passes from p as it stands, at most maxIt iterations more
+    auto gpuAmg = [&](const clock::time_point ta, const int maxIt)
     {
         if (!s.amg)
         {
@@ -1801,14 +1805,14 @@ static void gsPressureSolve
         {
             s.amg->refresh();
         }
-        tSetup += sec(ts, clock::now());
+        tSetup += sec(ta, clock::now());
         // gsAmg stops on the L1 norm of b - A x; OpenFOAM's residual
         // divides it by a normFactor that moves with p, so each pass
         // re-checks with OpenFOAM's own and continues if needed
-        for (int pass = 0; pass < 5 && r > target && its < maxIter; pass++)
+        for (int pass = 0; pass < 5 && r > target && its < maxIt; pass++)
         {
             const gsamg::Result res =
-                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIter - its);
+                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its);
             its += res.iters;
             if (!res.finite)
             {
@@ -1817,6 +1821,28 @@ static void gsPressureSolve
             r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
             if (!res.converged) break;
         }
+    };
+
+    // AmgX could not solve this system: back to the last good p and solve
+    // it with gpuAMG, which then takes p for the rest of the run
+    auto fallBack = [&](const char* why, const size_t pBytes)
+    {
+        std::fprintf
+        (
+            stderr,
+            "\nWarning: AmgX %s; p is solved with gpuAMG from here on"
+            " (gpuAMG yes; in the p solver dictionary starts with it)\n\n",
+            why
+        );
+        s.ctl.pGpuAmg = 1;
+        GS_CUDA(cudaMemcpy(s.p, s.pSave, pBytes, cudaMemcpyDeviceToDevice));
+        r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
+        gpuAmg(clock::now(), its + maxIter);
+    };
+
+    if (ctl.pGpuAmg)
+    {
+        gpuAmg(ts, maxIter);
     }
     else
     {
@@ -1893,6 +1919,7 @@ static void gsPressureSolve
     // for a pass and fall on the next, so it only decides when to
     // stop.
     const bool debug = std::getenv("GS_DEBUG") != nullptr;
+    bool lagFailed = false;
     for (int pass = 0; pass < 20 && r > target && its < maxIter; pass++)
     {
         GS_AMGX(AMGX_vector_upload(s.vx, m.nC, 1, s.p));
@@ -1930,27 +1957,54 @@ static void gsPressureSolve
             s.sinceSetup = 0;
             fresh = true;
             rep->pSetups++;
+            lagFailed = true;
         }
-        else if (std::isfinite(rNew))
+        else if (std::isfinite(rNew) && rNew <= target)
         {
-            // the iteration cap with a fresh hierarchy: keep what it
-            // reached if it is better, and stop
-            if (rNew < r)
-            {
-                r = rNew;
-            }
-            else
-            {
-                GS_CUDA(cudaMemcpy(s.p, s.pSave, pBytes, cudaMemcpyDeviceToDevice));
-            }
+            // the iteration cap with a fresh hierarchy, but OpenFOAM's
+            // criterion is met: keep it
+            r = rNew;
             break;
         }
         else
         {
-            throw std::string("the pressure solve diverged (non-finite residual)");
+            // a fresh hierarchy that cannot reduce the residual (or
+            // diverges): AmgX cannot solve this system
+            fallBack
+            (
+                std::isfinite(rNew)
+              ? "did not converge on the pressure equation with a fresh hierarchy"
+              : "diverged on the pressure equation with a fresh hierarchy",
+                pBytes
+            );
+            break;
+        }
+    }
+    // A lagged hierarchy that fails pass after pass (each costing
+    // passMaxIter iterations and a rebuild) is the start of the stalling
+    // that, unchecked, ends with a pass that fails even when fresh and the
+    // run diverging: three such solves in the last ten move p to gpuAMG
+    s.lagFailHist = ((s.lagFailHist << 1) | (lagFailed ? 1u : 0u)) & 0x3FFu;
+    if (!s.ctl.pGpuAmg)
+    {
+        int n = 0;
+        for (unsigned h = s.lagFailHist; h; h &= h - 1) n++;
+        if (n >= 3)
+        {
+            std::fprintf
+            (
+                stderr,
+                "\nWarning: AmgX's lagged hierarchy failed in %d of the last 10"
+                " pressure solves (amgxSetupInterval %d); p is solved with gpuAMG"
+                " from here on (gpuAMG yes; in the p solver dictionary starts"
+                " with it)\n\n",
+                n, ctl.pSetupInterval
+            );
+            s.ctl.pGpuAmg = 1;
         }
     }
     } // AmgX
+    rep->pGpuAmg = s.ctl.pGpuAmg;
     tSolve += sec(ts, clock::now());
 }
 
