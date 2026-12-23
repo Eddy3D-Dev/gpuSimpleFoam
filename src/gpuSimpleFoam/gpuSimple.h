@@ -61,9 +61,12 @@ enum gsBc
                                   roughness Ks and constant Cs per face) */
     GS_KLOWRE = 8,          /* k: kLowReWallFunction (a fixed value set
                                from the wall cell's yPlus) */
-    GS_LOWRE_WALL_FUNCTION = 9 /* nut: nutLowReWallFunction (0 at the wall;
+    GS_LOWRE_WALL_FUNCTION = 9, /* nut: nutLowReWallFunction (0 at the wall;
                                   its constants still serve omega's wall
                                   function) */
+    GS_PIOV = 10            /* U: pressureInletOutletVelocity without a
+                               tangential velocity (directionMixed,
+                               valueFraction neg(phi) (I - n n), refValue 0) */
 };
 
 /* Convection scheme of div(phi,U) */
@@ -228,6 +231,10 @@ typedef struct
     int kIters, epsIters;
     int kSolver, epsSolver;       /* 0 Jacobi, 1 BiCGStab (where Jacobi diverges) */
     double tTurbulence;
+    int pGpuAmg;                  /* p was solved with gpuAMG (1) or AmgX (0);
+                                     AmgX hands p to gpuAMG for the rest of
+                                     the run where it fails (a warning on
+                                     stderr says why) */
 } gsReport;
 
 /* The name of a k, epsilon or omega solve's solver for the log */
@@ -292,6 +299,17 @@ GS_API int gsSetOldFields(gsSolver s, const double* U0, const double* phi0);
    predictor's grad(p) sees the previous step's values as foamRun's does. */
 GS_API int gsSetUBoundary(gsSolver s, int n, const int* faces, const double* U);
 GS_API int gsSetPBoundary(gsSolver s, int n, const int* faces, const double* p);
+
+/* p's totalPressure faces (kinematic p): n faces, their indices among the
+   boundary faces (each GS_FIXED_VALUE in gsMesh.bPType), and p0 per face.
+   Their value is set where OpenFOAM's totalPressureFvPatchScalarField sets
+   it, when the pressure equation is built (each corrector in gsStep):
+       p_b = p0 - 0.5 neg(phi_b) |U_b|^2
+   with the flux of the previous corrector or iteration and U's boundary
+   value after the momentum predictor.  gsIterate relaxes it with p, as
+   p.relax() relaxes the patch value; gsStep does not relax p.  Call once
+   after gsSetFields; n 0 removes them. */
+GS_API int gsSetTotalPressure(gsSolver s, int n, const int* faces, const double* p0);
 
 /* The old time level (for writing U_0, phi_0); 1 if there is none yet. */
 GS_API int gsGetOldFields(gsSolver s, double* U0, double* phi0);
@@ -776,8 +794,9 @@ enum
     GS_VOF_FIXED_VALUE = 2     /* the value in bRef */
 };
 
-/* U's pressureInletOutletVelocity in gsMesh.bUType (gpuVoFFoam only) */
-#define GS_VOF_PIOV 10
+/* U's pressureInletOutletVelocity in gsMesh.bUType (GS_PIOV, the same
+   condition in gpuSimpleFoam, gpuPimpleFoam, gpuVoFFoam and gpuSpeciesFoam) */
+#define GS_VOF_PIOV GS_PIOV
 
 typedef struct
 {

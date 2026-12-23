@@ -16,9 +16,33 @@ namespace
 
 // ---------------------------------------------------------------- kernels
 
+//- U's boundary: pressureInletOutletVelocity (no tangential velocity) is
+//  directionMixed with valueFraction neg(phi) (I - n n), refValue 0
+__device__ inline void piovFraction(const double* n, const double ph, double* vf)
+{
+    const double ng = ph < 0 ? 1.0 : 0.0;
+    // symmTensor I - sqr(n), times neg(phi): xx xy xz yy yz zz
+    vf[0] = ng*(1.0 - n[0]*n[0]); vf[1] = ng*(0.0 - n[0]*n[1]); vf[2] = ng*(0.0 - n[0]*n[2]);
+    vf[3] = ng*(1.0 - n[1]*n[1]); vf[4] = ng*(0.0 - n[1]*n[2]); vf[5] = ng*(1.0 - n[2]*n[2]);
+}
+
+//- transform(I - vf, U): (I - vf) & U
+__device__ inline void piovValue(const double* vf, const double* u, double* out)
+{
+    const double t[9] =
+    {
+        1.0 - vf[0], 0.0 - vf[1], 0.0 - vf[2],
+        0.0 - vf[1], 1.0 - vf[3], 0.0 - vf[4],
+        0.0 - vf[2], 0.0 - vf[4], 1.0 - vf[5]
+    };
+    for (int i = 0; i < 3; i++) out[i] = t[3*i]*u[0] + t[3*i+1]*u[1] + t[3*i+2]*u[2];
+}
+
 //- U.correctBoundaryConditions(): zero-gradient faces take the cell value,
-//  inletOutlet faces refValue where phi < 0 (else the cell value), symmetry
-//  faces the tangential part of the cell value.  initial: leave inletOutlet
+//  inletOutlet faces refValue where phi < 0 (else the cell value),
+//  pressureInletOutletVelocity faces the normal part of the cell value where
+//  phi < 0 (else the cell value), symmetry faces the tangential part of the
+//  cell value.  initial: leave inletOutlet and pressureInletOutletVelocity
 //  faces at the values read.
 __global__ void kEvalU
 (
@@ -28,7 +52,7 @@ __global__ void kEvalU
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
     const int t = m.bUType[b];
-    if (t == GS_FIXED_VALUE || (initial && t == GS_INLET_OUTLET)) return;
+    if (t == GS_FIXED_VALUE || (initial && (t == GS_INLET_OUTLET || t == GS_PIOV))) return;
     const int c = m.bCell[b];
     const double* Uc = U + 3*c;
     if (t == GS_ZERO_GRADIENT)
@@ -39,6 +63,14 @@ __global__ void kEvalU
     {
         const double vf = phiB[b] < 0 ? 1.0 : 0.0;
         for (int j = 0; j < 3; j++) Ub[3*b+j] = vf*m.bURef[3*b+j] + (1.0 - vf)*Uc[j];
+    }
+    else if (t == GS_PIOV)
+    {
+        double n[3], vf[6], val[3];
+        for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+        piovFraction(n, phiB[b], vf);
+        piovValue(vf, Uc, val);
+        for (int j = 0; j < 3; j++) Ub[3*b+j] = 0.0 + val[j];
     }
     else
     {
@@ -59,9 +91,19 @@ __device__ inline void limitFace
 )
 {
     // cellLimitedGrad::limitFaceCmpt with minmod: r = maxDelta/extrapolate
-    // where extrapolate > small (minDelta where < -small), limiter min(r, 1)
-    if (ext > 2.220446049250313e-16) lim = fmin(lim, fmin(mx/ext, 1.0));
-    else if (ext < -2.220446049250313e-16) lim = fmin(lim, fmin(mn/ext, 1.0));
+    // where extrapolate > small (minDelta where < -small), limiter min(r, 1).
+    // r >= 1 exactly when maxDelta >= extrapolate (minDelta <= extrapolate),
+    // and lim never exceeds 1, so the FP64 division (slow on cards with
+    // reduced double rate) is made only where it can lower lim; a NaN
+    // leaves lim alone either way, as fmin does
+    if (ext > 2.220446049250313e-16)
+    {
+        if (mx < ext) lim = fmin(lim, fmin(mx/ext, 1.0));
+    }
+    else if (ext < -2.220446049250313e-16)
+    {
+        if (mn > ext) lim = fmin(lim, fmin(mn/ext, 1.0));
+    }
 }
 
 __global__ void kLimitGradVec
@@ -418,6 +460,28 @@ __global__ void kUBFaces
             {
                 vic[j] = 1.0 - vf; vbc[j] = vf*ref[j];
                 gic[j] = -vf*dc; gbc[j] = vf*dc*ref[j];
+            }
+            break;
+        }
+        case GS_PIOV:
+        {
+            // directionMixed (transformFvPatchField): diag = sqrt(|vf_ii|);
+            // vic = 1 - diag, vbc = Ub - vic Uc, gic = -dc diag,
+            // gbc = snGrad() - gic Uc, snGrad() = ((I - vf) & Uc - Uc) dc
+            const int c = m.bCell[b];
+            const double* uc = U + 3*c;
+            double n[3], vf[6], val[3];
+            for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+            piovFraction(n, ph, vf);
+            piovValue(vf, uc, val);
+            const double dg[3] = {sqrt(fabs(vf[0])), sqrt(fabs(vf[3])), sqrt(fabs(vf[5]))};
+            for (int j = 0; j < 3; j++)
+            {
+                vic[j] = 1.0 - dg[j];
+                vbc[j] = ub[j] - vic[j]*uc[j];
+                gic[j] = -dc*dg[j];
+                const double sn = ((0.0 + val[j]) - uc[j])*dc;
+                gbc[j] = sn - gic[j]*uc[j];
             }
             break;
         }
@@ -1145,6 +1209,47 @@ __global__ void kBFlux
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
     phiB[b] = phiHbyAB[b] - (pic[b]*p[m.bCell[b]] - pbc[b]);
+}
+
+//- p's totalPressure faces (kinematic p), OpenFOAM's
+//  totalPressureFvPatchScalarField::updateCoeffs on building the pressure
+//  equation: p0 + K0mKp with K0mKp = -0.5 neg(phi) |U_b|^2 (neg strict);
+//  then the Laplacian's boundary coefficient of the new value, as kPBFaces
+//  sets it for a fixed value (pbc = -gb p_b, pic = -gb)
+__global__ void kTotalPB
+(
+    const int n, const int* faces, const double* p0, const double* phiB,
+    const double* Ub, const double* pic, double* pb, double* pbc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    const double* u = Ub + 3*b;
+    const double ng = phiB[b] < 0 ? 1.0 : 0.0;
+    const double mU = u[0]*u[0] + u[1]*u[1] + u[2]*u[2];
+    const double v = p0[i] + (-0.5*ng)*mU;
+    pb[b] = v;
+    pbc[b] = pic[b]*v;
+}
+
+//- The totalPressure values at the start of the iteration (prevIter)
+__global__ void kTotalSave(const int n, const int* faces, const double* pb, double* prev)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) prev[i] = pb[faces[i]];
+}
+
+//- p.relax() on the totalPressure faces: p_b = prev + alpha (p_b - prev)
+__global__ void kTotalRelax
+(
+    const int n, const int* faces, const double alpha, const double* prev, double* pb
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    pb[b] = prev[i] + alpha*(pb[b] - prev[i]);
 }
 
 //- p = pPrev + alpha (p - pPrev)

@@ -54,6 +54,7 @@ Description
 #include "OStringStream.H"
 #include "Switch.H"
 #include "mixedFvPatchFields.H"
+#include "directionMixedFvPatchFields.H"
 #include "coordinateSystem.H"
 #include "viscosityModel.H"
 #include "timeControlFunctionObject.H"
@@ -122,6 +123,19 @@ void refuse(const string& what)
         << "    " << gsMatrix << nl
         << "Use foamRun -solver incompressibleFluid for this case."
         << exit(FatalError);
+}
+
+//- AmgX failed on the pressure equation (gsReport.pGpuAmg turned on); the
+//  library has printed why on stderr
+void amgxFallbackWarning(const Time& runTime)
+{
+    WarningInFunction
+        << "AmgX failed on the pressure equation at time "
+        << runTime.userTimeName() << " (the reason is on stderr);" << nl
+        << "    p is solved with gpuAMG from here on. gpuAMG yes; in the p"
+        << " solver dictionary" << nl
+        << "    starts with it, or amgxSetupInterval 1; keeps AmgX with a"
+        << " fresh hierarchy every solve." << endl;
 }
 
 //- A start-up notice: the case asked for something gpuSimpleFoam does
@@ -469,16 +483,16 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
     {
         return GS_INLET_OUTLET;
     }
-    // foamMultiRun inlets and outlets: the velocity of a flow-rate inlet is a
-    // fixed value (rho is constant), and a pressure inlet-outlet takes the
-    // inletOutlet form, zero velocity on inflow (see the notice it prints)
+    // the velocity of a flow-rate inlet (foamMultiRun) is a fixed value (rho
+    // is constant); a pressure inlet-outlet is OpenFOAM's directionMixed
+    // form (the normal part of the cell's velocity on inflow)
     if (vector && type == "flowRateInletVelocity")
     {
         return GS_FIXED_VALUE;
     }
     if (vector && type == "pressureInletOutletVelocity")
     {
-        return GS_INLET_OUTLET;
+        return GS_PIOV;
     }
     refuse(string("the boundary condition ") + type + " on " + field + " at patch " + patch);
     return -1;
@@ -1909,6 +1923,9 @@ void solveRegion
     std::vector<int> bCell(nB), bUType(nB), bPType(nB), bUSlip(nB, 0);
     // patches whose fixed value changes with time (gpuPimpleFoam)
     DynamicList<label> uVarying, pVarying;
+    // p's totalPressure faces (boundary-face index) and their p0
+    std::vector<int> ptFaces;
+    std::vector<double> ptP0;
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
     std::vector<double> bURef(3*nB), bD(3*nB);
     const atmosphericBoundaryLayer* abl = nullptr;
@@ -1965,7 +1982,50 @@ void solveRegion
             refuse("the patch type " + fvp.type() + " (" + fvp.name() + ")");
         }
         const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true, fvp.name());
-        const int pType = bcCode(p.boundaryField()[patchi].type(), "p", false, fvp.name());
+        // totalPressure: a fixed value to every kernel, set on the GPU when
+        // the pressure equation is built (gsSetTotalPressure)
+        const bool pTotal = p.boundaryField()[patchi].type() == "totalPressure";
+        const int pType =
+            pTotal
+          ? int(GS_FIXED_VALUE)
+          : bcCode(p.boundaryField()[patchi].type(), "p", false, fvp.name());
+        if (pTotal)
+        {
+            if (coupledMode)
+            {
+                refuse("totalPressure on p (patch " + fvp.name() + ") with the COUPLED p-U solve");
+            }
+            const dictionary pd(patchFieldDict(p.boundaryField()[patchi]));
+            if
+            (
+                pd.lookupOrDefault<word>("U", "U") != "U"
+             || pd.lookupOrDefault<word>("phi", "phi") != "phi"
+            )
+            {
+                refuse("totalPressure on " + fvp.name() + " with U or phi other than U and phi");
+            }
+            if
+            (
+                pd.lookupOrDefault<word>("rho", "rho") != "rho"
+             || pd.lookupOrDefault<word>("psi", "none") != "none"
+             || pd.lookupOrDefault<scalar>("gamma", 1) != 1
+            )
+            {
+                notice
+                (
+                    "ignored",
+                    "totalPressure at " + fvp.name()
+                  + ": rho, psi and gamma (p is kinematic; p_b = p0 - 0.5 neg(phi) |U|^2)"
+                );
+            }
+            const scalarField p0("p0", p.dimensions(), pd, fvp.size());
+            const label b0 = fvp.start() - nF;
+            forAll(fvp, i)
+            {
+                ptFaces.push_back(int(b0 + i));
+                ptP0.push_back(p0[i]);
+            }
+        }
         // One log line per patch with the conditions as the case names them,
         // so a run shows which inlet, wall-function and roughness conditions
         // it took on.
@@ -1979,18 +2039,27 @@ void solveRegion
             Info<< bcLine.c_str() << endl;
         }
         vectorField URef(U.boundaryField()[patchi]);
-        if (U.boundaryField()[patchi].type() == "pressureInletOutletVelocity")
+        if (uType == GS_PIOV)
         {
-            // zero velocity on inflow; OpenFOAM's condition keeps the normal
-            // component of an inflow (directionMixed), so this differs only
-            // where the patch has backflow
-            URef = Zero;
-            notice
+            // directionMixed with refValue zero: a tangentialVelocity would
+            // give a non-zero refValue (and a term in totalPressure)
+            if
             (
-                "approximated",
-                "U pressureInletOutletVelocity at " + fvp.name()
-              + ": inletOutlet with zero inflow velocity"
-            );
+                gMax
+                (
+                    mag
+                    (
+                        refCast<const directionMixedFvPatchVectorField>
+                        (
+                            U.boundaryField()[patchi]
+                        ).refValue()
+                    )
+                ) != 0
+            )
+            {
+                refuse("pressureInletOutletVelocity with a tangentialVelocity (patch " + fvp.name() + ")");
+            }
+            URef = Zero;
         }
         else if (uType == GS_INLET_OUTLET)
         {
@@ -2332,6 +2401,14 @@ void solveRegion
 
     pack();
     if (gsSetFields(gs, hU.data(), hp.data(), hphi.data(), Ub.data(), pb.data()))
+    {
+        FatalErrorInFunction << gsLastError() << exit(FatalError);
+    }
+    if
+    (
+        !ptFaces.empty()
+     && gsSetTotalPressure(gs, int(ptFaces.size()), ptFaces.data(), ptP0.data())
+    )
     {
         FatalErrorInFunction << gsLastError() << exit(FatalError);
     }
@@ -3438,7 +3515,7 @@ void solveRegion
 
         Info<< "\nStarting time loop\n" << endl;
         const char* cmptT[3] = {"Ux", "Uy", "Uz"};
-        const word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
+        word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
         const auto tStartT = std::chrono::steady_clock::now();
         label steps = 0;
         runTime.functionObjects().start();
@@ -3467,6 +3544,12 @@ void solveRegion
             if (gsStep(gs, runTime.deltaTValue(), runTime.deltaT0Value(), &rep))
             {
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            if (rep.pGpuAmg && !ctl.pGpuAmg)
+            {
+                ctl.pGpuAmg = 1;
+                pName = "gpuAMG";
+                amgxFallbackWarning(runTime);
             }
             if (tcs.momentumPredictor)
             {
@@ -3556,7 +3639,7 @@ void solveRegion
     Info<< "\nStarting time loop\n" << endl;
     const char* cmpt[3] = {"Ux", "Uy", "Uz"};
     label iter = 0;
-    const word pSolverName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
+    word pSolverName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
     bool converged = false;
     const auto tStart = std::chrono::steady_clock::now();
 
@@ -3571,6 +3654,12 @@ void solveRegion
         if (gsIterate(gs, &rep))
         {
             FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+        if (rep.pGpuAmg && !ctl.pGpuAmg)
+        {
+            ctl.pGpuAmg = 1;
+            pSolverName = "gpuAMG";
+            amgxFallbackWarning(runTime);
         }
 
         // OpenFOAM's per-time-step store, which the `residuals` function
