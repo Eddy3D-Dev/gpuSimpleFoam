@@ -91,9 +91,19 @@ __device__ inline void limitFace
 )
 {
     // cellLimitedGrad::limitFaceCmpt with minmod: r = maxDelta/extrapolate
-    // where extrapolate > small (minDelta where < -small), limiter min(r, 1)
-    if (ext > 2.220446049250313e-16) lim = fmin(lim, fmin(mx/ext, 1.0));
-    else if (ext < -2.220446049250313e-16) lim = fmin(lim, fmin(mn/ext, 1.0));
+    // where extrapolate > small (minDelta where < -small), limiter min(r, 1).
+    // r >= 1 exactly when maxDelta >= extrapolate (minDelta <= extrapolate),
+    // and lim never exceeds 1, so the FP64 division (slow on cards with
+    // reduced double rate) is made only where it can lower lim; a NaN
+    // leaves lim alone either way, as fmin does
+    if (ext > 2.220446049250313e-16)
+    {
+        if (mx < ext) lim = fmin(lim, fmin(mx/ext, 1.0));
+    }
+    else if (ext < -2.220446049250313e-16)
+    {
+        if (mn > ext) lim = fmin(lim, fmin(mn/ext, 1.0));
+    }
 }
 
 __global__ void kLimitGradVec
