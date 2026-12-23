@@ -182,6 +182,36 @@ __device__ inline int jStop
     return (j == js.maxSweep || num > 1e3*num0) ? 3 : 0;
 }
 
+//- jStop of components k0 .. k0 + nk - 1 (nk <= P), and the mean of each
+//  one's input (sum(x)/nC, 0 where it is not swept), for every thread of a
+//  block: one thread works them out and shares them. They are the same for
+//  every cell, and their FP64 divisions, made per cell, cost as much as the
+//  sweep itself on cards with reduced double rate.
+template<int P>
+__device__ inline void jStopBlock
+(
+    const JStop& js, const double* acc, const int w, const int k0, const int nk,
+    const int i, const int nC, int* mode, double* mean
+)
+{
+    __shared__ int sMode[P];
+    __shared__ double sMean[P];
+    if (threadIdx.x == 0)
+    {
+        for (int k = 0; k < nk; k++)
+        {
+            sMode[k] = jStop(js, acc, w, k0 + k, i);
+            sMean[k] = sMode[k] == 0 ? acc[w*i + 3*(k0 + k) + 2]/nC : 0.0;
+        }
+    }
+    __syncthreads();
+    for (int k = 0; k < nk; k++)
+    {
+        mode[k] = sMode[k];
+        mean[k] = sMean[k];
+    }
+}
+
 //- The host's side of a JStop solve. dBase holds P state slots (one per
 //  component) and then the residual slots, w per sweep; host is its copy.
 //  launch(i) launches sweep i (input ring[i], output ring[i + 1], xPrev
