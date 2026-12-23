@@ -1452,9 +1452,10 @@ void solveRegion
         ctl.pResetup = sp.lookupOrDefault<Switch>("amgxResetup", false);
         ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
         ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
-        // gpuAMG by default for transient runs (far fewer kernel launches and
-        // host synchronisations per solve than AmgX's passes); AmgX for SIMPLE
-        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", transient);
+        // gpuAMG by default (far fewer kernel launches and host
+        // synchronisations per solve than AmgX's passes, and no lagged
+        // hierarchy to go stale); gpuAMG no; keeps AmgX
+        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", true);
         if (transient)
         {
             const dictionary& spf = mesh.solution().solverDict("pFinal");

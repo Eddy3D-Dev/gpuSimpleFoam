@@ -6,7 +6,7 @@ with the whole outer iteration on one NVIDIA GPU.
 - **On the GPU:**
   - momentum assembly, relaxation and solve;
   - H/A and the Rhie-Chow flux;
-  - the pressure equation, solved with [NVIDIA AmgX](https://github.com/NVIDIA/AMGX);
+  - the pressure equation, solved with gpuSimpleFoam's own aggregation AMG ([gpuAMG](#gpuamg-the-built-in-pressure-solver-experimental)), or with [NVIDIA AmgX](https://github.com/NVIDIA/AMGX) (`gpuAMG no;`);
   - the flux and velocity corrections;
   - the k and epsilon (or, for kOmegaSST, omega) equations, with wall functions;
   - the residuals.
@@ -69,12 +69,13 @@ against `foamRun` (U, p, phi relative to their range; raising `nu` by 1% moves t
 
 | Case | `slip`, with the reflection | `slip`, as OpenFOAM | `symmetry` patch |
 |---|---|---|---|
-| `pitzDailySteady`, laminar (`nu 1e-3`), SIMPLE, 30 iterations | 1.2e-3, 3.0e-4, 2.3e-4 | 8.8e-13, 3.9e-12, 5.9e-13 | 8.8e-13, 3.8e-12, 5.9e-13 |
-| the same with SIMPLEC, as shipped | | 1.1e-12, 2.4e-12, 6.8e-13 | |
-| `pitzDailySteady`, `kEpsilon` (k and epsilon `upwind`), 30 iterations | 1.3e-4, 1.1e-5, 2.1e-5 | 1.4e-11, 2.0e-11, 9.8e-12 | 5.4e-12, 1.1e-11, 3.8e-12 |
+| `pitzDailySteady`, laminar (`nu 1e-3`), SIMPLE, 30 iterations | 1.2e-3, 3.0e-4, 2.3e-4 | 1.4e-12, 2.7e-12, 9.7e-13 | 1.4e-12, 2.7e-12, 9.7e-13 |
+| the same with SIMPLEC, as shipped | | 2.9e-12, 2.8e-12, 1.9e-12 | |
+| `pitzDailySteady`, `kEpsilon` (k and epsilon `upwind`), 30 iterations | 1.3e-4, 1.1e-5, 2.1e-5 | 1.4e-12, 3.1e-12, 8.8e-13 | 1.7e-12, 3.6e-12, 1.2e-12 |
 | `pitzDaily` (gpuPimpleFoam, `kEpsilon`, Euler, `maxCo 5`), 21 steps | 8.0e-5, 5.5e-6, 1.4e-5 | 9.4e-12, 1.0e-11, 6.0e-12 | 4.6e-11, 1.6e-11, 1.8e-11 |
 
-(k and epsilon agree to 4e-11 in the fixed columns.)
+(k and epsilon agree to 4e-11 in the fixed columns. The steady rows of those columns are gpuAMG
+runs; with `gpuAMG no;` (AmgX) they agree with these to two digits.)
 
 ### totalPressure
 
@@ -98,9 +99,9 @@ Where gpuSimpleFoam does something other than what the case asks, it prints one 
 
 These are the lines it can print:
 
-- `[approximated]` **linear solvers**, on every run: p is solved with AmgX (PCG and classical AMG
-  with L1-Jacobi smoothing, or the case's `amgxConfig`), or with gpuAMG when the `p` dictionary
-  has `gpuAMG yes;` (the default for transient runs; `gpuAMG no;` keeps AmgX), and U, k and
+- `[approximated]` **linear solvers**, on every run: p is solved with gpuAMG (the default), or
+  with AmgX (PCG and classical AMG with L1-Jacobi smoothing, or the case's `amgxConfig`) when
+  the `p` dictionary has `gpuAMG no;`, and U, k and
   epsilon with Jacobi sweeps (k, epsilon and omega with BiCGStab where the sweeps diverge; the
   log then names `GPUBiCGStab`),
   whatever `solver`, `smoother` or `preconditioner` the case names. The case's `tolerance`,
@@ -146,7 +147,12 @@ gpuSimpleFoam
 It reads the usual `fvSchemes`, `fvSolution` (`SIMPLE`, `relaxationFactors`,
 `residualControl`), `momentumTransport`, `physicalProperties` and `fvModels`.
 
-The pressure solve keeps one AmgX hierarchy between iterations. In the `p`
+p is solved with gpuAMG ([below](#gpuamg-the-built-in-pressure-solver-experimental)) unless the
+`p` solver dictionary has `gpuAMG no;`. Up to this release steady runs used AmgX by default; on
+every steady case measured gpuAMG was faster (the table below), and on `windAroundBuildings`
+(185k cells, 400 iterations) AmgX's default setup interval let its hierarchy go stale.
+
+With `gpuAMG no;` the pressure solve keeps one AmgX hierarchy between iterations. In the `p`
 solver dictionary, `amgxSetupInterval` (default 20) rebuilds it every n solves
 and `amgxResetup` refreshes it in between. `amgxAdaptiveSetup yes` (with
 `amgxAdaptFactor`, default 3) rebuilds it early when a pass needs more than
@@ -170,10 +176,11 @@ three iterations per solve. `GS_DEBUG=1` in the environment prints each AmgX pas
 
 ### gpuAMG: the built-in pressure solver (experimental)
 
-`gpuAMG yes;` in the `p` solver dictionary solves p with gpuSimpleFoam's own solver
-(`src/gpuSimpleFoam/gsAmg.cuh`) instead of AmgX. The `amgx*` keywords are then not used.
-It is the default for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler` or `backward`, gpuSpeciesFoam, gpuVoFFoam):
-each AmgX solve there is a series of passes, and their kernel launches and host
+gpuAMG solves p with gpuSimpleFoam's own solver (`src/gpuSimpleFoam/gsAmg.cuh`) instead of
+AmgX; the `amgx*` keywords are then not used. It is the default for gpuSimpleFoam (steady) and
+for transient runs (gpuPimpleFoam, gpuFluidFoam with `Euler` or `backward`, gpuSpeciesFoam,
+gpuVoFFoam); `gpuAMG yes;` asks for it where it is not (steady gpuFluidFoam). In transient runs
+each AmgX solve is a series of passes, and their kernel launches and host
 synchronisations cost more than the arithmetic below a few hundred thousand cells. On the
 refined `hotRoomBoussinesq` (32,000 cells) gpuAMG took 0.020 s per step against AmgX's
 0.13 s; on `damBreakLaminar`, 0.0057 s against 0.014 s (2,268 cells) and 0.018 s against
@@ -1697,9 +1704,10 @@ otherwise idle machine (the GPU solvers' host side is sensitive to CPU load):
 `windAroundBuildings` (gpuSimpleFoam, 185k cells, meshed by the tutorial's snappyHexMesh and not
 refined) adds gpuSimpleFoam's mean time per iteration in each phase to the CSV. `--repeat 3`
 times three GPU runs after a discarded warm-up and keeps the median; `--gpu-amg yes|no` picks
-the p solver:
+the p solver (`default` leaves the case's choice: gpuAMG for gpuSimpleFoam since it became the
+steady default, so timings of gpuSimpleFoam cases taken before then are AmgX timings):
 
-    python3 tests/bench/bench.py --cases windAroundBuildings --refine 1 --steps 400 --no-cpu --repeat 3 --gpu-amg yes
+    python3 tests/bench/bench.py --cases windAroundBuildings --refine 1 --steps 400 --no-cpu --repeat 3 --gpu-amg no
 
 ### Comparing fields
 
