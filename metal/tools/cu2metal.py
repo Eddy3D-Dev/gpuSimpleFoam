@@ -410,6 +410,11 @@ class Translator:
                     self.err(file, t.line, f"'{s}' in device code ({func})")
                 if s.startswith("__") and s not in PRELUDE and s not in CUDA_WORDS:
                     self.err(file, t.line, f"unknown built-in '{s}' ({func}): add it to the prelude and to PRELUDE")
+                nx = step(toks, i)
+                if nx is not None and toks[nx].text == "::" and s not in self.types:
+                    # MSL output is flat: a namespace qualifier names nothing there
+                    i = nx + 1
+                    continue
                 if s == "double":
                     s = "gsReal"
                 elif s in ("long", "unsigned"):

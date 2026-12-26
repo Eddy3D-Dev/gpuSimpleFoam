@@ -17,4 +17,4 @@ LENGTHS = {
 }
 
 #: the structs the hand-written wrappers convert
-STRUCTS = ["gsMesh", "gsControls", "gsReport"]  # what gsAdapter.cpp converts
+STRUCTS = ["gsMesh", "gsControls", "gsReport", "gsCoupledControls", "gsCoupledReport"]  # what gsAdapter.cpp converts

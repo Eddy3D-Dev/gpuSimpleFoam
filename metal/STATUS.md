@@ -317,7 +317,53 @@ issue 34: RTX 4070, win.21, fixedValue outlet: 4.45 s, 8.82 ms/iter, mean p iter
           RTX 4000 Ada, win.22, totalPressure: 3.47 s
 ```
 
-The machine was not quiet: load average 5 to 6.5, Spotlight indexing at 140% of a core, and one run
-took 11.6 s. The numbers are LoopTime (clock); `ExecutionTime` is CPU time and reads 1.1 to 1.7 s
+Those eight runs were on a busy machine (load average 5 to 6.5, Spotlight indexing, one run took
+11.6 s). Rerun after the indexing ended, nothing else of this session running:
+
+```
+five runs, LoopTime for 400 iterations (s):  4.61 4.61 4.58 4.61 4.55   -> median 4.61
+steady (iterations 11-400): 10.85 to 11.00 ms/iter
+per iteration: pressure 5.7 ms, turbulence 2.7 ms, momentum 1.8 ms, correction 0.6 ms
+```
+
+(A first rerun, 7.6 to 8.6 s, shared the GPU with the coupled run below and is discarded.) The numbers are LoopTime (clock); `ExecutionTime` is CPU time and reads 1.1 to 1.7 s
 here because the work is on the GPU. The issue's `ExecTime` is not the same quantity. VRAM was not
 measured. Single precision on the Mac against double on the RTX cards.
+
+### Coupled p-U solver (COUPLED in fvSolution) on Metal
+
+- Translator: a namespace qualifier in shader code is dropped (MSL output is flat), which was all
+  `gsBlockAmg.cuh.msl` needed (`gsamg::blockAdd`). Translator tests: 30, OK.
+- Adapter: `gsCoupledInit`, `gsCoupledAssemble`, `gsCoupledSolve` pass through, with generated
+  converters for `gsCoupledControls` and `gsCoupledReport`.
+- Upstream repeats a failed gpuAMG block solve with AmgX. This build has none, so the adapter stops
+  with the iterations, the ratio reached and the relTol asked.
+
+`tutorials/windAroundBuildingsPorous` as shipped (`pseudoCo 50`, 1500 outer iterations), `build/wind/cgpu`:
+
+```
+runs to the end, every block solve by gpuAMG (34 to 37 iterations, final residual 1e-6)
+residuals at outer iteration 1500: Ux 4.7e-2, p 3.9e-2 -> "COUPLED did NOT converge within 1500"
+clock 348 s, 232 ms per outer iteration (the last minute shared the GPU with a benchmark run)
+```
+
+Upstream's README (Performance) says the same of this case: the building wakes never settle, every
+solver stops at Ux 2.5e-3 and p 3e-2, and coupled with `pseudoCo 50` does not reach that plateau in
+1500 iterations. So the earlier guess here that SIMPLE was why the wind case did not converge was
+wrong: no solver converges it. There is no CPU reference for the coupled algorithm on this machine
+(coupledSimpleFoam is not installed).
+
+pitzDailySteady with a `COUPLED` dictionary (`pseudoCo 10`), `build/cases/cpl`:
+
+- **Single-precision limit:** with the default `relTol 1e-6` the second block solve reaches
+  |r|/|r0| = 2.2e-6 in 35 iterations, counts as failed, and the run stops with the message above.
+  Nothing was loosened in the port. With `relTol 1e-5` set in the case, it runs.
+- With `relTol 1e-5`: residuals fall to Ux 2.9e-5, k 4.6e-5, p 3.5e-4 at outer iteration 300, then
+  rise again from about iteration 400 (p up to 4e-2), the instability diagnosed above for SIMPLE.
+  1000 outer iterations, 36 s.
+- Fields at outer iteration 300 against foamRun's converged SIMPLE result (rms difference / range):
+  p 4.7e-3, U 8.7e-4, k 3.7e-3, epsilon 4.4e-4, nut 4.0e-3. Not a tight check: the coupled run was
+  not converged in p.
+
+Not checked: a coupled case that converges fully, block AmgX options, the conjugate (`mappedWall`)
+and energy parts of coupled mode (`gsEnergy*` still return "not in the Metal build").

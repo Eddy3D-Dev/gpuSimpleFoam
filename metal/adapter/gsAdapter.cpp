@@ -67,6 +67,7 @@ struct gsSolverImpl
 {
     gsf_gsSolver s = nullptr;
     size_t nC = 0, nF = 0, nB = 0;
+    double coupledRelTol = 0;
 };
 
 
@@ -216,9 +217,60 @@ int gsGetOldTurbulence(gsSolver, double*, double*) { return notInMetalBuild("gsG
 int gsSetUBoundary(gsSolver, int, const int*, const double*) { return notInMetalBuild("gsSetUBoundary"); }
 int gsSetPBoundary(gsSolver, int, const int*, const double*) { return notInMetalBuild("gsSetPBoundary"); }
 int gsCourant(gsSolver, double, double*, double*) { return notInMetalBuild("gsCourant"); }
-int gsCoupledInit(gsSolver, const gsCoupledControls*) { return notInMetalBuild("gsCoupledInit"); }
-int gsCoupledAssemble(gsSolver, gsCoupledReport*) { return notInMetalBuild("gsCoupledAssemble"); }
-int gsCoupledSolve(gsSolver, gsCoupledReport*, gsReport*) { return notInMetalBuild("gsCoupledSolve"); }
+int gsCoupledInit(gsSolver s, const gsCoupledControls* ctrl)
+{
+    adapterError_.clear();
+    return guarded<int>(1, [&]
+    {
+        gsaArrays mem;
+        gsf_gsCoupledControls c;
+        toReal(*ctrl, c, mem);
+        s->coupledRelTol = ctrl->relTol;
+        return gsf_gsCoupledInit(s->s, &c);
+    });
+}
+
+int gsCoupledAssemble(gsSolver s, gsCoupledReport* report)
+{
+    adapterError_.clear();
+    return guarded<int>(1, [&]
+    {
+        gsf_gsCoupledReport r = {};
+        const int rc = gsf_gsCoupledAssemble(s->s, &r);
+        if (report) toDouble(r, *report);
+        return rc;
+    });
+}
+
+int gsCoupledSolve(gsSolver s, gsCoupledReport* report, gsReport* turbulence)
+{
+    adapterError_.clear();
+    return guarded<int>(1, [&]
+    {
+        // the report carries res0 from gsCoupledAssemble into the solve
+        gsaArrays mem;
+        gsf_gsCoupledReport r = {};
+        gsf_gsReport t = {};
+        if (report) toReal(*report, r, mem);
+        const int rc = gsf_gsCoupledSolve(s->s, &r, turbulence ? &t : nullptr);
+        if (rc && r.solverFellBack)
+        {
+            // upstream repeats a failed gpuAMG solve with AmgX, which this build does not have
+            char msg[256];
+            std::snprintf
+            (
+                msg, sizeof msg,
+                "the coupled gpuAMG solve did not converge (%d iterations, |r|/|r0| %g, "
+                "relTol %g) and the Metal build has no AmgX to fall back to",
+                r.gsbIters, double(r.gsbRatio), s->coupledRelTol
+            );
+            adapterError_ = msg;
+        }
+        if (report) toDouble(r, *report);
+        if (turbulence) toDouble(t, *turbulence);
+        return rc;
+    });
+}
 int gsEnergyInit(gsSolver, const gsEnergyControls*) { return notInMetalBuild("gsEnergyInit"); }
 int gsEnergySolve(gsSolver, gsEnergyReport*) { return notInMetalBuild("gsEnergySolve"); }
 int gsEnergySetSolid(gsSolver, const double*, const double*) { return notInMetalBuild("gsEnergySetSolid"); }

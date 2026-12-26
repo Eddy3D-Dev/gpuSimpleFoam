@@ -237,6 +237,11 @@ __global__ void kA(const int n, const S s, double* x)
         self.assertIn("auto f = reinterpret_cast<const float device*>(x)", f)
         self.assertIn("n * p[0] + (n)*h(s, q, n)*f[0]", f)
 
+    def test_namespace_qualifier_dropped(self):
+        _, msl, _ = tr("namespace a { __device__ inline int h(int k) { return k; } }\n"
+                       "namespace b { __global__ void kA(int* d) { d[0] = a::h(1); } }")
+        self.assertIn("d[0] = h(1);", msl)
+
     def test_thread_arrays(self):
         _, msl, _ = tr("__device__ void h(int* m, int* d = nullptr) { m[0] = d[0]; }\n"
                        "__global__ void kA(int* d) { int l[2]; h(l, d); d[1] = l[0]; }")
