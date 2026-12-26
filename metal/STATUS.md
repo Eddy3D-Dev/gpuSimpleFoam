@@ -301,3 +301,23 @@ sign of the pitzDaily escape: residual level and max nut match foamRun's to the 
 taken once, with other programs running on the machine. Not checked: a converged comparison (needs
 the coupled solver or a case that settles under SIMPLE), and the atmospheric boundary-layer wall
 functions, which this tutorial does not use.
+
+### The benchmark of dhanninacs/foamWin issue 34 on the Mac (fastest path only)
+
+OpenFOAM 14's own `incompressibleFluid/windAroundBuildings` (verbatim `totalPressure` outlet), the
+185,237-cell mesh of `build/wind/mesh` (same dictionaries and geometry), `endTime 400`,
+`writeInterval 400`, no `functions`, no `residualControl`. Case in `build/wind/bench`. Only
+`gpuSimpleFoam` with gpuAMG was run, on an M2 Max (8 performance cores, 64 GB).
+
+```
+eight runs, LoopTime for 400 iterations (s):  4.73 4.30 5.62 | 5.15 4.71 5.10 11.60 5.03
+  -> best 4.30, median 5.07; steady (iterations 11-400) 11.1 to 12.1 ms/iter, mean p iterations 4.2
+per iteration: pressure 6.3 ms, turbulence 2.6 ms, momentum 1.8 ms, correction 0.5 ms
+issue 34: RTX 4070, win.21, fixedValue outlet: 4.45 s, 8.82 ms/iter, mean p iterations 4.2
+          RTX 4000 Ada, win.22, totalPressure: 3.47 s
+```
+
+The machine was not quiet: load average 5 to 6.5, Spotlight indexing at 140% of a core, and one run
+took 11.6 s. The numbers are LoopTime (clock); `ExecutionTime` is CPU time and reads 1.1 to 1.7 s
+here because the work is on the GPU. The issue's `ExecTime` is not the same quantity. VRAM was not
+measured. Single precision on the Mac against double on the RTX cards.
