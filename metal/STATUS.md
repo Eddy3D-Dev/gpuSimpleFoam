@@ -367,3 +367,28 @@ pitzDailySteady with a `COUPLED` dictionary (`pseudoCo 10`), `build/cases/cpl`:
 
 Not checked: a coupled case that converges fully, block AmgX options, the conjugate (`mappedWall`)
 and energy parts of coupled mode (`gsEnergy*` still return "not in the Metal build").
+
+### Coupled solver on a case that converges: laminar lid-driven cavity
+
+Reference: foamRun SIMPLE run to 2500 iterations (final residuals Ux 8e-8, p 7e-7 at 64^3).
+Coupled on the GPU: `COUPLED { relTol 1e-4; residualControl { U 1e-5; p 5e-5; } }`.
+Cases in `build/gateConv/{32,64}-{A,K}`.
+
+```
+                 coupled outer iterations   rms difference to foamRun SIMPLE (p gauge-free, U)
+32^3             153, converged             p 2.95e-2   U 1.06e-2
+64^3             123, converged, 15 s       p 1.45e-2   U 3.37e-3
+```
+
+- The difference halves in p and falls threefold in U when the mesh is doubled. That is what two
+  different discretisations of the same problem do (coupledSimpleFoam's Rhie-Chow coefficient is not
+  SIMPLE's), and not what a porting error does. It is evidence, not proof: the reference upstream
+  used, coupledSimpleFoam on the CPU, is not installed here, so the 1e-13 agreement of upstream's
+  README could not be repeated.
+- **Linear tolerance in single precision.** At 64^3 the coupled run stops with the fallback error
+  at outer iteration 2 with the default `relTol 1e-6` (reached 1.04e-6), and at outer iteration 104
+  to 107 with `relTol 1e-5` (reached 1.06e-5 to 1.17e-5 after 70 iterations), when the outer
+  residuals were already Ux 4e-6, p 2e-5. As the outer iteration converges, the start residual of
+  each block solve nears the single-precision floor and no relative reduction is left. Only
+  `relTol 1e-4`, set in the case, ran to the end. Nothing was loosened in the port; a coupled case
+  as upstream ships it can therefore stop on Metal where it converges on CUDA.
