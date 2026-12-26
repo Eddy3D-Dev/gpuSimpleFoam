@@ -125,6 +125,100 @@ Relative RMS difference after 60 iterations: 64³ p 4.4e-3, U 4.9e-3; 100³ p 2.
 gpuAMG on 4 ranks (packed path, 24³, tight tolerances) agrees with serial GAMG to p 9.9e-7, U 2.4e-7.
 The controls were not run at 100³ and 128³.
 
+### Rerun of the gate on a quieter machine
+
+The container had exited; other programs used 1 to 2 cores. Three passes of
+`python3 tests/gate.py --sizes 64,100,128`, p solve in ms, A / B:
+
+| Cells | pass 1 | pass 2 | pass 3 | median A / median B | **ratio** |
+|---|---|---|---|---|---:|
+| 64³ | 12.5 / 24.4 | 11.4 / 26.9 | 15.6 / 25.0 | 12.5 / 25.0 | **0.50** |
+| 100³ | 63.7 / 60.2 | 56.5 / 63.7 | 70.6 / 61.8 | 63.7 / 61.8 | **1.03** |
+| 128³ | 113.9 / 141.3 | 156.8 / 146.1 | 107.6 / 148.0 | 113.9 / 146.1 | **0.78** |
+
+Pass 2 has three runs marked DISTURBED (up to 11.5 cores of other use for a moment). Light compile
+work of this port ran on the efficiency cores during passes 2 and 3. The result stands: about 1x at
+1M cells, below the gate.
+
+## Phase 2, first part: gpuSimpleFoam with the whole iteration on the GPU
+
+The owner decided on 2026-12-26 to build this in spite of the gate ("we need to build that"): the gate
+measures a GPU pressure solve inside a serial CPU program, not the solver.
+
+What exists: `cu2metal.py` translates upstream's whole unit (`src/gpuSimpleFoam/*.cuh`, `gpuSimple.cu`);
+`adapter/gsAdapter.cpp` narrows the double-precision `gpuSimple.h` to it; `frontend/gpuSimpleFoam`
+builds upstream's unmodified front end (no AmgX, no OpenMP, Eigen from Homebrew). `./Allwmake` builds
+all of it. No upstream file is changed.
+
+```
+$ python3 tools/test_cu2metal.py        ->  Ran 29 tests ... OK
+$ build/runtimeTest prelude/gsPrelude.metal   ->  all runtime tests passed
+$ build/mslCompile build/all/*.msl      ->  13 of 15 libraries compile
+```
+
+Not done:
+- `gsBlockAmg.cuh` (coupled solver) and `gsGas.cuh` (reacting gas) do not compile as MSL yet. The steady
+  solver uses neither.
+- Only steady SIMPLE is in the adapter. The transient, coupled and energy calls return an error.
+- Upstream's keep-warm kernel is empty here (it reads NVIDIA's timer in assembly).
+- `amgCheck` (WP0.4) was not run again after the translator changes; the gate's run B, which uses the
+  same AMG, gave the same iteration counts as before.
+
+### Speed: 3-D lid-driven cavity, laminar, 60 iterations, iterations 11 to 60
+
+`python3 tests/gate.py --sizes 64,100,128 --runs AC`, two passes. A as in the gate (`mpirun -np 8
+foamRun -parallel`, GAMG), C = `gpuSimpleFoam`. Whole iteration in ms:
+
+| Cells | A, pass 1 / 2 | C, pass 1 / 2 | **A/C** | p solve A / C, pass 1 |
+|---|---|---|---:|---|
+| 64³ | 49.4 / 46.8 | 12.6 / 13.2 | **3.9 / 3.5** | 12.8 / 9.6 |
+| 100³ | 183.4 / 197.9 | 34.1 / 34.7 | **5.4 / 5.7** | 54.9 / 25.2 |
+| 128³ | 422.6 / 460.7 (DISTURBED) | 70.6 / 69.3 | **6.0 / 6.6** | 120.1 / 52.3 |
+
+At 100³ an iteration of C is 34 ms: pressure 25 ms (8 AMG iterations), momentum 8 ms, correction 1 ms.
+The two runs do not do the same work per iteration: C solves U with Jacobi sweeps and p with its own AMG
+(8 iterations where GAMG takes 4), each to the case's tolerances, as upstream does. Other programs
+used 1 to 2.5 cores.
+
+### Agreement with foamRun
+
+Cavity, 64³, 600 iterations (`--sizes 64 --iters 600 --runs AC`; both runs' residuals of U below 1.4e-4,
+of p 1.3e-4): relative RMS difference p 1.7e-4, U 3.6e-4. After 60 iterations, far from converged, the
+same pair differs by 1e-2: the two take different paths, since their linear solvers differ.
+
+`pitzDailySteady` (12 225 cells), `build/pair.sh`, largest difference relative to the field's range
+(upstream's `tests/validate/compare.py`):
+
+| Case | U | p | phi | k | epsilon |
+|---|---|---|---|---|---|
+| laminar (nu 1e-3), all tolerances 1e-6, 30 iterations | 1.9e-5 | 1.5e-5 | 1.8e-5 | | |
+| kEpsilon, k and epsilon `upwind`, tolerances 1e-6, 1 iteration | 2.6e-5 | 7.1e-6 | 4.0e-5 | 2.6e-5 | 2.5e-5 |
+| the same, 30 iterations | 8.6e-3 | 1.2e-2 | 3.1e-3 | 2.3e-2 | 1.1e-2 |
+| kEpsilon as shipped (`limitedLinear`), tolerances 1e-6, 1 iteration | 3.4e-5 | 2.1e-5 | 4.8e-5 | 3.5e-1 | 1.1e-1 |
+| as shipped, case tolerances, 400 iterations | 6.0e-3 | 1.1e-3 | 8.1e-4 | 2.7e-3 | 2.2e-3 |
+| as shipped, case tolerances, 2000 iterations | 1.7e-2 | 3.3e-2 | 1.1e-3 | 8.0e-3 | 2.4e-2 |
+
+As shipped, with its `residualControl`, the case converges in 328 iterations (foamRun: 285).
+
+What the table shows:
+- The flow and turbulence kernels are translated correctly: one iteration agrees to single precision.
+- With `limitedLinear`, k differs after the first iteration. k and epsilon start uniform, so the
+  limiter's ratio is rounding noise over zero and its sign picks upwind or linear. Upstream reproduces
+  OpenFOAM's rounding in double to get the same picks; single precision cannot.
+- kEpsilon on this case amplifies small differences: 3e-5 after one iteration becomes 1e-2 after 30.
+  (Upstream's README shows the same growth in double: 1e-16 to 1e-12.)
+- **Open problem:** past about 500 iterations the GPU run stops settling. Its p residual stays at 6e-3
+  to 1e-2 where foamRun's stays near 1e-3, and at 2000 iterations two cells next to the lower wall
+  (4682, 4861) hold epsilon 7e-4 where foamRun has 5 to 12, so nut there is 0.8 (range elsewhere: 5e-3).
+  No bounding message is printed. Not diagnosed.
+
+### Single precision: what it costs
+
+- The pressure solve stops at a final residual of 5e-5 to 1.4e-4 when asked for 1e-6. The case's
+  tolerance is then not met; nothing was loosened.
+- OpenFOAM's `small` and `great` numbers in the controls are clamped into the range of a float
+  (`gsaNarrow` in `gsAdapter.cpp`).
+
 ## What sections 2 and 3 of the plan got wrong
 
 - `tests/bench/bench.py` does not generate a cavity (its cases are pitzDaily, windAroundBuildings,
