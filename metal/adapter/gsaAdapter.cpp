@@ -32,7 +32,7 @@ namespace
 //- One float solve is not asked for more than this reduction
 const double relFloor = 1e-5;
 
-std::string gsaError_;
+std::string adapterError_;
 
 template<class T> void release(T*& p)
 {
@@ -221,8 +221,8 @@ namespace
         {
             return f();
         }
-        catch (const std::string& e) { gsaError_ = e; }
-        catch (const std::exception& e) { gsaError_ = e.what(); }
+        catch (const std::string& e) { adapterError_ = e; }
+        catch (const std::exception& e) { adapterError_ = e.what(); }
         return failure;
     }
 }
@@ -230,7 +230,7 @@ namespace
 
 const char* gsaLastError(void)
 {
-    return gsaError_.c_str();
+    return adapterError_.c_str();
 }
 
 
@@ -355,7 +355,7 @@ int gsaSolve
     gsaMatrix, const double*, const double*, double*, double, int, int*, double*, double
 )
 {
-    gsaError_ = "gsaSolve (CSR values) is not available in the Metal build yet; use gsaSolveLdu";
+    adapterError_ = "gsaSolve (CSR values) is not available in the Metal build yet; use gsaSolveLdu";
     return 1;
 }
 
