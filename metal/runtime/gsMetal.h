@@ -1,0 +1,145 @@
+// gsMetal.h: the part of the CUDA runtime that gpuSimpleFoam uses, on Metal.
+//
+// Device pointers are GPU virtual addresses, so host code may do arithmetic on
+// them and copy them into structs, but must not dereference them; gsmHostPtr()
+// gives the shared-memory address of the same byte. Every stream maps to one
+// serial queue. Not thread-safe: one host thread drives the GPU.
+//
+// This file is part of gpuSimpleFoam (GPL v3, see the LICENSE file).
+#ifndef gsMetal_h
+#define gsMetal_h
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+typedef float gsReal;
+
+// ------------------------------------------------------------------ kernels
+
+//- One upstream file's kernels: MSL source, compiled on first use
+struct gsmLibrary
+{
+    const char* name;
+    const char* source;
+    void* impl;
+};
+
+//- One kernel, looked up on first launch
+struct gsmKernel
+{
+    gsmLibrary* lib;
+    const char* name;
+    size_t argBytes;
+    void* impl;
+};
+
+//- Queue grid threadgroups of block threads; throws std::string on failure
+void gsmLaunch(gsmKernel& k, long grid, long block, const void* args);
+
+//- Compile every kernel of a library now; throws std::string on failure
+void gsmCompileAll(gsmLibrary& lib);
+
+//- Shared-memory address of a device address (null if it is not one)
+void* gsmHostPtrRaw(const void* devicePtr);
+template<class T> T* gsmHostPtr(T* p)
+{
+    return static_cast<T*>(gsmHostPtrRaw(p));
+}
+
+struct gsmCounters { long launches, commits, waits; size_t bytesAllocated; };
+gsmCounters gsmStats();
+
+// kFoo_Args is generated next to the host code, with a static kernel()
+#define GS_LAUNCH(kernelName, grid, block, stream, ...)                        \
+    do                                                                         \
+    {                                                                          \
+        (void)(stream);                                                        \
+        const kernelName##_Args gsmA_ = {__VA_ARGS__};                         \
+        gsmLaunch(kernelName##_Args::kernel(), (grid), (block), &gsmA_);       \
+    } while (0)
+
+// ------------------------------------------------------------- CUDA runtime
+
+enum cudaError_t
+{
+    cudaSuccess = 0,
+    cudaErrorInvalidValue = 1,
+    cudaErrorMemoryAllocation = 2,
+    cudaErrorNotSupported = 801,
+    cudaErrorLaunchFailure = 719
+};
+enum cudaMemcpyKind
+{
+    cudaMemcpyHostToHost, cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost,
+    cudaMemcpyDeviceToDevice, cudaMemcpyDefault
+};
+enum cudaStreamCaptureMode { cudaStreamCaptureModeGlobal, cudaStreamCaptureModeThreadLocal };
+
+typedef struct gsmStream* cudaStream_t;
+typedef struct gsmGraph* cudaGraph_t;
+typedef struct gsmGraph* cudaGraphExec_t;
+typedef struct gsmEvent* cudaEvent_t;
+
+const char* cudaGetErrorString(cudaError_t);
+cudaError_t cudaGetLastError();
+
+cudaError_t gsmMalloc(void** p, size_t bytes);
+template<class T> cudaError_t cudaMalloc(T** p, const size_t bytes)
+{
+    void* v = nullptr;
+    const cudaError_t e = gsmMalloc(&v, bytes);
+    *p = static_cast<T*>(v);
+    return e;
+}
+cudaError_t cudaFree(void*);
+
+cudaError_t gsmMallocHost(void** p, size_t bytes);
+template<class T> cudaError_t cudaMallocHost(T** p, const size_t bytes)
+{
+    void* v = nullptr;
+    const cudaError_t e = gsmMallocHost(&v, bytes);
+    *p = static_cast<T*>(v);
+    return e;
+}
+cudaError_t cudaFreeHost(void*);
+
+cudaError_t cudaMemcpy(void* dst, const void* src, size_t bytes, cudaMemcpyKind);
+cudaError_t cudaMemset(void* dst, int value, size_t bytes);
+inline cudaError_t cudaMemcpyAsync
+(
+    void* dst, const void* src, const size_t bytes, const cudaMemcpyKind kind,
+    cudaStream_t = nullptr
+)
+{
+    return cudaMemcpy(dst, src, bytes, kind);
+}
+inline cudaError_t cudaMemsetAsync
+(
+    void* dst, const int value, const size_t bytes, cudaStream_t = nullptr
+)
+{
+    return cudaMemset(dst, value, bytes);
+}
+
+cudaError_t cudaDeviceSynchronize();
+cudaError_t cudaStreamCreate(cudaStream_t*);
+cudaError_t cudaStreamDestroy(cudaStream_t);
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaDeviceSynchronize(); }
+
+// Graphs: a recorded list of launches, fills and device copies
+cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode);
+cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t*);
+cudaError_t cudaGraphInstantiate(cudaGraphExec_t*, cudaGraph_t, unsigned flags);
+cudaError_t cudaGraphLaunch(cudaGraphExec_t, cudaStream_t);
+cudaError_t cudaGraphDestroy(cudaGraph_t);
+cudaError_t cudaGraphExecDestroy(cudaGraphExec_t);
+
+// Events: recording one waits for the queue and reads the host clock
+cudaError_t cudaEventCreate(cudaEvent_t*);
+cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t = nullptr);
+cudaError_t cudaEventSynchronize(cudaEvent_t);
+cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t);
+cudaError_t cudaEventDestroy(cudaEvent_t);
+
+#endif

@@ -1,0 +1,206 @@
+// runtimeTest: self-test of metal/runtime without OpenFOAM or the translator.
+//   runtimeTest path/to/gsPrelude.metal
+#include "gsMetal.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <mach/mach.h>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static const char* body = R"MSL(
+struct Mesh { int n; device const gsReal* x; device gsReal* y; };
+struct Axpy { Mesh m; float a; device gsReal* sum; };
+kernel void kAxpy(constant Axpy& A [[buffer(0)]], GSM_KERNEL_PARAMS)
+{
+    threadgroup gsReal gsm_tg[8];
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    gsReal v = 0;
+    if (i < A.m.n) { A.m.y[i] += A.a*A.m.x[i]; v = A.m.y[i]; }
+    blockAdd(v, A.sum);
+}
+struct Op { int n; device int* v; int mul; int add; };
+kernel void kMulAdd(constant Op& A [[buffer(0)]], GSM_KERNEL_PARAMS)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < A.n) A.v[i] = A.v[i]*A.mul + A.add;
+}
+struct Lanes { device int* bad; };
+kernel void kLanes(constant Lanes& A [[buffer(0)]], GSM_KERNEL_PARAMS)
+{
+    if (gsm_lane != (threadIdx.x & 31) || gsm_simd != (threadIdx.x >> 5)) atomicAdd(A.bad, 1);
+    const int d = __shfl_down_sync(0xffffffff, int(threadIdx.x), 16);
+    if (d != int(gsm_lane < 16 ? threadIdx.x + 16 : threadIdx.x)) atomicAdd(A.bad, 1);
+}
+struct Hot { int n; device gsReal* s; };
+kernel void kHot(constant Hot& A [[buffer(0)]], GSM_KERNEL_PARAMS)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < A.n) atomicAdd(&A.s[i & 3], 1.0f);
+}
+struct Fin { device gsReal* v; device int* r; };
+kernel void kFinite(constant Fin& A [[buffer(0)]], GSM_KERNEL_PARAMS)
+{
+    A.r[0] = isfinite(A.v[0]) ? 1 : 0; A.r[1] = isfinite(A.v[1]) ? 1 : 0; A.r[2] = isfinite(A.v[2]) ? 1 : 0;
+}
+)MSL";
+
+static gsmLibrary lib = {"test", nullptr, nullptr};
+#define ARGS(k) static gsmKernel& kernel() { static gsmKernel g = {&lib, #k, sizeof(k##_Args), nullptr}; return g; }
+struct Mesh { int n; const gsReal* x; gsReal* y; };
+struct kAxpy_Args { Mesh m; float a; gsReal* sum; ARGS(kAxpy) };
+struct kMulAdd_Args { int n; int* v; int mul, add; ARGS(kMulAdd) };
+struct kLanes_Args { int* bad; ARGS(kLanes) };
+struct kHot_Args { int n; gsReal* s; ARGS(kHot) };
+struct kFinite_Args { gsReal* v; int* r; ARGS(kFinite) };
+
+static int failures = 0;
+static void check(const bool ok, const std::string& what)
+{
+    std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) failures++;
+}
+#define CK(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("FAIL  %s: %s\n", #x, cudaGetErrorString(e_)); std::exit(1); } } while (0)
+
+static double footprintMB()
+{
+    task_vm_info_data_t i;
+    mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&i), &c);
+    return i.phys_footprint/1e6;
+}
+
+int main(int argc, char** argv) try
+{
+    std::ifstream f(argc > 1 ? argv[1] : "");
+    if (!f) { std::fprintf(stderr, "usage: runtimeTest gsPrelude.metal\n"); return 2; }
+    std::stringstream ss;
+    ss << f.rdbuf() << body;
+    const std::string src = ss.str();
+    lib.source = src.c_str();
+    gsmCompileAll(lib);
+    check(true, "library compiles at the pinned language version, atomic_float included");
+
+    {
+        const int n = 1000003;
+        std::vector<gsReal> x(n), y(n), out(n);
+        double sum = 0;
+        for (int i = 0; i < n; i++) { x[i] = std::sin(0.01f*i); y[i] = 0.5f + (i % 7); }
+        gsReal *dx, *dy, *ds;
+        CK(cudaMalloc(&dx, n*sizeof(gsReal)));
+        CK(cudaMalloc(&dy, n*sizeof(gsReal)));
+        CK(cudaMalloc(&ds, sizeof(gsReal)));
+        CK(cudaMemcpy(dx, x.data(), n*sizeof(gsReal), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dy, y.data(), n*sizeof(gsReal), cudaMemcpyHostToDevice));
+        CK(cudaMemset(ds, 0, sizeof(gsReal)));
+        GS_LAUNCH(kAxpy, (n + 255)/256, 256, 0, Mesh{n, dx, dy}, 2.5f, ds);
+        CK(cudaMemcpy(out.data(), dy, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
+        gsReal s = 0;
+        CK(cudaMemcpy(&s, ds, sizeof(gsReal), cudaMemcpyDeviceToHost));
+        double err = 0;
+        for (int i = 0; i < n; i++)
+        {
+            const double e = double(y[i]) + 2.5*double(x[i]);
+            sum += e;
+            err = std::max(err, std::fabs(e - out[i]));
+        }
+        check(err < 1e-6, "struct-of-pointers axpy, 1M: max error " + std::to_string(err));
+        check(std::fabs(s/sum - 1) < 1e-5, "block reduction, 1M: relative error " + std::to_string(s/sum - 1));
+        check(*gsmHostPtr(ds) == s, "gsmHostPtr sees the device value");
+        CK(cudaFree(dx)); CK(cudaFree(dy)); CK(cudaFree(ds));
+        check(gsmStats().bytesAllocated == 0, "all device memory returned");
+        check(cudaFree(dx) != cudaSuccess && cudaMemset(x.data(), 0, 4) != cudaSuccess,
+            "a stale and a host pointer are refused");
+    }
+    {
+        int* bad;
+        CK(cudaMalloc(&bad, sizeof(int)));
+        GS_LAUNCH(kLanes, 100, 256, 0, bad);
+        CK(cudaDeviceSynchronize());
+        check(*gsmHostPtr(bad) == 0, "SIMD width 32, lanes in thread order, CUDA shuffle semantics");
+        gsReal* s;
+        CK(cudaMalloc(&s, 4*sizeof(gsReal)));
+        GS_LAUNCH(kHot, 4000, 256, 0, 1000000, s);
+        CK(cudaDeviceSynchronize());
+        const gsReal* h = gsmHostPtr(s);
+        check(h[0] == 250000 && h[1] == 250000 && h[2] == 250000 && h[3] == 250000,
+            "1M contended atomic float adds lose none");
+        gsReal* v = gsmHostPtr(s);
+        v[0] = 1; v[1] = INFINITY; v[2] = NAN;
+        int* r;
+        CK(cudaMalloc(&r, 3*sizeof(int)));
+        GS_LAUNCH(kFinite, 1, 1, 0, s, r);
+        CK(cudaDeviceSynchronize());
+        const int* q = gsmHostPtr(r);
+        check(q[0] == 1 && q[1] == 0 && q[2] == 0, "isfinite is not optimised away");
+        CK(cudaFree(bad)); CK(cudaFree(s)); CK(cudaFree(r));
+    }
+    {
+        // order matters: v = ((v*3 + 1)*5 + 2) after a fill, three dispatches
+        const int n = 100000;
+        int *v, *w;
+        CK(cudaMalloc(&v, n*sizeof(int)));
+        CK(cudaMalloc(&w, n*sizeof(int)));
+        cudaStream_t st;
+        CK(cudaStreamCreate(&st));
+        cudaGraph_t g;
+        cudaGraphExec_t e;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        GS_LAUNCH(kMulAdd, (n + 255)/256, 256, st, n, v, 3, 1);
+        GS_LAUNCH(kMulAdd, (n + 255)/256, 256, st, n, v, 5, 2);
+        CK(cudaMemcpyAsync(w, v, n*sizeof(int), cudaMemcpyDeviceToDevice, st));
+        check(cudaDeviceSynchronize() == cudaErrorNotSupported, "synchronising inside a capture is refused");
+        CK(cudaStreamEndCapture(st, &g));
+        CK(cudaGraphInstantiate(&e, g, 0));
+        CK(cudaGraphDestroy(g));
+        CK(cudaDeviceSynchronize());
+        check(gsmHostPtr(w)[n - 1] == 0, "capture records without running");
+        for (int r = 0; r < 5; r++) CK(cudaGraphLaunch(e, st));
+        CK(cudaDeviceSynchronize());
+        int ref = 0;
+        for (int r = 0; r < 5; r++) ref = (ref*3 + 1)*5 + 2;
+        bool ok = true;
+        for (int i = 0; i < n; i++) ok = ok && gsmHostPtr(w)[i] == ref;
+        check(ok, "3-op graph replayed 5 times in order: " + std::to_string(gsmHostPtr(w)[0]));
+        CK(cudaMemset(v, 0xff, 7));
+        CK(cudaDeviceSynchronize());
+        const unsigned char* b = reinterpret_cast<unsigned char*>(gsmHostPtr(v));
+        check(b[6] == 0xff && b[7] == (unsigned(ref) >> 24), "unaligned memset stops at its last byte");
+        CK(cudaGraphExecDestroy(e));
+
+        for (int r = 0; r < 1000; r++) GS_LAUNCH(kMulAdd, 1, 256, st, 256, v, 1, 0);
+        CK(cudaDeviceSynchronize());
+        const double m0 = footprintMB();
+        for (int r = 0; r < 10000; r++)
+        {
+            GS_LAUNCH(kMulAdd, 1, 256, st, 256, v, 1, 1);
+            if (r % 100 == 99) CK(cudaDeviceSynchronize());
+        }
+        const double grown = footprintMB() - m0;
+        check(grown < 5, "10,000 launches grow the footprint by " + std::to_string(grown) + " MB");
+        CK(cudaFree(v)); CK(cudaFree(w));
+        CK(cudaStreamDestroy(st));
+    }
+    {
+        int* v;
+        CK(cudaMalloc(&v, 1024));
+        cudaEvent_t a, b;
+        cudaEventCreate(&a); cudaEventCreate(&b);
+        cudaEventRecord(a);
+        for (int r = 0; r < 200; r++) { GS_LAUNCH(kMulAdd, 1, 256, 0, 256, v, 1, 1); CK(cudaDeviceSynchronize()); }
+        cudaEventRecord(b);
+        float ms; cudaEventElapsedTime(&ms, a, b);
+        std::printf("info  launch + synchronise round trip: %.0f us\n", ms*1000/200);
+        CK(cudaFree(v));
+    }
+    std::printf("%s\n", failures ? "FAILED" : "all runtime tests passed");
+    return failures != 0;
+}
+catch (const std::string& e)
+{
+    std::printf("FAIL  %s\n", e.c_str());
+    return 1;
+}
