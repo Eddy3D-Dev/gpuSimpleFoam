@@ -207,10 +207,35 @@ What the table shows:
   OpenFOAM's rounding in double to get the same picks; single precision cannot.
 - kEpsilon on this case amplifies small differences: 3e-5 after one iteration becomes 1e-2 after 30.
   (Upstream's README shows the same growth in double: 1e-16 to 1e-12.)
-- **Open problem:** past about 500 iterations the GPU run stops settling. Its p residual stays at 6e-3
-  to 1e-2 where foamRun's stays near 1e-3, and at 2000 iterations two cells next to the lower wall
-  (4682, 4861) hold epsilon 7e-4 where foamRun has 5 to 12, so nut there is 0.8 (range elsewhere: 5e-3).
-  No bounding message is printed. Not diagnosed.
+- Past about 500 iterations the GPU run stops settling (its p residual stays near 1e-2 where foamRun's
+  stays near 1e-3). Diagnosed below; not fixed.
+
+### The long kEpsilon run on pitzDailySteady: diagnosis
+
+`build/long.sh NAME 2000 gpu|cpu` (the case without `residualControl`), fields written every iteration
+around the event.
+
+1. Cells 572 to 582 on the lower wall have y+ at the wall function's switch (yPlusLam). Each flips
+   between the two branches of `epsilonWallFunction` from one iteration to the next: epsilon 8.8, then
+   42. **foamRun does the same** (cell 576, iterations 538 to 545: 8.6 8.7 42.4 8.7 8.7 41.0 8.6 8.8).
+   This is OpenFOAM's wall function on this mesh.
+2. Cell 4861, beside wall cell 4860 at the step corner, follows with a period-2 oscillation of epsilon.
+   In foamRun it stays small: 11.1 to 11.3 at iteration 545, 11.0 to 11.3 at iteration 6000, p residual
+   7e-4 throughout.
+3. On the GPU it grows: 4.6, 20.6, ..., 0.47, 33.5, then 4.7e-4, which is epsilon's lower bound
+   (nut = nutMaxCoeff nu). From then on the cell alternates between the bound, with nut 0.5 to 0.8, and
+   epsilon near 30. The epsilon residual jumps from 3e-5 to 5e-3 on every other iteration.
+4. GPU runs differ from run to run. The escape came at iteration 492 to about 650 in four runs with
+   the case's tolerances. With `tolerance 1e-08` for U, k and epsilon (7 Jacobi sweeps a solve in place
+   of 2 or 3) it came in 1 run of 5, at iteration 1780; with `1e-07` in 2 of 3. Runs that had not escaped
+   by 2000 matched foamRun: max nut 5.13e-3, p residual 8.7e-4 against 7.8e-4.
+
+Reading (not proven): the small cycle is marginally stable and the GPU run has more noise per
+iteration than foamRun, from single-precision rounding and from residual sums whose order of addition
+varies and now and then changes a Jacobi sweep count. The two sources were not separated. Nothing in
+`metal/` was found to cause it, and the solver logic is upstream's. Whether upstream's double-precision
+build on an NVIDIA card does the same is not known. With the tutorial's `residualControl` the run ends
+at 328 iterations, before the escape.
 
 ### Single precision: what it costs
 
