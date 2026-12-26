@@ -151,6 +151,19 @@ class Others(threading.Thread):
             + ("  DISTURBED" if sum(s)/len(s) > 2.5 else "")
 
 
+def analyse_full(log):
+    """gpuSimpleFoam's log: its own wall times, iterations 11 on"""
+    t = log.read_text()
+    loop = [float(x) for x in re.findall(r"LoopTime = (\S+) s", t)]
+    p = [1e3*float(x) for x in re.findall(r"^gpuSimple timing: .*pressure (\S+) s", t, re.M)][10:]
+    its = [int(x) for x in re.findall(r"Solving for p, .*No Iterations (\d+)", t)][10:]
+    res = {}
+    for name, i, f in re.findall(r"Solving for (\w+), Initial residual = (\S+), Final residual = (\S+),", t):
+        res[name] = (i, f)
+    return dict(p=sum(p)/len(p), pmin=min(p), pmax=max(p), its=sum(its)/len(its),
+                iter=1e3*(loop[-1] - loop[9])/(len(loop) - 10), res=res)
+
+
 def solve(c, np):
     """Mesh, run and (if parallel) reconstruct a case"""
     run(["blockMesh"], c, "log.blockMesh")
@@ -187,6 +200,8 @@ def main():
     ap.add_argument("--smoother", default="GaussSeidel", help="GAMG's (tutorials: GaussSeidel)")
     ap.add_argument("--agree", action="store_true", help="no timing: field agreement with controls")
     ap.add_argument("--work", default="build/gate")
+    ap.add_argument("--runs", default="AB", help="A: foamRun with GAMG on --np cores, B: serial foamRun with\n"
+                    "gpuAMG, C: gpuSimpleFoam, the whole iteration on the GPU")
     a = ap.parse_args()
     work = Path(a.work).resolve()
     for n in map(int, a.sizes.split(",")):
@@ -195,23 +210,33 @@ def main():
             continue
         print(f"== {n}^3, {n**3} cells", flush=True)
         out = {}
-        for tag, solver in (("A", "GAMG"), ("B", "gpuAMG")):
+        for tag, solver in (("A", "GAMG"), ("B", "gpuAMG"), ("C", "all GPU")):
+            if tag not in a.runs:
+                continue
             c = work/f"{n}-{tag}"
-            make_case(c, n, a.iters, solver, a.smoother, a.np)
+            make_case(c, n, a.iters, "GAMG" if tag == "C" else solver, a.smoother, a.np)
             others = Others()
             others.start()
-            solve(c, a.np if tag == "A" else 1)
-            r = out[tag] = analyse(c/"log.foamRun")
-            print(f"{tag} {solver:6s} p solve {r['p']:8.1f} ms (min {r['pmin']:.1f}, max {r['pmax']:.1f}), "
+            if tag == "C":
+                run(["blockMesh"], c, "log.blockMesh")
+                run(["gpuSimpleFoam"], c, "log.foamRun")
+                r = out[tag] = analyse_full(c/"log.foamRun")
+            else:
+                solve(c, a.np if tag == "A" else 1)
+                r = out[tag] = analyse(c/"log.foamRun")
+            print(f"{tag} {solver:7s} p solve {r['p']:8.1f} ms (min {r['pmin']:.1f}, max {r['pmax']:.1f}), "
                   f"{r['its']:.1f} its; whole iteration {r['iter']:8.1f} ms; {others}", flush=True)
             print("    last iteration, initial/final residuals: "
                   + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in r["res"].items()), flush=True)
         t = str(a.iters)
-        dp = rms(work/f"{n}-A"/t/"p", work/f"{n}-B"/t/"p", True)
-        du = rms(work/f"{n}-A"/t/"U", work/f"{n}-B"/t/"U", False)
-        print(f"relative RMS difference: p {dp:.2e}, U {du:.2e} {'ok' if max(dp, du) <= 1e-3 else 'ABOVE 1e-3'}")
-        print(f"RATIO A/B, p solve: {out['A']['p']/out['B']['p']:.2f}   whole iteration: "
-              f"{out['A']['iter']/out['B']['iter']:.2f}\n", flush=True)
+        for x in a.runs.replace("A", "") if "A" in a.runs else "":
+            dp = rms(work/f"{n}-A"/t/"p", work/f"{n}-{x}"/t/"p", True)
+            du = rms(work/f"{n}-A"/t/"U", work/f"{n}-{x}"/t/"U", False)
+            print(f"A - {x}, relative RMS difference: p {dp:.2e}, U {du:.2e} "
+                  f"{'ok' if max(dp, du) <= 1e-3 else 'ABOVE 1e-3'}")
+            print(f"RATIO A/{x}, p solve: {out['A']['p']/out[x]['p']:.2f}   whole iteration: "
+                  f"{out['A']['iter']/out[x]['iter']:.2f}", flush=True)
+        print(flush=True)
 
 
 if __name__ == "__main__":
