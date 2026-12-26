@@ -10,6 +10,8 @@
 // This file is part of gpuSimpleFoam (GPL v3, see the LICENSE file).
 #include "gpuSimple.h"
 
+#include <dispatch/dispatch.h>
+
 #include "gsAmg.cuh"        // generated
 #include "gpuSimple.cu"     // generated with --only: argument structs
 
@@ -60,9 +62,14 @@ struct gsaMatrixImpl
 {
     int n = 0, nnz = 0, nF = 0, nE = 0;
     std::vector<int> hRowPtr, hCol;
-    //- rows and columns of the face and interface coefficients
-    std::vector<int> l, u, eRow, eCol;
+    //- row i's off-diagonal coefficients: rowStart[i] on, each its index in
+    //  (upper, extra) and its column
+    struct Entry { int coef, col; };
+    std::vector<int> rowStart;
+    std::vector<Entry> entries;
     std::vector<double> r, packed;
+    static const int chunks = 64;
+    double chunkSum[chunks], chunkMax[chunks];
 
     // on the device
     int *rowPtr = nullptr, *col = nullptr;
@@ -99,20 +106,33 @@ struct gsaMatrixImpl
         };
         if (!ldu) throw std::string("gsaSolveLdu before gsaSetLduMaps");
 
-        // r = b - A x (an interface coefficient enters A with a minus sign)
-        for (int i = 0; i < n; i++) r[i] = bH[i] - diag[i]*xH[i];
-        for (int f = 0; f < nF; f++)
+        // r = b - A x (an interface coefficient enters A with a minus sign),
+        // by rows, so that chunks of rows can run in parallel
+        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c)
         {
-            r[l[f]] -= upper[f]*xH[u[f]];
-            r[u[f]] -= upper[f]*xH[l[f]];
-        }
-        for (int e = 0; e < nE; e++) r[eRow[e]] += extra[e]*xH[eCol[e]];
+            double s = 0, m = 0;
+            const int end = int(long(n)*(c + 1)/chunks);
+            for (int i = int(long(n)*c/chunks); i < end; i++)
+            {
+                double v = bH[i] - diag[i]*xH[i];
+                for (int k = rowStart[i]; k < rowStart[i+1]; k++)
+                {
+                    const Entry e = entries[k];
+                    v -= (e.coef < nF ? upper[e.coef] : -extra[e.coef - nF])*xH[e.col];
+                }
+                r[i] = v;
+                const double a = std::fabs(v);
+                s += a;
+                m = std::max(m, a);
+            }
+            chunkSum[c] = s;
+            chunkMax[c] = m;
+        });
         double r1 = 0, rMax = 0;
-        for (int i = 0; i < n; i++)
+        for (int c = 0; c < chunks; c++)
         {
-            const double a = std::fabs(r[i]);
-            r1 += a;
-            rMax = std::max(rMax, a);
+            r1 += chunkSum[c];
+            rMax = std::max(rMax, chunkMax[c]);
         }
         if (iters) *iters = 0;
         if (rL1) *rL1 = r1;
@@ -257,21 +277,31 @@ int gsaSetLduMaps
         if (nCells != a->n) throw std::string("gsaSetLduMaps: the maps must cover the whole matrix");
         a->nF = nFaces;
         a->nE = nExtra;
-        a->l.resize(nFaces);
-        a->u.resize(nFaces);
+        // the row of each off-diagonal coefficient, from its CSR position
+        auto rowOf = [&](const int pos)
+        {
+            return int(std::upper_bound(a->hRowPtr.begin(), a->hRowPtr.end(), pos)
+                - a->hRowPtr.begin()) - 1;
+        };
+        std::vector<int> row;
+        std::vector<gsaMatrixImpl::Entry> all;
         for (int f = 0; f < nFaces; f++)
         {
-            a->u[f] = a->hCol[upperPos[f]];
-            a->l[f] = a->hCol[lowerPos[f]];
+            const int u = a->hCol[upperPos[f]], l = a->hCol[lowerPos[f]];
+            row.push_back(l); all.push_back({f, u});
+            row.push_back(u); all.push_back({f, l});
         }
-        a->eRow.resize(nExtra);
-        a->eCol.resize(nExtra);
         for (int e = 0; e < nExtra; e++)
         {
-            a->eRow[e] = int(std::upper_bound(a->hRowPtr.begin(), a->hRowPtr.end(), extraPos[e])
-                - a->hRowPtr.begin()) - 1;
-            a->eCol[e] = a->hCol[extraPos[e]];
+            row.push_back(rowOf(extraPos[e]));
+            all.push_back({nFaces + e, a->hCol[extraPos[e]]});
         }
+        a->rowStart.assign(nCells + 1, 0);
+        for (const int i : row) a->rowStart[i + 1]++;
+        for (int i = 0; i < nCells; i++) a->rowStart[i + 1] += a->rowStart[i];
+        std::vector<int> fill(a->rowStart.begin(), a->rowStart.end() - 1);
+        a->entries.resize(all.size());
+        for (size_t k = 0; k < all.size(); k++) a->entries[fill[row[k]]++] = all[k];
         a->diagPos = deviceCopy(diagPos, nCells);
         a->upperPos = deviceCopy(upperPos, nFaces);
         a->lowerPos = deviceCopy(lowerPos, nFaces);
