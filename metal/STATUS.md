@@ -410,3 +410,37 @@ ok    double-float resolves a residual that float cannot
 So the extra digits survive the Metal compiler (safe math mode, `fma`) on this GPU, at 2.2 to 2.3
 times the time of the float kernel. The absolute times look too short for the memory moved and
 were not explained; the ratio was the same in three runs. Nothing in the solver uses this yet.
+
+### Coupled solver against coupledSimpleFoam on the CPU (the exact reference)
+
+coupledSimpleFoam cloned into `build/ref/coupledSimpleFoam` (ignored by git) and built from its
+unmodified sources with `build/ref/csf/Make` (Eigen only; no PETSc, AmgX or OpenMP). 16^3 laminar
+cavity, the same case file for both: `COUPLED { nOuterIterations 300; relTol 1e-4;
+residualControl { U 1e-5; p 5e-5; } pseudoTransient yes; pseudoCo 10; }`. The mesh is small because
+the reference's direct solver (SparseLU) takes 1.8 s per outer iteration at 16^3 and 190 s at 32^3.
+
+```
+                               outer iterations   Ux residual at 2 / 50 / 100 / 150 / 200
+gpuSimpleFoam, Metal           216                0.3124818  4.54198e-3  3.96298e-4  3.27246e-5  2.551e-6
+coupledSimpleFoam 44604f1      215                0.3124818  4.54203e-3  3.96265e-4  3.27207e-5  2.526e-6
+
+converged fields, GPU against coupledSimpleFoam 44604f1:
+p   rms difference / rms field 1.7e-6, largest difference / range 8.2e-7
+U   rms difference / rms field 4.0e-6, largest difference / range 2.4e-6
+```
+
+- The fields agree at the level single precision allows, and the momentum residual history agrees
+  to five or six digits. The coupled port is correct on this case.
+- The **p residual printed** differs by 3 to 20% all the way (0.532 against 0.519 at iteration 2,
+  5.05e-6 against 4.16e-6 at 200) while the fields agree. Not explained; it moves the stopping
+  iteration by one.
+- Two references that did not fit, kept here so they are not tried again:
+  coupledSimpleFoam leaves `pseudoTransient` off by default and gpuSimpleFoam turns it on, and
+  without it the reference does not converge on this case (residuals near 0.1 for 300 iterations).
+  Commit 5a47b49, which upstream's README names, still has the pseudo-time term in the Rhie-Chow
+  coefficient, so its converged answer differs (p 1.5e-2, U 8e-3, 229 iterations); gpuSimpleFoam
+  follows the later form (commit 0ead6b7).
+- The earlier comparison with foamRun SIMPLE (1.45e-2 in p at 64^3) is therefore the difference
+  between the two algorithms, as its halving with the mesh suggested.
+
+Not checked: a turbulent or porous coupled case against the reference, and meshes above 16^3.
