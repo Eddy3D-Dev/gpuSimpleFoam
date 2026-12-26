@@ -20,7 +20,7 @@ kernel void kAxpy(constant Axpy& A [[buffer(0)]], GSM_KERNEL_PARAMS)
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     gsReal v = 0;
     if (i < A.m.n) { A.m.y[i] += A.a*A.m.x[i]; v = A.m.y[i]; }
-    blockAdd(v, A.sum);
+    gsm_blockAdd(gsm_tg, gsm_lane, gsm_simd, v, A.sum);
 }
 struct Op { int n; device int* v; int mul; int add; };
 kernel void kMulAdd(constant Op& A [[buffer(0)]], GSM_KERNEL_PARAMS)
@@ -49,7 +49,7 @@ kernel void kFinite(constant Fin& A [[buffer(0)]], GSM_KERNEL_PARAMS)
 )MSL";
 
 static gsmLibrary lib = {"test", nullptr, nullptr};
-#define ARGS(k) static gsmKernel& kernel() { static gsmKernel g = {&lib, #k, sizeof(k##_Args), nullptr}; return g; }
+#define ARGS(k) template<class... A> static k##_Args make(A... a) { return k##_Args{a...}; } static gsmKernel& kernel() { static gsmKernel g = {&lib, #k, sizeof(k##_Args), nullptr}; return g; }
 struct Mesh { int n; const gsReal* x; gsReal* y; };
 struct kAxpy_Args { Mesh m; float a; gsReal* sum; ARGS(kAxpy) };
 struct kMulAdd_Args { int n; int* v; int mul, add; ARGS(kMulAdd) };

@@ -9,6 +9,7 @@
 #ifndef gsMetal_h
 #define gsMetal_h
 
+#include <type_traits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -55,7 +56,7 @@ gsmCounters gsmStats();
     do                                                                         \
     {                                                                          \
         (void)(stream);                                                        \
-        const kernelName##_Args gsmA_ = {__VA_ARGS__};                         \
+        const kernelName##_Args gsmA_ = kernelName##_Args::make(__VA_ARGS__);                       \
         gsmLaunch(kernelName##_Args::kernel(), (grid), (block), &gsmA_);       \
     } while (0)
 
@@ -104,6 +105,30 @@ template<class T> cudaError_t cudaMallocHost(T** p, const size_t bytes)
 }
 cudaError_t cudaFreeHost(void*);
 
+// Mapped host memory serves upstream's keep-warm kernel only, which is empty
+// here (cu2metal.py STUB_KERNELS): there is no device address to hand out.
+enum { cudaStreamNonBlocking = 0, cudaHostAllocMapped = 0 };
+template<class T> cudaError_t cudaHostAlloc(T** p, const size_t bytes, unsigned)
+{
+    return cudaMallocHost(p, bytes);
+}
+template<class T> cudaError_t cudaHostGetDevicePointer(T** device, T*, unsigned)
+{
+    *device = nullptr;
+    return cudaSuccess;
+}
+
+// std::max and std::min of the generated host code, where one argument became
+// gsReal and the other stayed a double literal
+template<class A, class B> inline typename std::common_type<A, B>::type gsmMax(const A& a, const B& b)
+{
+    return a < b ? b : a;
+}
+template<class A, class B> inline typename std::common_type<A, B>::type gsmMin(const A& a, const B& b)
+{
+    return b < a ? b : a;
+}
+
 cudaError_t cudaMemcpy(void* dst, const void* src, size_t bytes, cudaMemcpyKind);
 cudaError_t cudaMemset(void* dst, int value, size_t bytes);
 inline cudaError_t cudaMemcpyAsync
@@ -124,6 +149,7 @@ inline cudaError_t cudaMemsetAsync
 
 cudaError_t cudaDeviceSynchronize();
 cudaError_t cudaStreamCreate(cudaStream_t*);
+inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) { return cudaStreamCreate(s); }
 cudaError_t cudaStreamDestroy(cudaStream_t);
 inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaDeviceSynchronize(); }
 

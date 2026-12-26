@@ -127,6 +127,51 @@ class Kernels(unittest.TestCase):      # rules 4 and 7
     def test_reduction_memory(self):
         _, msl, _ = tr("__global__ void kA(double* s) { blockAdd(1.0, &s[0]); }")
         self.assertIn("threadgroup gsReal gsm_tg[8];", msl)
+        self.assertIn("gsm_blockAdd(gsm_tg, gsm_lane, gsm_simd, 1.0, &s[0]);", msl)
+
+    def test_helper_with_shared_array(self):
+        _, msl, _ = tr("template<int P> __device__ inline void share(const double* a, double* m)\n"
+                       "{ __shared__ double sM[P]; if (threadIdx.x == 0) sM[0] = a[0]; __syncthreads(); m[0] = sM[0]; }\n"
+                       "__global__ void kA(const double* a) { double m[1]; share<2>(a, m); share<3>(a, m); }")
+        f = flat(msl)
+        self.assertIn("template<int P, class gsmP0, class gsmP1> inline void share(gsmP0 a ,gsmP1 m , "
+                      "const uint3 threadIdx, threadgroup gsReal* sM)", f)
+        self.assertNotIn("__shared__", msl)
+        self.assertIn("threadgroup gsReal gsm_share0_sM[(2)]; threadgroup gsReal gsm_share1_sM[(3)];", f)
+        self.assertIn("share<2>(a, m, threadIdx, gsm_share0_sM); share<3>(a, m, threadIdx, gsm_share1_sM);", f)
+
+    def test_helper_with_thread_index(self):
+        _, msl, _ = tr("__device__ inline int first(const double (&v)[2]) { return threadIdx.x == 0 && v[0] > 0; }\n"
+                       "__global__ void kA(int* x) { double v[2] = {1, 2}; x[0] = first(v); }")
+        f = flat(msl)
+        self.assertIn("template<class gsmP0> inline int first(gsmP0 v , const uint3 threadIdx)", f)
+        self.assertIn("x[0] = first(v, threadIdx);", f)
+
+    def test_enums_and_typedef_structs(self):
+        _, msl, _ = tr("enum { VA = 0, VB = 1 };\ntypedef struct { double nu; int n; } gsC;\n"
+                       "__device__ inline double f(const gsC& c) { return c.nu; }\n"
+                       "__global__ void kA(const gsC c, int* x) { if (x[0] == VB || x[0] == VA) x[0] = f(c); }")
+        f = flat(msl)
+        self.assertEqual(f.count("enum { VA = 0, VB = 1 };"), 1)
+        self.assertIn("struct gsC { gsReal nu; int n; };", f)
+        self.assertIn("inline gsReal f(const gsC thread& c)", f)
+
+    def test_bits_of_a_real(self):
+        _, msl, _ = tr("__global__ void kA(const double v, double* acc, long long* key)\n"
+                       "{ atomicMax(reinterpret_cast<unsigned long long*>(acc + 1),\n"
+                       "static_cast<unsigned long long>(__double_as_longlong(v))); }\n"
+                       "__global__ void kB(long long* key) { key[0] = 1; }")
+        self.assertIn("reinterpret_cast<uint device*>(acc + 1)", flat(msl))
+        self.assertIn("static_cast<uint>(__double_as_longlong(v))", msl)
+        self.assertIn("long device* key = gsmA.key;", flat(msl))
+
+    def test_stub(self):
+        host, msl, _ = tr("__global__ void kKeepWarm(volatile const int* stop, const unsigned long long ns)\n"
+                          "{ unsigned long long t; asm volatile(\"mov\" : \"=l\"(t)); }\n"
+                          "void f(int* s) { kKeepWarm<<<1, 1>>>(s, 5); }")
+        self.assertIn("GSM_KERNEL_PARAMS)\n{\n    const int device* stop = gsmA.stop;", msl)
+        self.assertNotIn("asm", msl)
+        self.assertIn("GS_LAUNCH(kKeepWarm, 1, 1, 0, s, 5);", host)
 
     def test_shared(self):
         _, msl, _ = tr("__global__ void kA(double* s) { __shared__ double a, b; a = 1; s[0] = a; }")
@@ -144,9 +189,37 @@ void f(int n, double* x, cudaStream_t st)
     if (n < 3 && n > 1) { auto l = [&]{ kA<<<n, TPB, 0, st>>>(n, 1.0, x); }; }
 }""")
         f = flat(host)
-        self.assertIn("GS_LAUNCH(kA, blocks(std::max(n, 1)), TPB, 0, n, g(1, 2), x);", f)
+        self.assertIn("GS_LAUNCH(kA, blocks(gsmMax(n, 1)), TPB, 0, n, g(1, 2), x);", f)
         self.assertIn("GS_LAUNCH(kA, 1, 1, st, n, gsReal(n), x // note )", f)
         self.assertIn("[&]{ GS_LAUNCH(kA, n, TPB, st, n, 1.0, x); }", f)
+
+    def test_api_header(self):
+        h = ("#ifndef gpuSimple_H\n#define gpuSimple_H\nenum gsBc { GS_A = 0 };\n"
+             "typedef struct { double nu; } gsControls;\n"
+             "static inline const char* gsName(const int s) { if (s) { return \"a\"; } return \"b\"; }\n"
+             "GS_API int gsIterate(gsControls* c);\n#endif\n")
+        t = c.Translator("", DEFS, c.api_names(h, "gpuSimple.h"), lambda m: None)
+        out = flat(t.host_tokens(c.api_header(c.lex(h, "gpuSimple.h")), "gpuSimple.h"))
+        self.assertEqual(out.strip(), "#ifndef gsf_gpuSimple_H #define gsf_gpuSimple_H typedef struct { gsReal nu; } "
+                                      "gsf_gsControls; GS_API int gsf_gsIterate(gsf_gsControls* c); #endif")
+
+    def test_mixed_max(self):
+        host, _, _ = tr("double f(double x) { return std::max(x, 0.0) + std::max<int>(1, 2); }")
+        self.assertIn("return gsmMax(x, 0.0) + std::max<int>(1, 2);", host)
+
+    def test_namespaces_and_order(self):
+        a = "namespace ga { __global__ void kA(int* x) { x[0] = N1; } }"
+        host, _, _ = tr("const int N1 = 3;\nvoid f(int* x) { ga::kA<<<1, 1>>>(x); if (ga::n < 1) return; }",
+                        "b.cu", more=[("a.cuh", a)])
+        self.assertIn("{ GS_LAUNCH(ga::kA, 1, 1, 0, x); if (ga::n < 1) return; }", host)
+        # a.cuh was read first, and still sees b.cu's constant
+        t = c.Translator("", DEFS, None, lambda m: None)
+        t.parse(a, "a.cuh")
+        t.parse("const int N1 = 3;", "b.cu")
+        self.assertIn("constant int N1 = 3;", t.emit("a.cuh")[1])
+        t.parse("const int N1 = 4;", "c.cu")
+        with self.assertRaises(c.Unsupported):
+            t.emit("a.cuh")
         self.assertNotIn("<<<", host)
 
 
@@ -158,21 +231,16 @@ __global__ void kA(const int n, const S s, double* x)
 { const double *p = x + 1, *q = x; const float* f = reinterpret_cast<const float*>(x);
   x[0] = n * p[0] + (n)*h(s, q, n)*f[0]; }""")
         f = flat(msl).replace("device* ", "device*")
-        self.assertIn("inline gsReal h(const S thread& s, const gsReal device*a, const int k)", f)
+        # a helper's pointers and a local one with a value: the compiler deduces the address space
+        self.assertIn("template<class gsmP0> inline gsReal h(const S thread& s,gsmP0 a , const int k)", f)
         self.assertIn("const gsReal device*p = x + 1, *q = x;", f)
-        self.assertIn("reinterpret_cast<const float device*>(x)", f)
+        self.assertIn("auto f = reinterpret_cast<const float device*>(x)", f)
         self.assertIn("n * p[0] + (n)*h(s, q, n)*f[0]", f)
 
-    def test_thread_table(self):
-        old = set(c.THREAD_POINTERS)
-        c.THREAD_POINTERS.add(("h", "m"))
-        try:
-            _, msl, _ = tr("__device__ void h(int* m, int* d) { m[0] = d[0]; }\n"
-                           "__global__ void kA(int* d) { int l[2]; h(l, d); d[1] = l[0]; }")
-        finally:
-            c.THREAD_POINTERS.clear()
-            c.THREAD_POINTERS.update(old)
-        self.assertIn("int thread* m, int device* d", msl)
+    def test_thread_arrays(self):
+        _, msl, _ = tr("__device__ void h(int* m, int* d = nullptr) { m[0] = d[0]; }\n"
+                       "__global__ void kA(int* d) { int l[2]; h(l, d); d[1] = l[0]; }")
+        self.assertIn("template<class gsmP0, class gsmP1>  void h(gsmP0 m ,gsmP1 d =nullptr) { m[0] = d[0]; }", msl)
 
 
 class Text(unittest.TestCase):         # rule 6
@@ -218,8 +286,11 @@ class Loud(unittest.TestCase):
     CASES = {
         "asm": ("\n__global__ void kA(int* x) { asm(\"nop\"); }", 2),
         "unknown built-in": ("__global__ void kA(int* x)\n{\n x[0] = __clz(3); }", 3),
-        "shared in a helper": ("__device__ void h(int* x) { __shared__ int s; x[0] = s; }\n"
-                               "__global__ void kA(int* x) { h(x); }", 1),
+        "shared scalar in a helper": ("__device__ void h(int* x) { __shared__ int s; x[0] = s; }\n"
+                                      "__global__ void kA(int* x) { h(x); }", 1),
+        "reduction in a helper": ("__device__ void h(double* x)\n{ blockAdd(1.0, x); }\n"
+                                  "__global__ void kA(double* x) { h(x); }", 2),
+        "member launch": ("__global__ void kA(int* x) { x[0] = 1; }\nvoid f(S s, int* x) { s.kA<<<1, 1>>>(x); }", 2),
         "unknown type": ("__global__ void kA(int* x)\n{ Foo * y; }", 2),
         "unknown kernel": ("void f()\n{ kNo<<<1, 1>>>(3); }", 2),
         "dynamic memory": ("__global__ void kA(int* x) { kB<<<1, 1, 64>>>(x); }", 1),

@@ -49,13 +49,37 @@ template<class T> inline T gsmShuffleDown(const T v, const uint o, const uint la
 #define __dsub_rn(a, b) ((a) - (b))
 #define __double2float_rn(a) (a)
 
+#define __dadd_rn(a, b) ((a) + (b))
+#define nan(tag) gsReal(NAN)
+inline gsReal cbrt(const gsReal x) { return sign(x)*pow(abs(x), gsReal(1)/3); }
+#define __shfl_sync(mask, v, lane) simd_shuffle(v, ushort(lane))
+
+// Upstream keeps the maximum of non-negative values as an atomic maximum of
+// their bit patterns; a gsReal's bits are 32 (the translator narrows the
+// integers of such functions)
+inline int __double_as_longlong(const gsReal v) { return as_type<int>(v); }
+inline gsReal __longlong_as_double(const int v) { return as_type<gsReal>(v); }
+inline gsReal __longlong_as_double(const uint v) { return as_type<gsReal>(v); }
+inline void atomicMax(device uint* p, const uint v)
+{
+    atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint*>(p), v, memory_order_relaxed);
+}
+inline uint atomicCAS(device uint* p, uint expected, const uint v)
+{
+    atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>(p), &expected, v, memory_order_relaxed, memory_order_relaxed);
+    return expected;
+}
+
 #define warpSum(v) simd_sum(v)
 
+// The block reductions: the translator passes the kernel's threadgroup array
+// gsm_tg and the thread's place in its block
+
 //- Sum v over the block and add it to *target
-inline void gsmBlockAdd
+inline void gsm_blockAdd
 (
-    const gsReal v, device gsReal* target, threadgroup gsReal* tg,
-    const uint lane, const uint simd
+    threadgroup gsReal* tg, const uint lane, const uint simd,
+    const gsReal v, device gsReal* target
 )
 {
     const gsReal s = simd_sum(v);
@@ -69,6 +93,23 @@ inline void gsmBlockAdd
     // the next reduction of the same kernel reuses tg
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-#define blockAdd(v, target) gsmBlockAdd(v, target, gsm_tg, gsm_lane, gsm_simd)
-#define blockAdd2(a, b, acc)                                                   \
-    do { blockAdd(a, acc); blockAdd(b, (acc) + 1); } while (0)
+
+inline void gsm_blockAdd2
+(
+    threadgroup gsReal* tg, const uint lane, const uint simd,
+    const gsReal a, const gsReal b, device gsReal* acc
+)
+{
+    gsm_blockAdd(tg, lane, simd, a, acc);
+    gsm_blockAdd(tg, lane, simd, b, acc + 1);
+}
+
+//- Value j to acc[idx[j]]
+template<int N> inline void gsm_blockAddN
+(
+    threadgroup gsReal* tg, const uint lane, const uint simd,
+    thread gsReal* v, device gsReal* acc, thread const int* idx
+)
+{
+    for (int j = 0; j < N; j++) gsm_blockAdd(tg, lane, simd, v[j], acc + idx[j]);
+}

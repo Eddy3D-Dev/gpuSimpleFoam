@@ -9,7 +9,7 @@ For every FILE it writes
                        kernels -> their argument structs
     DIR/<FILE>.msl     prelude + device code, for reading
     DIR/<FILE>.msl.cpp the same as an embedded string (a gsmLibrary)
-Later files may use the device declarations of earlier ones. With --only, just
+The files are one unit: each may use the declarations of the others. With --only, just
 the named kernels are translated and DIR/<FILE> holds only their argument
 structs (for a file whose rest is not supported yet).
 
@@ -26,15 +26,20 @@ from pathlib import Path
 
 #: helpers and built-ins that metal/prelude/gsPrelude.metal defines by hand
 PRELUDE = {
-    "warpSum", "blockAdd", "blockAdd2", "atomicAdd", "__shfl_down_sync",
-    "__syncthreads", "__dmul_rn", "__dsub_rn", "__double2float_rn",
+    "warpSum", "blockAdd", "blockAdd2", "blockAddN", "atomicAdd", "atomicMax",
+    "atomicCAS", "__shfl_down_sync", "__shfl_sync", "__syncthreads",
+    "__dmul_rn", "__dsub_rn", "__dadd_rn", "__double2float_rn",
+    "__double_as_longlong", "__longlong_as_double",
 }
-#: these need the threadgroup array gsm_tg in the kernel
-PRELUDE_TG = {"blockAdd", "blockAdd2"}
-
-#: (function, name) of pointers that point at function-local arrays
-THREAD_POINTERS = {
-    ("jStopBlock", "mode"), ("jStopBlock", "mean"),
+#: these need the kernel's threadgroup array: blockAdd(...) becomes
+#: gsm_blockAdd(gsm_tg, gsm_lane, gsm_simd, ...)
+PRELUDE_TG = {"blockAdd", "blockAdd2", "blockAddN"}
+#: a function that uses one of these keeps a gsReal's bits in its 64-bit
+#: integers (atomicMax on the bits of a non-negative double): they become 32-bit
+BITS = {"__double_as_longlong", "__longlong_as_double"}
+#: kernels that cannot exist on Metal and do nothing here
+STUB_KERNELS = {
+    "kKeepWarm": "reads NVIDIA's global timer in assembly to keep the card's clock up",
 }
 
 #: constants that no float holds -> OpenFOAM's single-precision counterpart
@@ -53,7 +58,7 @@ RELATIVE_CONSTANTS = {
 
 TYPES = {
     "void", "bool", "char", "short", "int", "long", "unsigned", "float",
-    "double", "size_t", "gsReal", "uint", "ulong",
+    "double", "size_t", "gsReal", "uint", "ulong", "float4",
 }
 FORBIDDEN = {
     "asm", "volatile", "new", "delete", "throw", "try", "std", "goto", "static",
@@ -244,6 +249,10 @@ class Item:
         self.line = next((t.line for t in toks if t.kind not in BLANK), toks[0].line)
         self.template = None    # template parameters of a kernel
         self.values = []        # and the values it is launched with
+        self.bits = any(t.text in BITS for t in toks)
+        self.shared = []        # a helper's __shared__ arrays: (type, name, size)
+        self.ctx = []           # the thread indices a helper reads
+        self.tparam = None      # and its template parameter
 
 
 def split_items(toks, file):
@@ -307,6 +316,10 @@ def split_items(toks, file):
             name = head[p - 1]
         elif head[0] == "struct" and brace < len(head) and re.match(r"\w+$", head[1]):
             kind, name = "struct", head[1]
+        elif head[:2] == ["typedef", "struct"] and brace < len(head):
+            kind, name = "struct", head[-2]     # C's typedef struct { } name;
+        elif head[0] == "enum" and brace < len(head):
+            kind, name = "enum", head[1] if brace == 2 else None
         elif head[0] == "const" and "=" in head and "*" not in head and "[" not in head \
                 and head[1] in TYPES | {"unsigned"}:
             kind, name = "const", head[head.index("=") - 1]
@@ -331,8 +344,23 @@ class Translator:
     def __init__(self, prelude, defines, rename=None, log=print):
         self.prelude, self.defines, self.log = prelude, defines, log
         self.rename = rename or {}
-        self.known = {}          # device declarations by name, later files win
+        self.api = None          # the API header whose symbols are renamed
+        self.known = {}          # declarations by name, of every file parsed
         self.types = set(TYPES)
+        self.parsed = {}         # file -> its items
+        self.launched = []       # (kernel, template values, file, line)
+
+    def find(self, name, file):
+        """The declaration of name that file sees, or None"""
+        c = self.known.get(name, [])
+        same = [x for x in c if x.file == file]
+        if same or not c:
+            return same[-1] if same else None
+        text = {"".join(t.text for t in x.toks if t.kind not in BLANK) for x in c}
+        if len(text) > 1:
+            self.err(file, 0, f"{name} is declared differently in {c[0].file}:{c[0].line} "
+                              f"and {c[1].file}:{c[1].line}")
+        return c[0]
 
     def err(self, file, line, what):
         raise Unsupported(f"{file}:{line}: {what}")
@@ -392,7 +420,7 @@ class Translator:
                         j = step(toks, j)
                     names = [toks[k].text for k in words]
                     if "long" in names:
-                        s = "ulong" if "unsigned" in names else "long"
+                        s = ("u" if "unsigned" in names else "") + ("int" if item.bits else "long")
                         i = words[-1]
                 elif s == "__shared__":
                     if item.kind != "kernel" or depth != 1:
@@ -412,7 +440,10 @@ class Translator:
                         while k is not None and toks[k].text in ("const", "*"):
                             k = step(toks, k)
                         nm = toks[k].text if k is not None else ""
-                        s = " thread*" if (func, nm) in THREAD_POINTERS else " device*"
+                        s = " device*"
+                        b = step(toks, j, -1) if j is not None else None
+                        if b is not None and toks[b].kind == "raw":
+                            s = "*"
                     elif j is not None and toks[j].kind == "id":
                         # Name * x at the start of a statement declares x
                         b = step(toks, j, -1)
@@ -452,6 +483,9 @@ class Translator:
         b = step(t, q)
         if b is None or t[b].text != "{":
             self.err(item.file, item.line, f"kernel {item.name} has no body")
+        if item.name in STUB_KERNELS:
+            params = [x for x in t[p + 1:q] if x.text != "volatile"]
+            return params, [Tok("op", "{", t[b].line), Tok("op", "}", t[b].line)]
         if [x.text for x in t[g + 1:p] if x.kind not in BLANK] != ["void", item.name]:
             self.err(item.file, item.line, f"cannot read the signature of kernel {item.name}")
         before = [x.text for x in t[:g] if x.kind not in BLANK]
@@ -481,10 +515,117 @@ class Translator:
             return [(f"{item.name}_{'_'.join(v)}", v) for v in item.values]
         return [(item.name, ())]
 
+    def expand(self, toks, item):
+        """Give calls of reductions and of helpers with __shared__ arrays their
+        threadgroup memory: (new tokens, declarations for the kernel's top)"""
+        out, decls, i = [], [], 0
+        ends = {}               # index of a closing parenthesis -> text before it
+        while i < len(toks):
+            t = toks[i]
+            if i in ends:
+                out.append(Tok("raw", ends[i], t.line))
+            h = self.find(t.text, item.file) if t.kind == "id" and t.text not in PRELUDE else None
+            if t.kind == "id" and (t.text in PRELUDE_TG or (h and (h.shared or h.ctx))) and h is not item:
+                if item.kind != "kernel":
+                    self.err(item.file, t.line, f"{t.text} needs threadgroup memory and is called "
+                             f"from helper {item.name}: replace the helper in the prelude")
+                a, targ = step(toks, i), None
+                if toks[a].text == "<":
+                    e = a
+                    while toks[e].text != ">":
+                        e += 1
+                    targ = text_of(toks[a + 1:e]).strip()
+                    a = step(toks, e)
+                if toks[a].text != "(":
+                    self.err(item.file, t.line, f"cannot read the call of {t.text}")
+                if t.text in PRELUDE_TG:
+                    out.append(Tok("id", "gsm_" + t.text, t.line))
+                    out += toks[i + 1:a + 1]
+                    out.append(Tok("raw", "gsm_tg, gsm_lane, gsm_simd, ", t.line))
+                else:
+                    extra = "".join(f", {n}" for n in h.ctx)
+                    for ty, nm, size in h.shared:
+                        if h.tparam:
+                            size = re.sub(rf"\b{h.tparam}\b", f"({targ})", size)
+                        v = f"gsm_{t.text}{len(decls)}_{nm}"
+                        decls.append(f"threadgroup {ty} {v}[{size}];")
+                        extra += f", {v}"
+                    ends[match(toks, a, item.file)] = extra
+                    out += toks[i:a + 1]
+                i = a + 1
+                continue
+            out.append(t)
+            i += 1
+        return out, decls
+
+    # MSL pointers carry an address space (device memory, or a thread's own
+    # arrays). A kernel's parameters are device memory; everywhere else the
+    # compiler deduces it.
+
+    def local_pointers(self, toks):
+        """T* p = ...; -> auto p = ...;"""
+        sig = [k for k, t in enumerate(toks) if t.kind not in BLANK]
+        drop, auto = set(), set()
+        for n, k in enumerate(sig):
+            if toks[k].text != "*" or toks[k].kind != "op":
+                continue
+            m = n + 1
+            while m < len(sig) and toks[sig[m]].text == "const":
+                m += 1
+            if m + 1 >= len(sig) or toks[sig[m]].kind != "id" or toks[sig[m + 1]].text != "=":
+                continue
+            a = n - 1
+            while a >= 0 and toks[sig[a]].kind == "id" and (
+                    toks[sig[a]].text in self.types or toks[sig[a]].text in ("const", "unsigned", "long")):
+                a -= 1
+            if a == n - 1 or (a >= 0 and toks[sig[a]].text not in (";", "{", "}", "(")):
+                continue
+            # T *p = a, *q = b; stays as it is
+            e, depth, more = m + 2, 0, False
+            while e < len(sig) and (toks[sig[e]].text != ";" or depth):
+                depth += (toks[sig[e]].text in ("(", "[", "{")) - (toks[sig[e]].text in (")", "]", "}"))
+                more |= toks[sig[e]].text == "," and not depth
+                e += 1
+            if more:
+                continue
+            drop.update(sig[a + 1:n] + sig[n + 1:m])
+            auto.add(k)
+        return [Tok("raw", "auto ", t.line) if k in auto else t
+                for k, t in enumerate(toks) if k not in drop]
+
+    def pointer_params(self, toks, item):
+        """A helper's pointer parameters, and T (&v)[N], become template parameters"""
+        p = next(k for k, t in enumerate(toks) if t.text == "(")
+        q = match(toks, p, item.file)
+        new, n = [], 0
+        for part in split_commas(toks[p + 1:q]):
+            w = [t for t in part if t.kind not in BLANK]
+            text = [t.text for t in w]
+            if "(" in text and text[text.index("(") + 1] == "&":
+                part = [Tok("raw", f"gsmP{n} {text[text.index('&') + 1]} ", w[0].line)]
+                n += 1
+            elif "*" in text and "(" not in text and "&" not in text:
+                eq = text.index("=") if "=" in text else len(w)
+                part = [Tok("raw", f"gsmP{n} {text[eq - 1]} ", w[0].line)] + w[eq:]
+                n += 1
+            new += ([Tok("op", ",", part[0].line)] if new else []) + part
+        if not n:
+            return toks
+        names = ", ".join(f"class gsmP{k}" for k in range(n))
+        head = toks[:p]
+        t0 = next((k for k, t in enumerate(head) if t.kind not in BLANK), None)
+        if t0 is not None and head[t0].text == "template":
+            g = next(k for k, t in enumerate(head) if t.text == ">")
+            head = head[:g] + [Tok("raw", ", " + names, head[g].line)] + head[g:]
+        else:
+            head = [Tok("raw", f"template<{names}> ", toks[0].line)] + head
+        return head + [toks[p]] + new + toks[q:]
+
     def msl_kernel(self, item):
         ptoks, body = self.kernel_parts(item)
         ps = self.params(ptoks, item)
         used = {t.text for t in body if t.kind == "id"}
+        body, decls = self.expand(self.local_pointers(body), item)
         out = []
         for name, values in self.names(item):
             out.append(f"struct {name}_Args\n{{\n")
@@ -495,6 +636,7 @@ class Translator:
                 out.append(f"    enum {{ {n} = {v} }};\n")
             if used & PRELUDE_TG:
                 out.append("    threadgroup gsReal gsm_tg[8];\n")
+            out += [f"    {d}\n" for d in decls]
             for decl, pn, _ in ps:
                 out.append(f"    {self.device(decl, item).strip()} = gsmA.{pn};\n")
             out.append(f'#line {body[0].line} "{item.file}"\n')
@@ -534,6 +676,24 @@ class Translator:
             body = lex(item.toks[0].text[m.end():], item.file, item.line, pp=False)
             return m.group(0).strip() + self.device(body, item) + "\n"
         toks = [t for t in item.toks if t.text not in ("static",)]
+        if item.kind == "helper":
+            toks = self.local_pointers(self.pointer_params(toks, item))
+        toks, _ = self.expand(toks, item)
+        if item.shared:
+            a = next(k for k, t in enumerate(toks) if t.text == "__shared__")
+            while toks[a - 1].kind in BLANK:
+                a -= 1
+            b = a
+            for _ in item.shared:
+                b = next(k for k in range(b, len(toks)) if toks[k].text == ";") + 1
+            toks = toks[:a] + toks[b:]
+        if item.shared or item.ctx:
+            # the thread indices and the arrays arrive as trailing parameters
+            p = next(k for k, t in enumerate(toks) if t.text == "(")
+            q = match(toks, p, item.file)
+            extra = "".join(f", const uint3 {n}" for n in item.ctx)
+            extra += "".join(f", threadgroup {ty}* {nm}" for ty, nm, _ in item.shared)
+            toks = toks[:q] + [Tok("raw", extra, toks[q].line)] + toks[q:]
         return f'#line {item.line} "{item.file}"\n' + self.device(toks, item).strip() + "\n"
 
     def msl(self, items, only=None):
@@ -545,8 +705,8 @@ class Translator:
                 if x.name in seen:
                     self.err(x.file, x.line, f"two kernels named {x.name} in one file")
                 seen[x.name] = x
-        here = {x.name: x for x in items if x.kind in ("helper", "struct", "const", "macro")}
-        done = set()
+        file = items[0].file if items else ""
+        done, listed = set(), set()
 
         def need(item):
             for t in item.toks:
@@ -555,10 +715,13 @@ class Translator:
                     n = w.text
                     if w.kind != "id" or n in done or n in PRELUDE or n == item.name:
                         continue
-                    d = here.get(n) or self.known.get(n)
-                    if d is None or d.kind == "kernel":
+                    d = self.find(n, file)
+                    if d is None or d.kind in ("kernel", "host"):
                         continue
                     done.add(n)
+                    if id(d) in listed:         # an enum, by another of its names
+                        continue
+                    listed.add(id(d))
                     need(d)
                     order.append(d)
         for k in kernels:
@@ -584,6 +747,8 @@ class Translator:
                 if m:
                     s = m.group(0) + self.host_tokens(
                         lex(s[m.end():], file, t.line, pp=False), file)
+                elif self.api and re.match(rf'\s*#\s*include\s*"{re.escape(self.api)}"', s):
+                    s = s.replace(self.api, "gsf_" + self.api)
             elif t.kind == "id":
                 if s in CUDA_WORDS:
                     self.err(file, t.line, f"{s} in a place the translator does not know")
@@ -592,14 +757,20 @@ class Translator:
                 s = self.constant(t, file, where)
             elif t.kind == "op" and s == "<<<":
                 self.err(file, t.line, "cannot read this kernel launch")
-            j = self.launch_at(toks, i, file) if t.kind == "id" else None
-            if j:
-                s, i = j
+            if t.kind == "id" and s[0] == "k":
+                # ns::kFoo<<<: the qualifier is already in out, one entry a token
+                q = i
+                while q >= 2 and toks[q - 1].text == "::" and toks[q - 2].kind == "id":
+                    q -= 2
+                j = self.launch_at(toks, i, file, text_of(toks[q:i]))
+                if j:
+                    del out[len(out) - (i - q):]
+                    s, i = j
             out.append(s)
             i += 1
         return "".join(out)
 
-    def launch_at(self, toks, i, file):
+    def launch_at(self, toks, i, file, qual=""):
         """If toks[i] starts kFoo<<<...>>>(...): (its GS_LAUNCH text, last index)"""
         a = step(toks, i)
         targs = []
@@ -617,8 +788,8 @@ class Translator:
             return None
         name, line = toks[i].text, toks[i].line
         b = step(toks, i, -1)
-        if b is not None and toks[b].text in ("::", ".", "->"):
-            self.err(file, line, f"qualified launch of {name}")
+        if b is not None and toks[b].text in (".", "->"):
+            self.err(file, line, f"launch of a member named {name}")
         e = a + 1
         while e < len(toks) and toks[e].text != ">>>":
             e = match(toks, e, file) + 1 if toks[e].kind == "op" and toks[e].text in PAIR else e + 1
@@ -627,7 +798,7 @@ class Translator:
         if p is None or toks[p].text != "(" or len(geo) not in (2, 4) or (len(geo) == 4 and geo[2] != "0"):
             self.err(file, line, f"cannot read the launch of {name}")
         q = match(toks, p, file)
-        kernel = self.known.get(name)
+        kernel = self.find(name, file)
         if kernel is None or kernel.kind != "kernel":
             self.err(file, line, f"launch of unknown kernel {name}")
         if kernel.template:
@@ -643,52 +814,86 @@ class Translator:
         host = lambda s: self.host_tokens(lex(s, file, line, pp=False), file)
         stream = host(geo[3]) if len(geo) == 4 else "0"
         lost = newlines(toks[i:p])
-        return f"GS_LAUNCH({name}, {host(geo[0])}, {host(geo[1])}, {stream}, {args}){lost}", q
+        return f"GS_LAUNCH({qual}{name}, {host(geo[0])}, {host(geo[1])}, {stream}, {args}){lost}", q
 
     def host_kernel(self, item, lib):
         ptoks, _ = self.kernel_parts(item)
         out = []
         for name, _ in self.names(item):
-            m = []
+            m, ids = [], []
             for decl, _, default in self.params(ptoks, item):
                 s = " ".join(self.host_tokens(self.member(decl), item.file, item.name).split())
+                ids.append(re.search(r"(\w+)$", s).group(1))
                 if default:
                     s += " = " + self.host_tokens(default, item.file, item.name).strip()
-                m.append(s + ";")
+                m.append(s)
+            # make() converts the arguments as the call of a function does
             out.append(
-                f"struct {name}_Args {{ {' '.join(m)} static gsmKernel& kernel() "
+                f"struct {name}_Args {{ {' '.join(x + ';' for x in m)} "
+                f"static {name}_Args make({', '.join(m)}) {{ {name}_Args gsmR = {{}}; "
+                f"{' '.join(f'gsmR.{x} = {x};' for x in ids)} return gsmR; }} "
+                f"static gsmKernel& kernel() "
                 f'{{ static gsmKernel k = {{&::{lib}, "{name}", sizeof({name}_Args), nullptr}}; return k; }} }};')
         return " ".join(out) + newlines(item.toks)
 
     # -------- driver
 
-    def translate(self, text, file, only=None):
-        """(host text, MSL text) of one upstream file"""
-        lib = "gsmLib_" + re.sub(r"\W", "_", file)
+    def parse(self, text, file):
+        """Read one upstream file and note its declarations"""
         toks = resolve_conditionals(lex(text, file), self.defines, file)
-        items = split_items(toks, file)
+        items = self.parsed[file] = split_items(toks, file)
         for x in items:
             if x.kind == "struct":
                 self.types.add(x.name)
-        # the template values launched in this file
-        for x in items:
+            if x.name:
+                self.known.setdefault(x.name, []).append(x)
+            if x.kind == "enum":
+                w = [t for t in x.toks if t.kind not in BLANK]
+                for k, t in enumerate(w):
+                    if t.kind == "id" and w[k - 1].text in ("{", ","):
+                        self.known.setdefault(t.text, []).append(x)
             if x.kind == "kernel":
                 self.kernel_parts(x)
-        by = {x.name: x for x in items if x.kind == "kernel"}
+            if x.kind == "helper" and x.name not in PRELUDE:
+                self.shared_arrays(x)
+                used = {t.text for t in x.toks if t.kind == "id"}
+                x.ctx = [n for n in ("blockIdx", "threadIdx", "blockDim") if n in used]
         src = text_of([t if t.kind != "comment" else Tok("ws", " ", 0) for t in toks])
         for m in re.finditer(r"\b(k\w+)\s*<([^<>;(){}]+)>\s*<<<", src):
-            k = by.get(m.group(1))
             v = tuple({"true": "1", "false": "0"}.get(a.strip(), a.strip()) for a in m.group(2).split(","))
-            if k and k.template and v not in k.values and all(re.fullmatch(r"\d+", a) for a in v):
+            if all(re.fullmatch(r"\d+", a) for a in v):
+                self.launched.append((m.group(1), v, file))
+
+    def shared_arrays(self, x):
+        t = x.toks
+        m = re.match(r"\s*template\s*<\s*int\s+(\w+)\s*>", text_of(t))
+        x.tparam = m.group(1) if m else None
+        for k, u in enumerate(t):
+            if u.text != "__shared__":
+                continue
+            e = next(q for q in range(k, len(t)) if t[q].text == ";")
+            sig = [w for w in t[k + 1:e] if w.kind not in BLANK]
+            o = next((q for q, w in enumerate(sig) if w.text == "["), None)
+            if o is None or o < 2 or sig[-1].text != "]" or any(w.text in (",", "[") for w in sig[o + 1:]):
+                self.err(x.file, u.line, f"__shared__ in helper {x.name} is not one plain array: "
+                                         "replace the helper in the prelude")
+            ty = "gsReal" if sig[0].text == "double" else text_of(sig[:o - 1])
+            x.shared.append((ty, sig[o - 1].text, text_of(sig[o + 1:-1])))
+
+    def emit(self, file, only=None):
+        """(host text, MSL text) of a parsed file"""
+        lib = "gsmLib_" + re.sub(r"\W", "_", file)
+        items = self.parsed[file]
+        for name, v, f in self.launched:
+            k = self.find(name, f)
+            if k and k.kind == "kernel" and k.template and v not in k.values:
                 k.values.append(v)
-        msl = self.msl(items, only)
-        for x in items:
-            if x.name and (only is None or x.name in only or x.kind != "kernel"):
-                self.known[x.name] = x
+        by = {x.name: x for x in items if x.kind == "kernel"}
         if only is not None:
             missing = set(only) - set(by)
             if missing:
                 raise Unsupported(f"{file}: no kernel named {', '.join(sorted(missing))}")
+        msl = self.msl(items, only)
         host = []
         for x in items:
             if x.kind == "kernel":
@@ -704,10 +909,17 @@ class Translator:
                 where = next((t.text for t in x.toks[1:] if t.kind == "id"), None) \
                     if x.toks[0].text in ("class", "struct") else None
                 host.append(self.host_tokens(x.toks, file, where))
-        head = f'// Generated by cu2metal.py from {file}: do not edit\n#include "gsMetal.h"\nextern gsmLibrary {lib};\n'
+        once = "" if file.endswith(".cu") else "#pragma once\n"
+        head = f'// Generated by cu2metal.py from {file}: do not edit\n{once}#include "gsMetal.h"\nextern gsmLibrary {lib};\n'
         if only is None:
             head += f'#line 1 "{file}"\n'
-        return head + "".join(host), msl
+        # gsReal against a double literal: std::max(x, 0.0) no longer deduces one type
+        body = re.sub(r"\bstd::(max|min)\s*\(", lambda m: f"gsm{m.group(1).capitalize()}(", "".join(host))
+        return head + body, msl
+
+    def translate(self, text, file, only=None):
+        self.parse(text, file)
+        return self.emit(file, only)
 
 
 def embed(msl, file):
@@ -737,6 +949,27 @@ def api_names(text, file):
     return {n: "gsf_" + n for n in names}
 
 
+def api_header(toks):
+    """The tokens of gpuSimple.h for its single-precision twin, which is read
+    after the original in one file: without the enums and inline functions
+    (the original's serve), and with its own include guard"""
+    out, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t.text in ("enum", "static"):
+            end = ";" if t.text == "enum" else "}"
+            depth = 0
+            while toks[i].text != end or depth > (end == "}"):
+                depth += (toks[i].text == "{") - (toks[i].text == "}")
+                i += 1
+        elif t.kind == "pp" and re.match(r"\s*#\s*(ifndef|define)\s+\w+_H\s*$", t.text):
+            out.append(Tok("pp", re.sub(r"(\w+_H)", r"gsf_\1", t.text), t.line))
+        else:
+            out.append(t)
+        i += 1
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True)
@@ -747,7 +980,7 @@ def main(argv=None):
     ap.add_argument("files", nargs="+")
     a = ap.parse_args(argv)
     # conditional graph nodes do not exist here
-    defines = {"GS_NO_COND_GRAPH": "1", "CUDART_VERSION": "12000"}
+    defines = {"GS_NO_COND_GRAPH": "1", "CUDART_VERSION": "12000", "_WIN32": None, "GS_BUILD_DLL": None, "__cplusplus": "201402"}
     for d in a.define:
         n, _, v = d.partition("=")
         defines[n] = v or (None if "=" in d else "1")
@@ -761,10 +994,17 @@ def main(argv=None):
             rename = api_names(h.read_text(), h.name)
             tr = Translator(prelude, defines, rename)
             (out/("gsf_" + h.name)).write_text(
-                '#include "gsMetal.h"\n' + tr.host_tokens(lex(h.read_text(), h.name), h.name))
+                f'#include "gsMetal.h"\n#include "{h.name}"\n'
+                + tr.host_tokens(api_header(lex(h.read_text(), h.name)), h.name))
         tr = Translator(prelude, defines, rename)
+        tr.api = Path(a.api).name if a.api else None
+        if a.api:
+            # device code uses its enums and structs
+            tr.parse(Path(a.api).read_text(), tr.api)
         for f in map(Path, a.files):
-            host, msl = tr.translate(f.read_text(), f.name, a.only.split(",") if a.only else None)
+            tr.parse(f.read_text(), f.name)
+        for f in map(Path, a.files):
+            host, msl = tr.emit(f.name, a.only.split(",") if a.only else None)
             (out/f.name).write_text(host)
             (out/(f.name + ".msl")).write_text(msl)
             (out/(f.name + ".msl.cpp")).write_text(embed(msl, f.name))
