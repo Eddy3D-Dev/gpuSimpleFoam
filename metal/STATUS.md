@@ -261,3 +261,43 @@ at 328 iterations, before the escape.
 - macOS strips `DYLD_LIBRARY_PATH` through `/usr/bin/env` and similar, not only shells.
 - The GPU clock drops when idle here too: a 1M-cell solve takes about 30% longer after a 100 ms gap.
   `gpuAMGKeepWarm` is accepted and ignored.
+
+### Wind case: tutorials/windAroundBuildingsPorous (185,237 cells, kEpsilon, porous zone)
+
+Copies in `build/wind/{mesh,cpu,gpu}`; the tutorial is untouched. Two changes to the copies:
+
+- `COUPLED` removed from `fvSolution`. As shipped the case selects upstream's coupled p-U solver, and
+  the Metal build stops with `gsCoupledInit is not in the Metal build yet (steady SIMPLE only)`.
+  Both runs therefore use SIMPLE.
+- `surfaceFeatures` run with `FOAM_SIGFPE` unset: macfoam's own `surfaceFeatures::calcFeatPoints`
+  raises a floating-point trap on this surface. Not related to the port.
+
+3000 iterations, `gpuSimpleFoam` against `mpirun -np 8 foamRun -parallel` (scotch):
+
+```
+                         foamRun, 8 cores    gpuSimpleFoam
+clock time, 3000 its     318 s               32.1 s          -> 9.9x
+per iteration            106 ms              10.7 ms  (pressure 6.0, turbulence 3.0, momentum 2.0, correction 0.5)
+p initial residual,
+  mean of its 2001-3000  3.46e-2             3.54e-2
+max nut                  1.5                 1.5
+```
+
+Neither run settles: with SIMPLE this case holds a p residual of 3.5e-2 on the CPU and on the GPU
+alike, so `residualControl` (1e-5) is never reached and fields at one iteration are a snapshot. Both
+runs were continued to 3100 to measure that movement (rms difference / field range):
+
+```
+           cpu 3000 vs 3100   gpu 3000 vs 3100   cpu 3100 vs gpu 3100
+p          6.1e-3             2.5e-3             5.7e-3
+U          9.5e-3             6.7e-3             1.0e-2
+k          8.6e-3             6.8e-3             9.5e-3
+epsilon    1.9e-3             1.6e-3             2.1e-3
+nut        3.0e-2             2.3e-2             3.5e-2
+```
+
+The GPU run differs from foamRun by as much as foamRun differs from itself 100 iterations later. No
+sign of the pitzDaily escape: residual level and max nut match foamRun's to the end. The timing was
+taken once, with other programs running on the machine. Not checked: a converged comparison (needs
+the coupled solver or a case that settles under SIMPLE), and the atmospheric boundary-layer wall
+functions, which this tutorial does not use.
