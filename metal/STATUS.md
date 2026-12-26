@@ -392,3 +392,21 @@ Cases in `build/gateConv/{32,64}-{A,K}`.
   each block solve nears the single-precision floor and no relative reduction is left. Only
   `relTol 1e-4`, set in the case, ran to the end. Nothing was loosened in the port; a coupled case
   as upstream ships it can therefore stop on Metal where it converges on CUDA.
+
+### Double precision on Metal: probe of double-float arithmetic
+
+Metal has no 64-bit float (MTLDataType lists half, bfloat, float and 64-bit integers). A value can
+be held as an unevaluated sum of two floats (about 48 significand bits). `tests/ddProbe.cpp` computes
+the residual of a 4M-row tridiagonal system whose true residual is 5e-11 of the terms that cancel:
+
+```
+$ build/ddProbe prelude/gsPrelude.metal
+true residual / scale of the terms: 5.0e-11
+float        : error / scale 1.6e-07, 0.120 ms per residual of 4000000 rows
+double-float : error / scale 9.8e-15, 0.266 ms (2.2x float)
+ok    double-float resolves a residual that float cannot
+```
+
+So the extra digits survive the Metal compiler (safe math mode, `fma`) on this GPU, at 2.2 to 2.3
+times the time of the float kernel. The absolute times look too short for the memory moved and
+were not explained; the ratio was the same in three runs. Nothing in the solver uses this yet.

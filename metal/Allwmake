@@ -16,6 +16,7 @@ $CXX -fobjc-arc -c runtime/gsMetal.mm -o $B/gsMetal.o
 $CXX -c $B/gen/gsAmg.cuh.msl.cpp -o $B/gsAmgMsl.o
 $CXX tests/runtimeTest.cpp $B/gsMetal.o $FW -o $B/runtimeTest
 $CXX tests/mslCompile.cpp $B/gsMetal.o $FW -o $B/mslCompile
+$CXX tests/ddProbe.cpp $B/gsMetal.o $FW -o $B/ddProbe
 $CXX -I$B/gen -x c++ $B/gen/amgBench.cu -x none $B/gsAmgMsl.o $B/gsMetal.o $FW -o $B/amgBench
 $CXX -I$B/gen tests/amgCheck.cpp $B/gsAmgMsl.o $B/gsMetal.o $FW -o $B/amgCheck
 
