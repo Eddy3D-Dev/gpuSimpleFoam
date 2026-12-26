@@ -153,7 +153,7 @@ all of it. No upstream file is changed.
 ```
 $ python3 tools/test_cu2metal.py        ->  Ran 29 tests ... OK
 $ build/runtimeTest prelude/gsPrelude.metal   ->  all runtime tests passed
-$ build/mslCompile build/all/*.msl      ->  13 of 15 libraries compile
+$ build/mslCompile build/all/*.msl      ->  17 of 19 libraries compile
 ```
 
 Not done:
