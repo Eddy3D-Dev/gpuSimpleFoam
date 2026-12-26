@@ -12,16 +12,16 @@ of p and U.
     python3 gate.py --agree --sizes 32
 
 Needs a sourced OpenFOAM 14 and metal/Allwmake's libraries. The machine should
-be idle: the load is printed, and a run on a busy one is marked.
+be idle: what other processes use is sampled during each run and printed.
 """
 import argparse
 import math
-import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 HEAD = "FoamFile {{ format ascii; class {}; object {}; }}\n"
@@ -131,6 +131,26 @@ def analyse(log):
                 iter=(at[-1] - at[9])/(len(at) - 10), res=res)
 
 
+class Others(threading.Thread):
+    """Mean and largest CPU use (cores) of everything but the solver, meanwhile"""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.seen, self.stop = [], threading.Event()
+
+    def run(self):
+        while not self.stop.wait(3):
+            rows = subprocess.run(["ps", "-Ao", "pcpu=,comm="], capture_output=True, text=True).stdout.splitlines()
+            self.seen.append(sum(float(x.split(None, 1)[0]) for x in rows
+                                 if not re.search(r"foamRun|mpirun|orted|prterun", x))/100)
+
+    def __str__(self):
+        self.stop.set()
+        s = self.seen or [float("nan")]
+        return f"others used {sum(s)/len(s):.1f} cores on average, {max(s):.1f} at most" \
+            + ("  DISTURBED" if sum(s)/len(s) > 2.5 else "")
+
+
 def solve(c, np):
     """Mesh, run and (if parallel) reconstruct a case"""
     run(["blockMesh"], c, "log.blockMesh")
@@ -173,16 +193,17 @@ def main():
         if a.agree:
             agreement(work, n, a)
             continue
-        load = os.getloadavg()[0]
-        print(f"== {n}^3, {n**3} cells, load before {load:.1f}{'  BUSY' if load > 3 else ''}", flush=True)
+        print(f"== {n}^3, {n**3} cells", flush=True)
         out = {}
         for tag, solver in (("A", "GAMG"), ("B", "gpuAMG")):
             c = work/f"{n}-{tag}"
             make_case(c, n, a.iters, solver, a.smoother, a.np)
+            others = Others()
+            others.start()
             solve(c, a.np if tag == "A" else 1)
             r = out[tag] = analyse(c/"log.foamRun")
             print(f"{tag} {solver:6s} p solve {r['p']:8.1f} ms (min {r['pmin']:.1f}, max {r['pmax']:.1f}), "
-                  f"{r['its']:.1f} its; whole iteration {r['iter']:8.1f} ms", flush=True)
+                  f"{r['its']:.1f} its; whole iteration {r['iter']:8.1f} ms; {others}", flush=True)
             print("    last iteration, initial/final residuals: "
                   + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in r["res"].items()), flush=True)
         t = str(a.iters)
