@@ -9,6 +9,9 @@ B=build
 mkdir -p $B/gen $B/all
 CXX="clang++ -O3 -std=c++14 -mmacosx-version-min=15.0 -Wall -Wno-unused-function -Wno-unused-const-variable -Iruntime -Iruntime/thrust"
 FW="-framework Metal -framework Foundation"
+# the stress term as in the OpenFOAM at hand: multiplied by nuEff per cell in Eddy3D's, per face in the original
+stress=$WM_PROJECT_DIR/src/MomentumTransportModels/momentumTransportModels/linearViscousStress/linearViscousStress.C
+CXX="$CXX -DGS_CELL_DIVDEVTAU=$(grep -qs 'Sf(), -(this->alpha_' "$stress" && echo 1 || echo 0)"
 
 # upstream's sources, some kernels in a form this GPU runs faster
 mkdir -p $B/src

@@ -52,6 +52,8 @@ template<class T> inline T gsmShuffleDown(const T v, const uint o, const uint la
 #define __dadd_rn(a, b) ((a) + (b))
 #define nan(tag) gsReal(NAN)
 inline gsReal cbrt(const gsReal x) { return sign(x)*pow(abs(x), gsReal(1)/3); }
+// Metal's default tanh is 0 or NaN above 43, and kOmegaSST asks for up to 1e4
+#define tanh(x) precise::tanh(x)
 #define __shfl_sync(mask, v, lane) simd_shuffle(v, ushort(lane))
 
 // Upstream keeps the maximum of non-negative values as an atomic maximum of

@@ -461,7 +461,8 @@ Four changes in `metal/` (upstream untouched; `python3 tools/test_cu2metal.py` -
    `gsBlockAmg`'s `float` block V/K-cycle in a 48-bit restarted flexible GCR loop (scaling the
    residual vector entering the `float` cycle). `GS_FLOAT_KRYLOV=1` restores the `float` loops.
 3. **Cell-product `divDevTau` (`cu2metal.py`, `gsMetal.mm`).** `kUFaces` defaults to
-   `wf*nuO*sdO[j] + (1 - wf)*nuN*sdN[j]` (`GSM_CELL_DIVDEVTAU=1`; `GS_OF14_DIVDEVTAU=1` selects
+   `wf*nuO*sdO[j] + (1 - wf)*nuN*sdN[j]` (only in builds against such an OpenFOAM since 2026-12-27, see
+   "Against the released app"; `GSM_CELL_DIVDEVTAU=1`; `GS_OF14_DIVDEVTAU=1` selects
    stock OpenFOAM 14's `nuf*sd[j]`), matching macfoam's Eddy3D-patched `linearViscousStress.C`
    (OpenFOAM 12 discretisation). On one turbulent step with non-uniform `nut`, `U` `max|diff|/range`
    against macfoam `foamRun` drops 12x from `1.03e-3` to `8.69e-5`.
@@ -1068,3 +1069,41 @@ the CPU's part), `profile.sh` (where the main thread is, by `sample`), `quietrun
 objects as soon as the VM is quiet), `waits.sh` (`full.sh` without the clock), `gpuwhy.c` and `gpuwhy.py` (the clock and
 what limits it), `benchsum.py`, `cpu.sh`, `stat.py`, `cpustat.py`, `cmp.py`,
 `fields.py`, `vscpu.py`, `matrix.py`, `kernels.py`; `lib/old` is the library before all this work.
+
+## Against the released app (2026-12-27)
+
+Everything above was measured against the development OpenFOAM in `/Volumes/OpenFOAM`, whose `linearViscousStress.C`
+carries Eddy3D's change. The released macfoam app (`openfoam14`, 0.14.1) has OpenFOAM 14's own form, and so has upstream.
+
+**Stress term.** The port used Eddy3D's form unless `GS_OF14_DIVDEVTAU=1` was set, also for users of the released app.
+Now `Allwmake` takes the form of the OpenFOAM it builds against, and the variable still overrides it. The 105,446-cell
+urban case, 500 iterations, against the released `foamRun` on 8 cores:
+
+| Form in the port | wind speed at 1.75 m, mean / largest difference | `U`, largest / range | `p` |
+|---|---:|---:|---:|
+| Eddy3D's (before) | 1.2e-2 / 6.1e-1 m/s | 9.7e-2 | 2.0e-2 |
+| OpenFOAM 14's (now) | 7.1e-5 / 5.2e-4 m/s | 5.5e-4 | 1.1e-4 |
+
+Builds against the development OpenFOAM are as before: identical bits for `r105_500`, `r512_1` and `cav_nsums`.
+
+**kOmegaSST** stopped in its first iteration (`the omega equation has a non-finite residual before its solve`). Metal's
+default `tanh` is 0 at 44 and NaN from 45 on, with safe math too, and the blending functions ask for up to 1e4. The
+prelude now takes `precise::tanh`; `runtimeTest` checks it. No other model uses `tanh`.
+
+`pitzDailySteady` (12,225 cells, SIMPLEC, `upwind` for the turbulence), largest difference / range against the released
+`foamRun`:
+
+| | U | p | k | omega or epsilon | nut |
+|---|---:|---:|---:|---:|---:|
+| kOmegaSST, first iteration, solved to 1e-7 | 2.1e-5 | 2.1e-5 | 9.8e-5 | 6.8e-6 | 1.4e-3 |
+| kOmegaSST, 5 iterations from foamRun's flow at 300, to 1e-7 | 2.4e-5 | 7.1e-5 | 9.2e-6 | 7.1e-6 | 2.3e-5 |
+| kEpsilon, the same | 8.8e-6 | 3.0e-5 | 1.7e-6 | 4.3e-6 | 5.2e-6 |
+| kOmegaSST, 1500 iterations, the case's tolerances | 1.3e-2 | 3.4e-3 | 2.6e-1 | 1.0e-1 | 1.1e-2 |
+| two GPU runs of these 1500 iterations | 1.5e-2 | 3.6e-3 | 2.9e-1 | 9.3e-2 | 8.2e-3 |
+
+With `limitedLinear 1` for k and omega, 3 of 3 runs stop after 313 to 452 iterations with a non-finite omega;
+`foamRun` goes on. There too omega falls to its lower limit in the cells beside the step and then jumps, up to 3e8, in
+436 of the first 600 iterations. Reading (not proven): double precision survives these jumps, single precision overflows.
+
+Not checked: kOmegaSST with `F3`, with the low-Reynolds wall functions or on a wind case; macOS 15 and 26 themselves;
+any Mac but this one.

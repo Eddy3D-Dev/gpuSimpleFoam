@@ -704,7 +704,7 @@ id<MTLLibrary> library(gsmLibrary& lib)
         o.languageVersion = MTLLanguageVersion3_2;      // what macOS 15 ships
         o.mathMode = MTLMathModeSafe;                   // isfinite must work
         const char* of14Ddt = std::getenv("GS_OF14_DIVDEVTAU");
-        const int cellDdt = (of14Ddt && std::atoi(of14Ddt) != 0) ? 0 : 1;
+        const int cellDdt = of14Ddt ? std::atoi(of14Ddt) == 0 : GS_CELL_DIVDEVTAU;    // see Allwmake
         const char* noJStag = std::getenv("GS_NO_JACOBI_STAG");
         const int jacobiStag = (noJStag && std::atoi(noJStag) != 0) ? 0 : 1;
         o.preprocessorMacros = @{

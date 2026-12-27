@@ -51,6 +51,7 @@ struct Fin { device gsReal* v; device int* r; };
 kernel void kFinite(constant Fin& A [[buffer(0)]], GSM_KERNEL_PARAMS)
 {
     A.r[0] = isfinite(A.v[0]) ? 1 : 0; A.r[1] = isfinite(A.v[1]) ? 1 : 0; A.r[2] = isfinite(A.v[2]) ? 1 : 0;
+    A.r[3] = tanh(1e4f*A.v[0]) == 1 ? 1 : 0;
 }
 struct DetCancel { int n; device gsReal* sum; };
 kernel void kDetCancel(constant DetCancel& A [[buffer(0)]], device GsmRedBuf& gsm_red [[buffer(1)]], GSM_KERNEL_PARAMS)
@@ -174,11 +175,12 @@ int main(int argc, char** argv) try
         gsReal* v = gsmHostPtr(s);
         v[0] = 1; v[1] = INFINITY; v[2] = NAN;
         int* r;
-        CK(cudaMalloc(&r, 3*sizeof(int)));
+        CK(cudaMalloc(&r, 4*sizeof(int)));
         GS_LAUNCH(kFinite, 1, 1, 0, s, r);
         CK(cudaDeviceSynchronize());
         const int* q = gsmHostPtr(r);
         check(q[0] == 1 && q[1] == 0 && q[2] == 0, "isfinite is not optimised away");
+        check(q[3] == 1, "tanh of a large value is 1");
         CK(cudaFree(bad)); CK(cudaFree(s)); CK(cudaFree(r));
 
         const int nc = 1000000;
