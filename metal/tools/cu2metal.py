@@ -1087,7 +1087,7 @@ class Translator:
         # start(), again() and solve()'s last three: see gsMetal.h, used by tools/kernels.patch
         hook = (
             "void start(const gsReal* b, const gsReal* x) { if (!gsmUseFloatKrylov()) gsmAmgStartDD("
-            "dd_, lv_[0].n, lv_[0].ss, lv_[0].sc, lv_[0].vds, lv_[0].b, b, x); } "
+            "dd_, lv_[0].n, lv_[0].ss, lv_[0].sc, lv_[0].vds, lv_[0].b, b, x, opt_.batch); } "
             "bool again(const Result& r, const gsReal tolL1) const { "
             "return gsmUseFloatKrylov() ? r.converged : gsmAmgAgainDD(dd_, tolL1); } "
             "Result solve(const gsReal* b, gsReal* x, const gsReal tolL1, const int maxIter, "

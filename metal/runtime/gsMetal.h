@@ -170,6 +170,12 @@ inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaDeviceSynchr
 //  its end and includes what the phase before left queued.
 bool gsmPhaseTiming();
 
+//- Marks a place in the queue. gsmReadAtMark copies to the host as cudaMemcpy does, but
+//  waits only for what was launched before the last mark: what was launched since runs
+//  on while the host reads and decides. That work must leave alone what is read.
+void gsmMark();
+cudaError_t gsmReadAtMark(void* host, const void* device, size_t bytes);
+
 //- The columns sc of a SELL-32 matrix (ss: the starts of its slices) as 16-bit
 //  offsets from the row, if they all fit: 6 instead of 8 bytes to read per entry.
 //  Returns sc, with bit 0 set if it now holds shorts; cudaFree takes either.
@@ -204,11 +210,12 @@ struct gsmKrylovResult
 bool gsmUseFloatKrylov();
 
 void gsmAmgFreeDD(gsmAmgDD*& st);
-//- started: gsmAmgStartDD was called for this b and x.
+//- started: gsmAmgStartDD was called for this b and x, and nothing marked since.
 //  rate: the change of ln(residual) per batch in the last solve of this kind, 0 if
 //  unknown; updated here. As many batches as it says are needed go to the GPU at once;
 //  those after the one that converges change nothing.
-//  after: launches what the caller wants to know of x, so that the last wait covers it
+//  after: launches what the caller wants to know of x, calls gsmMark(), and may then
+//  launch what the GPU can do while the host reads. Called whenever x was written.
 gsmKrylovResult gsmAmgSolveDD
 (
     gsmAmgDD*& st, int n, const int* ss, const int* sc, const gsReal* vds,
@@ -217,12 +224,13 @@ gsmKrylovResult gsmAmgSolveDD
     void (*runVcycle)(void*), void* ctx,
     bool started = false, float* rate = nullptr, const std::function<void()>& after = nullptr
 );
-//- Launches the residual that gsmAmgSolveDD starts from, so that one wait covers it
-//  and whatever was launched before
+//- Launches the residual that gsmAmgSolveDD starts from and a mark, so that one wait
+//  covers it and whatever was launched before; then the first batch, ahead iterations,
+//  unless this is the first solve. If x turns out to need none, they are dropped.
 void gsmAmgStartDD
 (
     gsmAmgDD*& st, int n, const int* ss, const int* sc, const gsReal* vds,
-    float* vcycB, const gsReal* b, const gsReal* x
+    float* vcycB, const gsReal* b, const gsReal* x, int ahead = 0
 );
 //- Did the last solve converge, and would another one of the same system, to tolL1,
 //  find anything to do?

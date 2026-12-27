@@ -2,6 +2,7 @@
 //   runtimeTest path/to/gsPrelude.metal
 #include "gsMetal.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -311,6 +312,32 @@ int main(int argc, char** argv) try
             CK(cudaFree(c));
         }
         CK(cudaFree(ss));
+    }
+    {
+        // reading at a mark waits for what was launched before it, not for the rest
+        const int n = 1 << 24;
+        int *v, *w;
+        CK(cudaMalloc(&v, 1024));
+        CK(cudaMalloc(&w, size_t(n)*4));
+        CK(cudaMemset(v, 0, 1024));
+        CK(cudaMemset(w, 0, size_t(n)*4));
+        CK(cudaDeviceSynchronize());
+        GS_LAUNCH(kMulAdd, 1, 256, 0, 256, v, 1, 7);
+        gsmMark();
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ms = [&]{ return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+        for (int r = 0; r < 100; r++) GS_LAUNCH(kMulAdd, (n + 255)/256, 256, 0, n, w, 1, 1);
+        int got = 0, last = 0;
+        CK(gsmReadAtMark(&got, v + 255, 4));
+        const double early = ms();
+        CK(gsmReadAtMark(&got, v + 255, 4));
+        CK(cudaMemcpy(&last, w + n - 1, 4, cudaMemcpyDeviceToHost));
+        const double all = ms();
+        char line[96];
+        std::snprintf(line, sizeof line, "a read at a mark: %.1f ms, the work launched after it: %.1f ms", early, all);
+        check(got == 7 && last == 100 && early < 0.5*all, line);
+        CK(cudaFree(v));
+        CK(cudaFree(w));
     }
     {
         int* v;

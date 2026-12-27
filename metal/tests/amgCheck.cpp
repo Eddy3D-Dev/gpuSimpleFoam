@@ -207,7 +207,7 @@ int main(int argc, char** argv) try
             amg.start(db, x);
             const long waits = gsmStats().waits;
             bool behind = false;
-            const gsamg::Result c = amg.solve(db, x, gsReal(1e-4*r0), 200, true, &rate, [&]{ behind = true; });
+            const gsamg::Result c = amg.solve(db, x, gsReal(1e-4*r0), 200, true, &rate, [&]{ behind = true; gsmMark(); });
             std::printf("  started ahead: %d its, %ld waits\n", c.iters, gsmStats().waits - waits);
             GSAMG_CUDA(cudaMemcpy(xk.data(), x, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
             // nothing left to do for a looser tolerance, something for a tighter one
@@ -215,6 +215,11 @@ int main(int argc, char** argv) try
             if (!a.iters) { a = c; first = xk; }
             else if (bits) good = good && a.iters == c.iters && a.r == c.r && !std::memcmp(first.data(), xk.data(), n*sizeof(gsReal));
         }
+        // the first batch runs before r0 is known: nothing of it is left if x needed none
+        amg.start(db, x);
+        const gsamg::Result none = amg.solve(db, x, gsReal(1e-2*r0), 200, true, &rate, [&]{ good = false; });
+        GSAMG_CUDA(cudaMemcpy(xk.data(), x, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
+        good = good && !none.iters && !none.converged && (!bits || !std::memcmp(first.data(), xk.data(), n*sizeof(gsReal)));
         // the final check is what the next solve starts from
         if (bits) good = good && amg.solve(db, x, gsReal(1e-2*r0), 200).r0 == a.r;
         std::printf("  solves started ahead%s%s\n", bits ? " give the same bits" : "", good ? "" : "  WRONG");

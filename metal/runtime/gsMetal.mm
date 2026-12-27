@@ -525,6 +525,7 @@ struct Runtime
     id<MTLCommandBuffer> cb;                // open, or nil
     id<MTLComputeCommandEncoder> enc;
     id<MTLCommandBuffer> last;              // last committed, not waited for
+    id<MTLCommandBuffer> mark;              // gsmMark's, not waited for
     id<MTLComputePipelineState> bound;
     std::vector<__strong id<MTLCommandBuffer>> inFlight;
     std::map<uint64_t, Arena> arenas;       // by GPU base address
@@ -538,7 +539,7 @@ struct Runtime
     double busy = 0, waiting = 0;           // GPU run time; host time in a wait
     struct KernelTime { long n = 0; double gpu = 0, threads = 0; };
     std::map<std::string, KernelTime> perKernel;
-    const char* lastName = "";              // of the last launch
+    const char *lastName = "", *markName = "";      // of the last launch, and before the mark
     std::map<std::string, std::pair<long, double>> waitsAfter;
     bool reproducible = false;              // GS_REPRODUCIBLE: see scatterInOrder
     std::map<const void*, InOrder> inOrder; // by the address of the map
@@ -589,34 +590,44 @@ struct Runtime
 
     bool sync()
     {
+        commit();
+        return wait(last);
+    }
+
+    //- Wait for c (in flight, or nil) and what was committed before it
+    bool wait(const id<MTLCommandBuffer> c)
+    {
         @autoreleasepool
         {
-            commit();
-            if (last)
+            if (c)
             {
                 const auto w0 = std::chrono::steady_clock::now();
-                [last waitUntilCompleted];
+                [c waitUntilCompleted];
                 n.waits++;
                 const double w = std::chrono::duration<double>
                     (std::chrono::steady_clock::now() - w0).count();
                 waiting += w;
                 if (prof == 1 && ticks >= profFrom)
                 {
-                    auto& a = waitsAfter[lastName];
+                    auto& a = waitsAfter[c == last ? lastName : markName];
                     a.first++;
                     a.second += w;
                 }
-                for (id<MTLCommandBuffer> c : inFlight)
+                size_t done = 0;
+                for (bool more = true; more; done++)
                 {
-                    busy += c.GPUEndTime - c.GPUStartTime;
-                    if (c.error && failure.empty())
+                    const id<MTLCommandBuffer> b = inFlight[done];
+                    more = b != c;
+                    if (b == mark) mark = nil;
+                    busy += b.GPUEndTime - b.GPUStartTime;
+                    if (b.error && failure.empty())
                     {
                         failure = std::string("gsMetal: GPU error: ")
-                            + c.error.localizedDescription.UTF8String;
+                            + b.error.localizedDescription.UTF8String;
                     }
                 }
-                inFlight.clear();
-                last = nil;
+                inFlight.erase(inFlight.begin(), inFlight.begin() + done);
+                if (c == last) last = nil;
                 commitAt = kCommitFirst;
             }
         }
@@ -1120,6 +1131,27 @@ cudaError_t cudaDeviceSynchronize()
 }
 
 
+void gsmMark()
+{
+    rt().commit();
+    rt().mark = rt().last;
+    rt().markName = rt().lastName;
+}
+
+
+cudaError_t gsmReadAtMark(void* host, const void* device, const size_t bytes)
+{
+    Runtime& r = rt();
+    const void* h = r.host(device, bytes);
+    if (!h) return cudaErrorInvalidValue;
+    if (r.capture) return cudaErrorNotSupported;
+    r.commit();
+    if (!r.wait(r.mark)) return cudaErrorLaunchFailure;
+    std::memcpy(host, h, bytes);
+    return cudaSuccess;
+}
+
+
 bool gsmPhaseTiming()
 {
     const char* e = std::getenv("GS_PHASE_TIMING");
@@ -1249,6 +1281,7 @@ struct gsmAmgDD
     float* vcycOut = nullptr;
     cudaGraphExec_t vcycGraph = nullptr;
     cudaGraphExec_t stepGraph = nullptr, dirGraph = nullptr;
+    int ahead = 0;              // iterations that gsmAmgStartDD launched
     double rOut = 0;            // of the last solve: the residual of the x it wrote
     bool converged = false;
 };
@@ -1268,10 +1301,30 @@ void gsmAmgFreeDD(gsmAmgDD*& st)
     st = nullptr;
 }
 
+namespace
+{
+    //- The iterations from .. from + its - 1. The V-cycle and the direction open an
+    //  iteration: a solve that has converged ends with the step
+    void iterateDD(gsmAmgDD* st, const int from, const int its)
+    {
+        for (int k = from; k < from + its; k++)
+        {
+            if (k > 0) ckDd(cudaGraphLaunch(st->dirGraph, nullptr), "launch cg direction");
+            else
+            {
+                ckDd(cudaGraphLaunch(st->vcycGraph, nullptr), "launch first vcycle");
+                const DdCgZArgs aZ0 = {st->vcycOut, st->r, nullptr, st->p, st->sc, st->n, 1, 0, 0};
+                gsmLaunch(kCgZDD, nbDd(st->n), 256, &aZ0);
+            }
+            ckDd(cudaGraphLaunch(st->stepGraph, nullptr), "launch cg step");
+        }
+    }
+}
+
 void gsmAmgStartDD
 (
     gsmAmgDD*& st, const int n, const int* ss, const int* sc, const gsReal* vds,
-    float* vcycB, const gsReal* b, const gsReal* x
+    float* vcycB, const gsReal* b, const gsReal* x, const int ahead
 )
 {
     if (!st || st->n != n)
@@ -1283,7 +1336,7 @@ void gsmAmgStartDD
         ckDd(cudaMalloc(&st->r, size_t(n)*sizeof(gsddHost)), "alloc r");
         ckDd(cudaMalloc(&st->p, size_t(n)*sizeof(gsddHost)), "alloc p");
         ckDd(cudaMalloc(&st->Ap, size_t(n)*sizeof(gsddHost)), "alloc Ap");
-        ckDd(cudaMalloc(&st->sc, 8*sizeof(gsddHost)), "alloc sc");
+        ckDd(cudaMalloc(&st->sc, 9*sizeof(gsddHost)), "alloc sc");
     }
 
     const long grid = nbDd(n);
@@ -1292,6 +1345,11 @@ void gsmAmgStartDD
     ckDd(cudaMemset(st->sc, 0, 8*sizeof(gsddHost)), "zero sc");
     const DdCgResArgs aRes = {ss, sc, vds, b, st->x, st->r, vcycB, st->sc, n, 0};
     gsmLaunch(kCgResDD, grid, 256, &aRes);
+    // to where the iterations leave it alone
+    ckDd(cudaMemcpy(st->sc + 8, st->sc + 3, sizeof(gsddHost), cudaMemcpyDeviceToDevice), "keep r0");
+    gsmMark();
+    st->ahead = st->dirGraph ? ahead : 0;
+    iterateDD(st, 0, st->ahead);
 }
 
 bool gsmAmgAgainDD(const gsmAmgDD* st, const float tolL1)
@@ -1309,14 +1367,14 @@ gsmKrylovResult gsmAmgSolveDD
     const bool started, float* rate, const std::function<void()>& after
 )
 {
-    if (!started) gsmAmgStartDD(st, n, ss, sc, vds, vcycB, b, x);
+    if (!started || st->ahead > maxIter) gsmAmgStartDD(st, n, ss, sc, vds, vcycB, b, x);
     const long grid = nbDd(n);
 
     gsddHost hSc[8] = {};
-    ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r0");
+    ckDd(gsmReadAtMark(hSc, st->sc + 8, sizeof(gsddHost)), "read r0");
 
     gsmKrylovResult res = {0, 0.0, 0.0, false, true};
-    res.r0 = res.r = fromDd(hSc[3]);
+    res.r0 = res.r = fromDd(hSc[0]);
     st->converged = false;
     if (!std::isfinite(res.r0))
     {
@@ -1341,12 +1399,6 @@ gsmKrylovResult gsmAmgSolveDD
         st->vcycOut = *vcycXPtr;
     }
 
-    ckDd(cudaGraphLaunch(st->vcycGraph, nullptr), "launch first vcycle");
-    const DdCgZArgs aZ0 = {st->vcycOut, st->r, nullptr, st->p, st->sc, n, 1, 0, 0};
-    gsmLaunch(kCgZDD, grid, 256, &aZ0);
-
-    // the V-cycle and the direction belong to the next step: a solve that has
-    // converged ends with the step
     if (!st->stepGraph)
     {
         cudaGraph_t g = nullptr;
@@ -1373,22 +1425,18 @@ gsmKrylovResult gsmAmgSolveDD
         ckDd(cudaGraphDestroy(g), "destroy cg direction graph");
     }
 
-    int ahead = 1, launched = 0;
-    if (rate && *rate < 0) ahead = int(std::ceil(std::min(100.0, std::log(tolL1/res.r0)/ *rate)));
+    int batches = 1, launched = 0;
+    if (rate && *rate < 0) batches = int(std::ceil(std::min(100.0, std::log(tolL1/res.r0)/ *rate)));
     do
     {
         do
         {
-            const int its = std::max(1, std::min(batch, maxIter - launched));
-            for (int k = 0; k < its; k++)
-            {
-                if (launched + k > 0) ckDd(cudaGraphLaunch(st->dirGraph, nullptr), "launch cg direction");
-                ckDd(cudaGraphLaunch(st->stepGraph, nullptr), "launch cg step");
-            }
+            const int its = !launched && st->ahead ? st->ahead : std::max(1, std::min(batch, maxIter - launched));
+            if (launched || !st->ahead) iterateDD(st, launched, its);
             launched += its;
             const DdCgCheckArgs aS = {st->sc, tolL1, its};
             gsmLaunch(kCgCheckDD, 1, 1, &aS);
-        } while (--ahead > 0 && launched < maxIter);
+        } while (--batches > 0 && launched < maxIter);
 
         const DdWriteResArgs aW = {ss, sc, vds, b, st->x, x, st->sc, n, 0};
         gsmLaunch(kWriteResDD, grid, 256, &aW);
@@ -1396,7 +1444,8 @@ gsmKrylovResult gsmAmgSolveDD
         const DdWriteResArgs aC = {ss, sc, vds, b, st->x, x, st->sc, n, 1};
         gsmLaunch(kCheckResDD, grid, 256, &aC);
         if (after) after();
-        ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r");
+        else gsmMark();
+        ckDd(gsmReadAtMark(hSc, st->sc, 8*sizeof(gsddHost)), "read r");
     } while (hSc[7].hi == 0.0f && launched < maxIter);
 
     const double rDd = fromDd(hSc[4]);

@@ -10,6 +10,9 @@ cell's neighbours in 16 bits, as offsets from the cell (m.cfNbr16), if they fit.
 In gpuSimple.cu the pressure corrector waits for the GPU less often: what does not
 depend on a value read back is launched before the read, upstream's residual goes to
 the GPU behind the solve, and a pass that would find nothing to do is not started.
+While the host reads a residual, the GPU goes on (gsmMark in runtime/gsMetal.h) with
+the solver's first iterations, or with what follows from the new p: that is launched
+again if the solve goes on, and overwrites only what it computes.
 The hierarchy is refreshed once per iteration, since the correctors differ in the
 right-hand side only, and the first one takes grad(p) from the predictor.
 p, its iteration counts and the printed residuals are the same.
@@ -187,7 +190,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      double totalV;
 --- a/gpuSimple.cu
 +++ b/gpuSimple.cu
-@@ -213,9 +213,22 @@
+@@ -213,6 +213,9 @@
          GS_CUDA(cudaMemsetAsync(acc, 0, 2*sizeof(double)));
      }
  
@@ -197,31 +200,35 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      //- OpenFOAM's normalised residual of diag/upper/lower x = b (sum(x)
      //  stays on the device: one copy back)
      double residual
-+    (
-+        const double* diag, const double* upper, const double* lower,
-+        const double* x, const int stride, const int k, const double* b
-+    )
-+    {
+@@ -221,11 +224,26 @@
+         const double* x, const int stride, const int k, const double* b
+     )
+     {
 +        residualLaunch(diag, upper, lower, x, stride, k, b);
 +        return residualRead();
 +    }
 +
 +    void residualLaunch
-     (
-         const double* diag, const double* upper, const double* lower,
-         const double* x, const int stride, const int k, const double* b
-@@ -224,6 +237,10 @@
++    (
++        const double* diag, const double* upper, const double* lower,
++        const double* x, const int stride, const int k, const double* b
++    )
++    {
          GS_CUDA(cudaMemsetAsync(racc, 0, 4*sizeof(double)));
          kSum<<<blocks(m.nC), TPB>>>(m.nC, x, stride, k, racc);
          kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, racc, racc + 2);
++        gsmMark();
 +    }
 +
 +    double residualRead()
 +    {
          double h[2];
-         GS_CUDA(cudaMemcpy(h, racc + 2, 2*sizeof(double), cudaMemcpyDeviceToHost));
+-        GS_CUDA(cudaMemcpy(h, racc + 2, 2*sizeof(double), cudaMemcpyDeviceToHost));
++        GS_CUDA(gsmReadAtMark(h, racc + 2, 2*sizeof(double)));
          const double r = h[0], nf = h[1];
-@@ -683,6 +700,17 @@
+         lastNf = nf + 1e-20;
+         return r/(nf + 1e-20);
+@@ -683,6 +701,17 @@
              cfNbr[q] = e >= 0 ? h.neighbour[e] : h.owner[~e];
          }
          m.cfNbr = s.track(dcopy(cfNbr.data(), cfNbr.size()));
@@ -239,18 +246,20 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      }
      m.cbStart = s.track(dcopy(cbStart.data(), cbStart.size()));
      m.cbFace = s.track(dcopy(cbFace.data(), cbFace.size()));
-@@ -1771,7 +1799,9 @@
+@@ -1771,7 +1800,11 @@
  static void gsPressureSolve
  (
      gsSolverImpl& s, gsReport* rep, const double r0, const double tol,
 -    const double relTol, const int maxIter, double& r, int& its, double& tSolve, double& tSetup
 +    const double relTol, const int maxIter, double& r, int& its, double& tSolve, double& tSetup,
 +    const bool started = false,     // the hierarchy is refreshed, and amg->start() called
-+    double* rate = nullptr          // of the first pass: see gsMetal.h, gsmAmgSolveDD
++    double* rate = nullptr,         // of the first pass: see gsMetal.h, gsmAmgSolveDD
++    const std::function<void()>& next = nullptr     // launched whenever p was written, while the
++                                                    // residuals are read: leaves p, pB and racc alone
  )
  {
      const DMesh& m = s.m;
-@@ -1807,7 +1837,7 @@
+@@ -1807,7 +1840,7 @@
              s.amg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, s.vals);
              rep->pSetups++;
          }
@@ -259,13 +268,13 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          {
              s.amg->refresh();
          }
-@@ -1818,14 +1848,17 @@
+@@ -1818,14 +1851,17 @@
          for (int pass = 0; pass < 5 && r > target && its < maxIt; pass++)
          {
              const gsamg::Result res =
 -                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its);
 +                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its, started && !pass, pass ? nullptr : rate,
-+                    [&]{ s.residualLaunch(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB); });
++                    [&]{ s.residualLaunch(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB); if (next) next(); });
              its += res.iters;
              if (!res.finite)
              {
@@ -280,17 +289,26 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          }
      };
  
-@@ -2131,7 +2164,8 @@
-             const int useCorr = ctl.laplacianCorrected ? 1 : 0;
-             if (useCorr)
-             {
+@@ -2126,14 +2162,12 @@
+         kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
+ 
+         double tSolve = 0, tSetup = 0;
++        const int useCorr = ctl.laplacianCorrected ? 1 : 0;
++        // the first corrector's grad(p) is the predictor's, unless kTotalPB changed pb
++        if (useCorr && s.nPTot > 0) kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
++        if (useCorr) kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, rA, s.gp, s.p, s.fcP);
+         for (int corr = 0; corr <= ctl.nNonOrthCorr; corr++)
+         {
+-            const int useCorr = ctl.laplacianCorrected ? 1 : 0;
+-            if (useCorr)
+-            {
 -                kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
-+                // the first corrector's is the predictor's, unless kTotalPB changed pb
-+                if (corr > 0 || s.nPTot > 0) kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
-                 kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, rA, s.gp, s.p, s.fcP);
-             }
+-                kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, rA, s.gp, s.p, s.fcP);
+-            }
              kPCells<<<blocks(m.nC), TPB>>>
-@@ -2141,14 +2175,24 @@
+             (
+                 m, ctl, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, useCorr, s.pic, s.pbc,
+@@ -2141,37 +2175,56 @@
              );
              s.sync();
  
@@ -313,26 +331,59 @@ To change it, edit build/src after a build, then in metal/, for each file f here
              double r = r0;
              int its = 0;
 -            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup);
-+            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup, started, &s.pRate[corr & 7]);
-             if (corr == ctl.nNonOrthCorr)
+-            if (corr == ctl.nNonOrthCorr)
++            // what follows from the new p: the last corrector's fluxes and continuity
++            // errors (OpenFOAM's, deltaT 1), or the next one's correction
++            bool launched = false;
++            const auto next = [&]
              {
-                 rep->pFinal = r;
-@@ -2168,10 +2212,10 @@
-         // continuity errors (OpenFOAM's, deltaT 1)
-         s.zeroAcc();
-         kContinuity<<<blocks(m.nC), TPB>>>(m, s.phi, s.phiB, s.acc);
+-                rep->pFinal = r;
+                 kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
+-                kFlux<<<blocks(m.nF), TPB>>>(m, s.phiHbyA, s.gP, s.fcP, useCorr, s.p, s.phi);
+-                kBFlux<<<blocks(m.nB), TPB>>>(m, s.phiHbyAB, s.pic, s.pbc, s.p, s.phiB);
+-            }
+-            else
+-            {
+-                kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
+-            }
++                if (corr == ctl.nNonOrthCorr)
++                {
++                    kFlux<<<blocks(m.nF), TPB>>>(m, s.phiHbyA, s.gP, s.fcP, useCorr, s.p, s.phi);
++                    kBFlux<<<blocks(m.nB), TPB>>>(m, s.phiHbyAB, s.pic, s.pbc, s.p, s.phiB);
++                    s.zeroAcc();
++                    kContinuity<<<blocks(m.nC), TPB>>>(m, s.phi, s.phiB, s.acc);
++                }
++                else if (useCorr)
++                {
++                    kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
++                    kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, rA, s.gp, s.p, s.fcP);
++                }
++                launched = true;
++            };
++            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup, started, &s.pRate[corr & 7], next);
++            if (!launched) next();
++            if (corr == ctl.nNonOrthCorr) rep->pFinal = r;
+             rep->pIters += its;
+         }
+         s.sync();
+         const auto t2 = clock::now();
+ 
+-        // continuity errors (OpenFOAM's, deltaT 1)
+-        s.zeroAcc();
+-        kContinuity<<<blocks(m.nC), TPB>>>(m, s.phi, s.phiB, s.acc);
 -        double cl, cg;
 -        s.readAcc(cl, cg);
 -        rep->contLocal = cl/m.totalV;
 -        rep->contGlobal = cg/m.totalV;
-+        // only reported: read once the turbulence equations have waited anyway
++        // the continuity errors are only reported: read once the turbulence equations have
++        // waited anyway
 +        const bool turbulence = ctl.turbulence && !s.deferTurbulence;
 +        double cont[2];
 +        if (!turbulence) s.readAcc(cont[0], cont[1]);
  
          // ------------------------------------------------ correctors
          if (ctl.alphaP > 0)
-@@ -2200,11 +2244,14 @@
+@@ -2200,11 +2253,14 @@
          s.sync();
          const auto t3 = clock::now();
  
