@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <deque>
 #include <dispatch/dispatch.h>
+#include <future>
 
 namespace
 {
@@ -42,15 +43,10 @@ struct gsaArrays
     }
 };
 
-//- The solver's array v, in the memory that the CPU and the GPU share, widened
-//  into the caller's by all cores. The getters below do what upstream's do, but
-//  the copy that those make is most of the time they take: with function objects
-//  the front end calls them in every iteration
-void gsaWiden(double* d, const gsReal* v, const size_t n)
+//- n values from v to d on all cores
+template<class To> void gsaCopy(To* d, const gsReal* v, const size_t n)
 {
     if (!n) return;
-    if (cudaDeviceSynchronize() != cudaSuccess) throw std::string("gsAdapter: the GPU failed");
-    v = gsmHostPtr(v);
     if (!d || !v) throw std::string("gsAdapter: no such field");
     const size_t part = 1 << 16;
     dispatch_apply((n + part - 1)/part, DISPATCH_APPLY_AUTO, ^(const size_t j)
@@ -75,6 +71,55 @@ struct gsSolverImpl
     gsf_gsSolver s = nullptr;
     size_t nC = 0, nF = 0, nB = 0;
     double coupledRelTol = 0;
+
+    // The front end reads the fields of an iteration and then works with them
+    // (function objects, writing) before it asks for the next one, which
+    // depends on nothing but the solver's own state. So the first read copies
+    // all that can be read, the GPU goes on with the next iteration, and every
+    // read is answered from the copy until that iteration is asked for. The one
+    // begun after the last iteration of a run is thrown away.
+    enum Field { U, p, phi, phiB, k, eps, nut, nutB, nFields };
+    typedef std::pair<int, gsf_gsReport> Iterated;
+    bool iterated = false;              //!< and nothing read or set since
+    std::future<Iterated> ahead;
+    std::vector<gsReal> copy[nFields];
+
+    static Iterated iterate(gsf_gsSolver s)
+    {
+        const NoFpTraps noTraps;
+        Iterated r = {};
+        r.first = gsf_gsIterate(s, &r.second);
+        gsmProfTick("iterate");
+        return r;
+    }
+
+    //- The solver, for all but reading and iterating
+    gsf_gsSolver idle()
+    {
+        if (ahead.valid()) throw std::string("gsAdapter: the next iteration is running already");
+        iterated = false;
+        return s;
+    }
+
+    void read(const Field i, double* to)
+    {
+        const size_t n[] = {3*nC, nC, nF, nB, nC, nC, nC, nB};
+        if (!ahead.valid())
+        {
+            const gsReal* from[] = {s->U, s->p, s->phi, s->phiB, s->tk, s->teps, s->tnut, s->tnutb};
+            if (cudaDeviceSynchronize() != cudaSuccess) throw std::string("gsAdapter: the GPU failed");
+            if (!iterated) return gsaCopy(to, gsmHostPtr(from[i]), n[i]);
+            for (int j = 0; j < nFields; j++)
+            {
+                if (!from[j]) continue;             // laminar
+                copy[j].resize(n[j]);
+                gsaCopy(copy[j].data(), gsmHostPtr(from[j]), n[j]);
+            }
+            iterated = false;
+            ahead = std::async(std::launch::async, iterate, s);
+        }
+        gsaCopy(to, copy[i].empty() ? nullptr : copy[i].data(), n[i]);
+    }
 };
 
 
@@ -129,6 +174,7 @@ void gsDestroy(gsSolver s)
 {
     if (!s) return;
     const NoFpTraps noTraps;
+    if (s->ahead.valid()) s->ahead.wait();
     gsf_gsDestroy(s->s);
     delete s;
 }
@@ -146,7 +192,7 @@ int gsSetFields
         gsaArrays mem;
         return gsf_gsSetFields
         (
-            s->s, mem.real(U, 3*s->nC), mem.real(p, s->nC), mem.real(phi, s->nF + s->nB),
+            s->idle(), mem.real(U, 3*s->nC), mem.real(p, s->nC), mem.real(phi, s->nF + s->nB),
             mem.real(UBoundary, 3*s->nB), mem.real(pBoundary, s->nB)
         );
     });
@@ -169,11 +215,10 @@ int gsIterate(gsSolver s, gsReport* report)
             );
         }
         told = true;
-        gsf_gsReport r = {};
-        const int rc = gsf_gsIterate(s->s, &r);
-        gsmProfTick("iterate");
-        toDouble(r, *report);
-        return rc;
+        const auto r = s->ahead.valid() ? s->ahead.get() : s->iterate(s->s);
+        s->iterated = true;
+        toDouble(r.second, *report);
+        return r.first;
     });
 }
 
@@ -183,10 +228,10 @@ int gsGetFields(gsSolver s, double* U, double* p, double* phi)
     adapterError_.clear();
     return guarded<int>(1, [&]
     {
-        gsaWiden(U, s->s->U, 3*s->nC);
-        gsaWiden(p, s->s->p, s->nC);
-        gsaWiden(phi, s->s->phi, s->nF);
-        gsaWiden(phi + s->nF, s->s->phiB, s->nB);
+        s->read(s->U, U);
+        s->read(s->p, p);
+        s->read(s->phi, phi);
+        s->read(s->phiB, phi + s->nF);
         return 0;
     });
 }
@@ -204,7 +249,7 @@ int gsSetTurbulence
         gsaArrays mem;
         return gsf_gsSetTurbulence
         (
-            s->s, mem.real(k, s->nC), mem.real(eps, s->nC), mem.real(nut, s->nC),
+            s->idle(), mem.real(k, s->nC), mem.real(eps, s->nC), mem.real(nut, s->nC),
             mem.real(kB, s->nB), mem.real(epsB, s->nB), mem.real(nutB, s->nB)
         );
     });
@@ -216,9 +261,9 @@ int gsGetTurbulence(gsSolver s, double* k, double* eps, double* nut)
     adapterError_.clear();
     return guarded<int>(1, [&]
     {
-        gsaWiden(k, s->s->tk, s->nC);
-        gsaWiden(eps, s->s->teps, s->nC);
-        gsaWiden(nut, s->s->tnut, s->nC);
+        s->read(s->k, k);
+        s->read(s->eps, eps);
+        s->read(s->nut, nut);
         return 0;
     });
 }
@@ -229,7 +274,7 @@ int gsGetNutBoundary(gsSolver s, double* nutB)
     adapterError_.clear();
     return guarded<int>(1, [&]
     {
-        gsaWiden(nutB, s->s->tnutb, s->nB);
+        s->read(s->nutB, nutB);
         return 0;
     });
 }
@@ -241,7 +286,7 @@ int gsSetTotalPressure(gsSolver s, int n, const int* faces, const double* p0)
     return guarded<int>(1, [&]
     {
         gsaArrays mem;
-        return gsf_gsSetTotalPressure(s->s, n, faces, mem.real(p0, n));
+        return gsf_gsSetTotalPressure(s->idle(), n, faces, mem.real(p0, n));
     });
 }
 
@@ -266,7 +311,7 @@ int gsCoupledInit(gsSolver s, const gsCoupledControls* ctrl)
         gsf_gsCoupledControls c;
         toReal(*ctrl, c, mem);
         s->coupledRelTol = ctrl->relTol;
-        return gsf_gsCoupledInit(s->s, &c);
+        return gsf_gsCoupledInit(s->idle(), &c);
     });
 }
 
@@ -276,7 +321,7 @@ int gsCoupledAssemble(gsSolver s, gsCoupledReport* report)
     return guarded<int>(1, [&]
     {
         gsf_gsCoupledReport r = {};
-        const int rc = gsf_gsCoupledAssemble(s->s, &r);
+        const int rc = gsf_gsCoupledAssemble(s->idle(), &r);
         if (report) toDouble(r, *report);
         return rc;
     });
@@ -292,7 +337,7 @@ int gsCoupledSolve(gsSolver s, gsCoupledReport* report, gsReport* turbulence)
         gsf_gsCoupledReport r = {};
         gsf_gsReport t = {};
         if (report) toReal(*report, r, mem);
-        const int rc = gsf_gsCoupledSolve(s->s, &r, turbulence ? &t : nullptr);
+        const int rc = gsf_gsCoupledSolve(s->idle(), &r, turbulence ? &t : nullptr);
         if (rc && r.solverFellBack)
         {
             // upstream repeats a failed gpuAMG solve with AmgX, which this build does not have
