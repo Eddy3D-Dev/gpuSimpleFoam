@@ -695,6 +695,11 @@ class Translator:
         ps = self.params(ptoks, item)
         used = {t.text for t in body if t.kind == "id"}
         reduces = bool(used & PRELUDE_TG)
+        # room for the values of the largest reduction (gsm_blockAddNDet)
+        size = "512"
+        for n in re.findall(r"\b(?:blockAddN|warpAddN)\s*<([^>]+)>", text_of(body)):
+            if not (n.isdigit() and 128*int(n) <= 512):
+                size = f"(128*({n}) > {size} ? 128*({n}) : {size})"
         body, decls = self.expand(self.local_pointers(self.unroll(body, item)), item)
         out = []
         red_arg = ", device GsmRedBuf& gsm_red [[buffer(1)]]" if reduces else ""
@@ -706,7 +711,7 @@ class Translator:
             for n, v in zip(item.template or (), values):
                 out.append(f"    enum {{ {n} = {v} }};\n")
             if reduces:
-                out.append("    threadgroup float2 gsm_tg[512];\n")
+                out.append(f"    threadgroup float2 gsm_tg[{size}];\n")
                 out.append("    uint gsm_rslot = 0;\n")
                 out.append("    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }\n")
             out += [f"    {d}\n" for d in decls]

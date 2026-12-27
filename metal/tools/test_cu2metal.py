@@ -130,6 +130,9 @@ class Kernels(unittest.TestCase):      # rules 4 and 7
         self.assertIn("threadgroup float2 gsm_tg[512];", msl)
         self.assertIn("gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, 1.0, &s[0]);", msl)
         self.assertIn("nullptr, true}", host)
+        for n, size in ("4", "512"), ("9", "(128*(9) > 512 ? 128*(9) : 512)"), ("3*Q", "(128*(3*Q) > 512 ? 128*(3*Q) : 512)"):
+            _, msl, _ = tr("const int Q = 2; __global__ void kA(double* s) { double v[%s]; blockAddN<%s>(v, s, v); }" % (n, n))
+            self.assertIn(f"threadgroup float2 gsm_tg[{size}];", msl)
 
     def test_kufaces_cell_divdevtau(self):
         src = ("__device__ inline void sDotDev2T(const double* S, const double* G, double* o) { o[0] = S[0]*G[0]; }\n"

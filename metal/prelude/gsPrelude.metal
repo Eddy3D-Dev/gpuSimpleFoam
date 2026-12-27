@@ -279,17 +279,6 @@ inline void gsm_blockAdd2
     gsm_blockAdd(tg, lane, simd, b, acc + 1);
 }
 
-inline void gsm_blockAdd2Det
-(
-    threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
-    const uint bid, const uint grid, const uint lane, const uint simd,
-    const gsReal a, const gsReal b, device gsReal* acc
-)
-{
-    gsm_blockAddDet(tg, red, rslot, bid, grid, lane, simd, a, acc);
-    gsm_blockAddDet(tg, red, rslot, bid, grid, lane, simd, b, acc + 1);
-}
-
 //- Value j to acc[idx[j]]
 template<int N> inline void gsm_blockAddN
 (
@@ -300,6 +289,9 @@ template<int N> inline void gsm_blockAddN
     for (int j = 0; j < N; j++) gsm_blockAdd(tg, lane, simd, v[j], acc + idx[j]);
 }
 
+//- N sums with one barrier: SIMD group g adds up the sums g, g + 8, ..., each in
+//  the order of gsmBlockSumDD. tg has 128 N entries at least, for N plain values
+//  of each thread.
 template<int N> inline void gsm_blockAddNDet
 (
     threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
@@ -307,10 +299,35 @@ template<int N> inline void gsm_blockAddNDet
     thread const gsReal* v, device gsReal* acc, thread const int* idx
 )
 {
-    for (int j = 0; j < N; j++)
+    // one block adds to its targets itself, and two may be the same
+    if (N == 1 || grid == 1 || grid > GSM_RED_BLOCKS || rslot + N > GSM_RED_SLOTS)
     {
-        gsm_blockAddDet(tg, red, rslot, bid, grid, lane, simd, v[j], acc + idx[j]);
+        for (int j = 0; j < N; j++)
+        {
+            gsm_blockAddDet(tg, red, rslot, bid, grid, lane, simd, v[j], acc + idx[j]);
+        }
+        return;
     }
+    const uint slot = rslot;
+    rslot += N;
+    // the reads of an earlier reduction
+    if (slot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* t = reinterpret_cast<threadgroup float*>(tg);
+    for (int j = 0; j < N; j++) t[256*j + 32*simd + lane] = v[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = simd; j < N; j += 8)
+    {
+        gsdd s(0.0f, 0.0f);
+        for (uint g = 0; g < 8; g++) s = gsmAddLazy(s, gsdd(t[256*j + 32*g + lane], 0.0f));
+        s = gsmSimdSumLazy(s, lane);
+        s = gsmTwoSum(s.hi, s.lo);
+        if (lane == 0)
+        {
+            red.partials[(slot + j)*GSM_RED_BLOCKS + bid] = float2(s.hi, s.lo);
+            if (bid == 0) red.targets[slot + j] = reinterpret_cast<ulong>(acc + idx[j]);
+        }
+    }
+    if (bid == 0 && simd == 0 && lane == 0) red.nSlots = slot + N;
 }
 
 template<int N> inline void gsm_warpAddNDet
@@ -320,10 +337,20 @@ template<int N> inline void gsm_warpAddNDet
     thread const gsReal* v, device gsReal* acc
 )
 {
-    for (int j = 0; j < N; j++)
-    {
-        gsm_blockAddDet(tg, red, rslot, bid, grid, lane, simd, v[j], acc + j);
-    }
+    int idx[N];
+    for (int j = 0; j < N; j++) idx[j] = j;
+    gsm_blockAddNDet<N>(tg, red, rslot, bid, grid, lane, simd, v, acc, idx);
+}
+
+inline void gsm_blockAdd2Det
+(
+    threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
+    const uint bid, const uint grid, const uint lane, const uint simd,
+    const gsReal a, const gsReal b, device gsReal* acc
+)
+{
+    const gsReal v[2] = {a, b};
+    gsm_warpAddNDet<2>(tg, red, rslot, bid, grid, lane, simd, v, acc);
 }
 
 //- Jacobi stopping test (gsCore.cuh) with single-precision floor stagnation

@@ -60,14 +60,18 @@ kernel void kDetCancel(constant DetCancel& A [[buffer(0)]], device GsmRedBuf& gs
 struct Det3 { int n; device gsReal* sum; };
 kernel void kDet3(constant Det3& A [[buffer(0)]], device GsmRedBuf& gsm_red [[buffer(1)]], GSM_KERNEL_PARAMS)
 {
-    threadgroup float2 gsm_tg[512];
+    threadgroup float2 gsm_tg[128*9];
     uint gsm_rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
-    gsReal v[3] = {0, 0, 0};
+    gsReal v[3] = {0, 0, 0}, w[9];
+    int iw[9];
+    for (int j = 0; j < 9; j++) { w[j] = i < A.n ? 0.125f*float((j + 1)*((i + j) % 7)) : 0.0f; iw[j] = 11 - j; }
     if (i < A.n) { v[0] = 1.0f + 1e-7f*float(i % 13); v[1] = float(i % 5) - 2.0f; v[2] = 0.25f*float(i % 3); }
     const int idx[3] = {0, 1, 2};
     gsm_blockAddNDet<3>(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, v, A.sum, idx);
+    gsm_blockAddNDet<9>(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, w, A.sum, iw);
+    gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, i < A.n ? float(i % 2) : 0.0f, A.sum + 12);
 }
 )MSL";
 
@@ -190,38 +194,40 @@ int main(int argc, char** argv) try
             "deterministic 48-bit two-stage reduction (cancelled 1M sum): rel err " + std::to_string(relDet));
         CK(cudaFree(dc));
 
-        // three reductions in a row (both halves of gsm_tg), in one block
-        // (which adds to the targets itself) and in many
+        // three, nine and one reductions in a row in the same threadgroup memory, in
+        // one block (which adds to the targets itself) and in many
         gsReal* d3;
-        CK(cudaMalloc(&d3, 3*sizeof(gsReal)));
+        CK(cudaMalloc(&d3, 13*sizeof(gsReal)));
         for (const int n3 : {200, 1000003})
         {
-            double ex[3] = {0, 0, 0};
+            double ex[13] = {};
             for (int i = 0; i < n3; i++)
             {
                 ex[0] += double(1.0f + 1e-7f*float(i % 13));
                 ex[1] += double(float(i % 5) - 2.0f);
                 ex[2] += double(0.25f*float(i % 3));
+                for (int j = 0; j < 9; j++) ex[11 - j] += 0.125*((j + 1)*((i + j) % 7));
+                ex[12] += i % 2;
             }
-            gsReal got[2][3];
+            gsReal got[2][13];
             long launches = 0;
             for (int r0 = 0; r0 < 2; r0++)
             {
-                CK(cudaMemset(d3, 0, 3*sizeof(gsReal)));
+                CK(cudaMemset(d3, 0, 13*sizeof(gsReal)));
                 const long l0 = gsmStats().launches;
                 GS_LAUNCH(kDet3, (n3 + 255)/256, 256, 0, n3, d3);
                 launches = gsmStats().launches - l0;
-                CK(cudaMemcpy(got[r0], d3, 3*sizeof(gsReal), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(got[r0], d3, 13*sizeof(gsReal), cudaMemcpyDeviceToHost));
             }
             double worst = 0;
             bool same = true;
-            for (int j = 0; j < 3; j++)
+            for (int j = 0; j < 13; j++)
             {
                 worst = std::fmax(worst, std::fabs(double(got[0][j]) - ex[j])/std::fmax(1.0, std::fabs(ex[j])));
                 same = same && got[0][j] == got[1][j];
             }
             check(worst < 1e-6 && same && launches == (n3 > 256 ? 2 : 1),
-                "three 48-bit reductions in " + std::to_string((n3 + 255)/256) + " block(s), "
+                "thirteen 48-bit reductions in " + std::to_string((n3 + 255)/256) + " block(s), "
                 + std::to_string(launches) + " launch(es): rel err " + std::to_string(worst));
         }
         CK(cudaFree(d3));
