@@ -525,6 +525,10 @@ sampling surface (`pedGridFO`).
 | Converged to `residualControl 1e-4`, `-noFunctionObjects` | 21.00 s (289 iters, 72.65 ms/iter) | 7.57 s `LoopTime`, 8.39 s wall (299 iters, 25.3 ms/iter) | **2.77x** (2.50x wall) |
 | Converged to `residualControl 1e-4`, with 4 per-iter CPU `volFieldValue` monitors | 22.21 s (289 iters) | 10.47 s `LoopTime`, 11.88 s wall (299 iters) | **2.12x** (1.87x wall) |
 
+Superseded for the first row by "Runtime speed work" at the end of this file: with less background
+load `foamRun` needs `38.1 ms/iter` here, not `65.40`, and the GPU now `20.7 ms/iter`: **1.84x**.
+The two `residualControl` rows were not re-measured.
+
 Steady GPU iteration breakdown (iterations 11 to 500): pressure `19.9 ms` across 3 AMG solves
 (`gpuAMG` `17.4 ms`, ~5.8 ms/solve), momentum `3.3 ms` (14–15 Jacobi sweeps at the float floor, vs
 `177.7 ms` / 1,000 sweeps without the stagnation stop, where 500 iterations took `44.69 s`),
@@ -559,8 +563,10 @@ patches, `Tree_0` 926 cells, `Tree_1` 840 cells, `Max non-orthogonality = 59.86 
 cells, unlimited `Gauss linear` gradients diverge from iteration 28 in 8-core double-precision
 `foamRun` and Metal `gpuSimpleFoam` alike; both solvers were run with Eddy3D's standard limited
 second-order schemes (`cellLimited Gauss linear 1` on `grad(U|k|epsilon)`,
-`Gauss linear limited corrected 0.5` Laplacians, `limited corrected 0.5` `snGrad`), still with
-`nNonOrthogonalCorrectors 2` (3 pressure solves/iter) and `p relTol 0.01`.
+`Gauss linear limited corrected 0.5` Laplacians, `limited corrected 0.5` `snGrad`) and `p relTol 0.01`;
+the 512k case with `nNonOrthogonalCorrectors 2` (3 pressure solves/iter), the 1.05M case as
+benchmarked with `nNonOrthogonalCorrectors 1` (2 pressure solves/iter, on the CPU and the GPU alike:
+600 `Solving for p` lines in `bench_cpu8_300/log.run`) and relaxation `p 0.6`, `k`/`epsilon 0.7`.
 
 | Mesh (`-noFunctionObjects`, no `residualControl`) | `foamRun`, 8 cores (solve ms/iter) | `gpuSimpleFoam` on Metal (steady ms/iter) | **Steady speedup** | End-to-end wall (incl. CPU decompose/reconstruct) |
 |---|---:|---:|---:|---:|
@@ -568,7 +574,11 @@ second-order schemes (`cellLimited Gauss linear 1` on `grad(U|k|epsilon)`,
 | `512,451` cells (100 iters) | `324.33 ms` (`32.43 s` + `1.57 s` decomp) | `70.44 ms` (`7.57 s` Loop / `8.44 s` wall) | **4.60x** | `~35.5 s` vs `8.44 s` (**4.21x**) |
 | `1,049,754` cells (300 iters, ASCII write) | `599.93 ms` (`179.98 s` + `7.96 s` decomp + `7.11 s` recon) | `108.90 ms` (`33.46 s` Loop / `37.26 s` wall) | **5.51x** (5.38x Loop) | `195.06 s` vs `37.26 s` (**5.24x**) |
 
-- **1.05M steady GPU breakdown (iterations 11 to 300):** pressure `68.54 ms` across 3 AMG solves
+Superseded by "Runtime speed work" at the end of this file (less background load, faster runtime):
+`38.1` against `20.7 ms/iter` (**1.84x**), `237.4` against `59.0` (**4.03x**), `474.9` against
+`82.2` (**5.78x**). The end-to-end column was not re-measured.
+
+- **1.05M steady GPU breakdown (iterations 11 to 300):** pressure `68.54 ms` across 2 AMG solves
   (`gpuAMG` `59.67 ms`, mean `12.1` total CG iterations), momentum `20.91 ms`, turbulence `17.47 ms`,
   correction `1.81 ms`.
 - **Cost of 48-bit `gsdd` outer Krylov at 1.05M cells (100-iteration A/B):** `96.24 ms/iter` steady
@@ -597,3 +607,174 @@ second-order schemes (`cellLimited Gauss linear 1` on `grad(U|k|epsilon)`,
   `#    include "ABLConditions";` (whitespace after `#` and a trailing semicolon), which OpenFOAM 14
   rejects with a fatal IO error on inlet patches; `#include "ABLConditions"` works in both
   `foamRun` and `gpuSimpleFoam`.
+
+## Runtime speed work: cheaper 48-bit reductions, no repeated idle pressure passes
+
+Two changes in `metal/` (`380d4a9`, `7954f0a`; upstream untouched), both only in how work is sent to
+the GPU: the 48-bit path stays on, and the fields and the kernels' arithmetic are as before. Checks:
+`python3 tools/test_cu2metal.py` -> 32 tests OK, `build/runtimeTest prelude/gsPrelude.metal` -> all
+pass, `build/amgCheck 64 1.12` -> PASS, 18 of 19 MSL libraries compile (`gsGas` fails as before).
+
+1. **Block reductions (`gsPrelude.metal`, `gsMetal.mm`, `cu2metal.py`).** Before, every thread of a
+   reducing kernel ran the SIMD-group shuffle tree in full `gsdd` arithmetic for each value it
+   reduced. Now each thread stores its value in threadgroup memory (`gsm_tg[512]`, two halves used in
+   turn, so one barrier per reduction is enough) and SIMD group 0 alone sums the block: 8 values per
+   lane, then its 32 lanes, with `TwoSum` on the high parts and plain adds on the low parts,
+   renormalised once. A kernel launched on a single block applies its sum to the target itself, so
+   `gsmLaunch` queues `gsmReduceFinish` only for `grid > 1`; that pass now sums one strided chain per
+   thread and combines the 256 chains the same way. `gsmLaunch` refuses a reducing kernel whose block
+   is not 256 threads (all 28 of upstream's are launched with `TPB`).
+2. **Idle pressure passes (`gsmAmgSolveDD` in `gsMetal.mm`).** Upstream's pressure loop repeats
+   `amg->solve` up to 5 times while its own residual is above the target. That residual is evaluated
+   in `float`; late in a run it sits above the target at `float`'s noise floor while the residual
+   the 48-bit CG evaluates for the same `p` is already below its tolerance. The solve then returned
+   "converged" without touching `p`, and the loop asked again. At 105,446 cells over 500 iterations
+   (counted with a temporary trace in `gsmAmgSolveDD`, not committed), `3311` of `4874` solver calls
+   did nothing, and `2475` of those repeated the call before (same tolerance, residual bit-equal),
+   at two readbacks each. A solve with nothing to do now returns
+   "not converged", which is that loop's signal to stop (`amgCheck` checks the flag). The other
+   `836` are the first idle call of a pressure solve, which is how the solver learns that there is
+   nothing to do. At 1.05M cells over 300 iterations `120` of `732` calls were idle (`90` repeats),
+   at 512k cells over 100 iterations none.
+3. **`GS_METAL_PROF` (`gsMetal.mm`, `gsAdapter.cpp`).** `1`: one `gsmProf` line per SIMPLE iteration
+   (cumulative wall time, launches, commits, waits, GPU busy time, host time in waits) and at exit
+   the waits by the kernel launched last. `2`: each launch in its own command buffer and the GPU
+   time per kernel at exit (for where the time goes, not for how long a run takes). `3`: the same
+   per kernel and grid size, which separates the AMG levels. `GS_METAL_PROF_FROM=n` starts the
+   tables at iteration `n`.
+
+### Speed, re-measured (M2 Max, 2026-12-26)
+
+All runs `-noFunctionObjects`, binary write, with the same settings and start fields on both sides
+(`diff` of `system/`, `constant/` and `0/`). Milliseconds per iteration over iterations 11 to the
+end: `LoopTime` for the GPU, `ExecutionTime` of rank 0 for `foamRun` (within 1 to 3 s of `ClockTime`
+over a run; its last iteration includes the write, at most 0.3% of the mean). "Before" is the
+library as it was installed before this work (code of `80f9c81`), run alternately with the new one
+in the same session.
+
+| Mesh | `foamRun`, 8 cores: fastest run (all runs) | GPU before | GPU now | Change | Speedup now (before), against the fastest `foamRun` run |
+|---|---:|---:|---:|---:|---:|
+| `105,446` cells, 500 iters | `38.1 ms` (`38.1, 39.3, 44.4, 57.7`) | `26.6 ms` (`25.9 .. 27.1`, 3 runs) | `20.7 ms` (`20.6 .. 21.0`, 3 runs) | **-22%** | **1.84x** (1.43x) |
+| `512,451` cells, 100 iters | `237.4 ms` (`237.4, 273.8, 276.3, 287.2`) | `66.7 ms` (`65.8 .. 67.6`, 3 runs) | `59.0 ms` (`58.4 .. 59.3`, 3 runs) | **-12%** | **4.03x** (3.56x) |
+| `1,049,754` cells, 300 iters | `474.9 ms` (`474.9, 483.1`) | `95.4 ms` (`93.4 .. 98.3`, 5 runs) | `82.2 ms` (`78.5 .. 85.2`, 6 runs) | **-14%** | **5.78x** (4.98x) |
+
+- **These numbers replace the speed tables of WP3.2 and WP4.1 above, and two of the three speedups
+  are lower than there.** Those tables were taken with about 2 cores of background load, which slows
+  the 8-rank `foamRun` far more than the GPU run: at 105,446 cells `foamRun` took `65.40 ms` per
+  iteration then and `38.1 .. 57.7 ms` now for the same work (`7.60` and `7.58` GAMG iterations per
+  iteration). Against the fastest reference run the 105,446-cell case is at `1.84x`, below the 2x
+  mark, and was at `1.43x` before this work; against the slowest reference run of this session it
+  is `2.79x`. The GPU side reproduces: `26.15 ms` then, `26.6 ms` now with the same library.
+- The machine was in desktop use during the session (load average `2.6 .. 5.7` at the start of a
+  series), which is why the reference runs spread as they do. The speedup is quoted against the
+  fastest one.
+- **By phase, before -> now (ms per iteration, mean of the runs above):**
+
+  | Mesh | momentum | pressure (`gpuAMG`) | turbulence | correction |
+  |---|---:|---:|---:|---:|
+  | `105,446` | `3.34 -> 2.43` | `20.4 -> 15.8` (`17.9 -> 13.4`) | `2.15 -> 1.89` | `0.57 -> 0.53` |
+  | `512,451` | `7.20 -> 5.64` | `52.8 -> 47.5` (`46.9 -> 42.0`) | `5.50 -> 4.74` | `1.02 -> 0.94` |
+  | `1,049,754` | `17.5 -> 13.3` | `60.9 -> 54.4` (`53.1 -> 46.9`) | `15.2 -> 12.8` | `1.61 -> 1.50` |
+
+- At 1.05M cells the later iterations cost more than the first hundred (one pair of runs: `74.4`,
+  `77.7`, `83.1 ms` over iterations 11-100, 101-200, 201-300; `30.9`, `32.5`, `33.9` Jacobi sweeps
+  per iteration), with the old library alike (`88.0`, `93.4`, `98.1 ms`).
+- At 105,446 cells `380d4a9` alone gave `25.8 -> 23.0 ms` (3 runs each, an earlier series); the idle
+  passes are the rest and grow through the run (one pair of runs: iterations 401-500 take `16.6 ms`
+  now and `23.7 ms` with the old library).
+
+### Where the time goes now
+
+`GS_METAL_PROF=1`, per iteration over iterations 11 to the end:
+
+| Mesh | wall | launches | waits | GPU busy | GPU idle |
+|---|---:|---:|---:|---:|---:|
+| `105,446` cells, 500 iters | `19.8 ms` | `1117` | `34` | `13.6 ms` (69%) | `6.2 ms` |
+| `512,451` cells, 100 iters | `57.5 ms` | `2551` | `32` | `51.1 ms` (89%) | `6.4 ms` |
+| `1,049,754` cells, 300 iters | `83.6 ms` | `1707` | `24` | `77.8 ms` (93%) | `5.8 ms` |
+
+- **A wait costs about `0.2 ms` of GPU idle time at every mesh size** (`runtimeTest`: launch +
+  synchronise round trip `201 us`): about `130 us` from commit to the start of GPU work and `100 us`
+  from its end to the return of `waitUntilCompleted`. Polling the command buffer instead of sleeping
+  did not shorten it. So the small mesh is bound by round trips, the large one by GPU work.
+- The waits per iteration at 105,446 cells: `19.9` readbacks of a reduction (residuals), `6.8` CG
+  batch readbacks (one every 2 iterations), and 7 upstream `sync()` calls (after `kPCells` x3,
+  `kLimitMagB` x2, `kBFlux`, `kNutB`); at 1.05M cells `12.4`, `6.1` and 6.
+- GPU time at 1.05M cells by the size of the launch (`GS_METAL_PROF=3`, iterations 11 to 100,
+  before -> now, ms per iteration): 2000 blocks and more (kernels over cells, faces or matrix
+  entries) `55.8 -> 45.9`; 500 to 1999 blocks (AMG level 1 with 801) `10.7 -> 10.4`; 100 to 499
+  (level 2 with 146) `6.1 -> 5.9`; 2 to 99 (level 3 with 11) `4.2 -> 4.2`; single-block launches
+  (coarsest level and all finishing passes) `9.9 -> 8.1`; in all `86.7 -> 74.5` with `1802 -> 1690`
+  launches. `kJacobiRes3` `12.0 -> 8.2`, `kJacobiRes1` `5.4 -> 3.3`, `kDdCgZ` `2.9 -> 1.0`, the
+  finishing passes `4.8 -> 3.2` (`332 -> 220` launches).
+- What the GPU time is now (same profile): `kJacobiRes3` `8.2 ms`; `kResRestrict`, `kJac`,
+  `kJacobiRes1` and `kDdCgAp` over all cells at `3.0 .. 3.6 ms` each (about `250 us` a launch); and
+  the launches on at most 146 blocks, `1282` of the `1690`, which take `18.2 ms` at `12 .. 17 us`
+  each whatever their size (with each launch in its own command buffer, as this mode runs them).
+
+### Results are unchanged
+
+Two runs of the same library are not bit-identical (scatter `atomic_float` on coarse AMG levels,
+and the coarse grids differ in size from run to run, 145 or 146 blocks at level 2), so "unchanged"
+means: the new runs differ from the old ones no more than the old ones differ from each other.
+
+- **The sums themselves.** `build/prof/redCmp.cpp` (scratch, not committed) runs the same data
+  through the old and the new reduction code: 4 data sets (residual-like, 12 decades wide,
+  cancelling, flux-like) at 5 sizes (`1,049,754` values in 4101 blocks down to `200` in 1 block),
+  through a one-value and a three-value kernel, 80 sums in all. The `float` result is bit-identical
+  in 80 of 80. The rest of the 48-bit total (read by a second launch into a target preset to minus
+  the first result) differs in 26 of them; against the exact sum it is within `6.8e-15` of `sum |x|`
+  with the old code and within `3.8e-15` with the new.
+- **Fields against the old library** (`build/prof/fields.py`, binary fields, `rms/range`): at
+  105,446 cells and iteration 500 the worst pair among three old runs against the worst pair of a
+  new and an old run is `U` `1.37e-6` / `1.23e-6`, `p` `5.9e-7` / `5.7e-7`, `k` `1.06e-4` /
+  `1.08e-4`, `epsilon` `3.4e-5` / `3.6e-5`, `nut` `1.28e-6` / `1.19e-6`, `phi` `1.14e-8` /
+  `1.14e-8`. At 1.05M cells and iteration 300: `U` `1.49e-4` / `1.21e-4`, `p` `4.3e-5` / `4.0e-5`,
+  `k` `3.40e-4` / `3.39e-4`, `epsilon` `1.71e-4` / `1.79e-4`, `nut` `4.8e-5` / `4.0e-5`, `phi`
+  `2.8e-5` / `2.0e-5`. At 512k cells and iteration 100 the worst new-old pair is above the worst
+  old-old pair for `p` (`1.6e-7` against `9.8e-8`) and `epsilon` (`2.8e-7` against `1.6e-7`) and
+  within 1.3x of it for the other fields. One of the three new runs is that far from everything,
+  the other new runs included: for `p` the pairs range over `4.3e-8 .. 9.8e-8` (old-old),
+  `2.7e-8 .. 1.2e-7` (new-new) and `7.0e-9 .. 1.6e-7` (new-old).
+- **Fields against 8-core `foamRun`** (`rms/range`, old library / new library, worst of three runs
+  each): at 105,446 cells and iteration 500 `U` `8.02e-6` / `8.02e-6`, `p` `5.77e-6` / `5.76e-6`,
+  `k` `1.04e-4` / `1.09e-4`, `epsilon` `3.2e-5` / `3.6e-5`, `nut` `2.38e-3` / `2.38e-3`; at 1.05M
+  cells and iteration 300 `U` `1.38e-3` / `1.36e-3`, `p` `4.18e-4` / `4.20e-4`, `k` `1.32e-3` /
+  `1.32e-3`, `epsilon` `2.64e-4` / `2.75e-4`, `nut` `6.18e-3` / `6.18e-3`. This is the agreement
+  the tables above record.
+- **Two iterations at 1.05M cells with tight linear tolerances** (`p` `1e-12` / `relTol 1e-8`, six
+  runs with each library, done for `380d4a9`): runs of the two libraries agree as closely as runs
+  of one (`U` largest difference `3.3e-6` of range against `2.7e-6`, `rms` `6.5e-9` against
+  `6.2e-9`). With both libraries some runs (2 of 6 old, 3 of 6 new) differ by `2e-4 .. 3.5e-4` in
+  one cluster of six cells at the highest velocities.
+- **Pressure iteration counts.** In 20 runs of 15 iterations at 1.05M cells with each library the
+  same four sequences of counts occur (`10/6/3/1` runs with the old library, `9/4/2/5` with the
+  new). The initial residuals at iteration 300 of the new runs lie within the spread of the old
+  ones: `p` `1.83e-3 .. 1.89e-3` over 11 old runs and `1.87e-3 .. 1.89e-3` over 7 new ones (median
+  `1.87e-3` both), `Ux` `3.52e-5 .. 3.59e-5` and `3.53e-5 .. 3.58e-5`.
+- **Coupled p-U solver** (same reductions; `build/gateConv/64-K-default` in a scratch copy): converges
+  in 123 outer iterations with both libraries (2 runs each), `Ux 9.06e-7`, `p 1.43e-5`.
+
+### Left as it is
+
+- **Upstream's `sync()` calls in the steady iteration**, 7 per iteration (6 at 1.05M cells), about
+  `1.3 ms` per iteration at every size (7% at 105,446 cells, 1.6% at 1.05M). They exist for the
+  `gpuSimple timing` line (upstream's transient steps already go without them). Skipping the wait
+  changes no result but makes that line approximate, and needs a translator hook on the solver's
+  own `sync()`: other callers of `cudaDeviceSynchronize` need the wait. Not built: it changes what
+  a printed diagnostic means.
+- **CG batch readbacks**, 6 to 9 per iteration. Avoiding them means launching the next batch before
+  the last one's residual is known and letting a flag on the device turn it into no-ops.
+- **The first idle pass of a pressure solve** and upstream's residual after it (`1.7` per iteration
+  in the 105,446-cell run, two waits each): the loop is upstream's.
+- **The GPU time itself**: the passes over all cells, and the number of small launches on the
+  coarse AMG levels. Both are upstream's kernels and cycle.
+
+Not checked: the two `residualControl` rows and the end-to-end columns of the older tables;
+converged fields at 512k cells (at iteration 100 that case is still in its start-up transient: `Uz`
+initial residual `0.21` on the CPU and `0.44` on the GPU, `U` differing by `5.0e-3` of range `rms`
+between them, with the old and the new library alike); the transient solvers and the turbulent
+coupled cases, which use the same reductions; a machine with nothing else running.
+
+The scripts behind these numbers are in `build/prof/` (not in git): `run.sh`, `cpu.sh`, `stat.py`,
+`cpustat.py`, `cmp.py`, `fields.py`, `vscpu.py`, `matrix.py`, with the old library in `lib/old/`.
