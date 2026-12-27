@@ -444,3 +444,110 @@ U   rms difference / rms field 4.0e-6, largest difference / range 2.4e-6
   between the two algorithms, as its halving with the mesh suggested.
 
 Not checked: a turbulent or porous coupled case against the reference, and meshes above 16^3.
+
+## 48-bit deterministic reductions, mixed-precision Krylov, DivDevTau and stagnation stop
+
+Four changes in `metal/` (upstream untouched; `python3 tools/test_cu2metal.py` -> 32 tests OK,
+`build/runtimeTest prelude/gsPrelude.metal` -> all pass, 18 of 19 MSL libraries compile):
+
+1. **Deterministic two-stage 48-bit `gsdd` block reductions (`gsPrelude.metal`, `gsMetal.mm`,
+   `cu2metal.py`).** MSL 3.2 has no 64-bit atomics, so reducing kernels (`blockAdd`, `blockAdd2`,
+   `blockAddN`, `warpAddN`) write per-block `(hi, lo)` partial sums into a persistent shared
+   `GsmRedBuf` bound at `[[buffer(1)]]`, and `gsmLaunch` appends a 1-block `gsmReduceFinish`
+   dispatch that sums blocks `0 .. grid-1` in index order in `gsdd`. `runtimeTest` checks a
+   cancelled 1M-element sum (`rel err 0.000000`, 0 leaked bytes).
+2. **48-bit `gsdd` outer Krylov wrappers (`gsMetal.mm`, `cu2metal.py`).** `gsmAmgSolveDD` wraps
+   `gsAmg`'s `float` V/K-cycle in a 48-bit preconditioned CG loop; `gsmBamgSolveGcrDD` wraps
+   `gsBlockAmg`'s `float` block V/K-cycle in a 48-bit restarted flexible GCR loop (scaling the
+   residual vector entering the `float` cycle). `GS_FLOAT_KRYLOV=1` restores the `float` loops.
+3. **Cell-product `divDevTau` (`cu2metal.py`, `gsMetal.mm`).** `kUFaces` defaults to
+   `wf*nuO*sdO[j] + (1 - wf)*nuN*sdN[j]` (`GSM_CELL_DIVDEVTAU=1`; `GS_OF14_DIVDEVTAU=1` selects
+   stock OpenFOAM 14's `nuf*sd[j]`), matching macfoam's Eddy3D-patched `linearViscousStress.C`
+   (OpenFOAM 12 discretisation). On one turbulent step with non-uniform `nut`, `U` `max|diff|/range`
+   against macfoam `foamRun` drops 12x from `1.03e-3` to `8.69e-5`.
+4. **Jacobi float-floor stagnation stop (`gsPrelude.metal`, `gsAdapter.cpp`, `PLAN.md` 3.4).**
+   `jStop` is replaced in the prelude (`GS_NO_JACOBI_STAG=1` disables): once `j >= 6`, `rj < 1e-4`
+   and `num` stays within 0.5% across sweeps `j-4`, `j-2` and `j` without exceeding `num0`, the
+   iterate is accepted at the 24-bit `float` cancellation floor instead of spinning to `maxIter`,
+   and `gsCreate` prints one `[approximated]` line when a linear tolerance is below `FLT_EPSILON`.
+
+### Verification of the previously open precision and stability items
+
+- **`build/amgCheck 64 1.12` (1:1260 graded Poisson):** meets `1e-4` in one pass (`9.50e-5`, vs
+  `1.09e-4` with `GS_FLOAT_KRYLOV=1`); one solve asked for `1e-6` reaches a true residual of
+  `1.14e-5` (4x tighter than `4.51e-5` in float) in `25.47 ms` vs `24.47 ms` (+4%); two-pass
+  correction form reaches `8.03e-9`.
+- **Coupled p-U solver at upstream's unmodified default `relTol 1e-6`:**
+  - `64^3` laminar cavity (`build/gateConv/64-K-default`, `COUPLED/relTol` override removed):
+    converges in 123 outer iterations (`Ux 9.07e-7`, `p 1.43e-5`), where previously it stopped with
+    a linear-solve error at outer iteration 2.
+  - `pitzDailySteady` coupled (`build/cases/cpl-default`, `COUPLED/relTol` removed): runs all 300
+    outer iterations to `End` without error (previously failed at outer iteration 2).
+- **`pitzDailySteady` `kEpsilon` 2000-iteration stability (`build/long.sh det1..det5 2000 gpu`, no
+  `residualControl`):** 5 of 5 runs stay stable through iteration 2000 (`max nut 5.12e-3 .. 5.13e-3`,
+  `min epsilon 0.123 .. 0.125`, matching `foamRun`'s `5.13e-3`), where previously 4 of 4 runs
+  escaped at iterations 492 to 650 (`max nut 0.5 .. 0.8`). Two 2000-iteration runs are still not
+  bit-identical because `kGalerkin` and `kResRestrict` use scatter `atomic_float` on coarse AMG
+  levels.
+- **FoamWin issue 34 benchmark rerun (`build/wind/bench`, 185,237 cells, 400 iterations, background
+  load ~2 CPU cores):** three runs `LoopTime = 5.83, 5.67, 5.75 s` (steady `13.37 .. 13.84 ms/iter`,
+  vs `4.61 s` / `10.9 ms/iter` before two-stage 48-bit reductions and 48-bit CG).
+
+## Eddy3D Outdoor urban wind case (WP3.2, 105,446 cells)
+
+Generated with `E3D build-case` in `build/eddy3d_outdoor/urban_study`: 96-patch cylindrical O-grid
+domain (`225 deg` inflow), undulating terrain, 4 buildings (`nutUSpaldingWallFunction`), rough
+ground (`nutAtmosphericBoundaryLayerWallFunction`), 2 partitioned ground-roughness patches
+(`nutkRoughWallFunction`, `z0 = 0.12` and `0.03`), 2 Darcy-Forchheimer porous tree zones (`Tree_0`
+34 cells, `Tree_1` 132 cells), `realizableKE`, `bounded Gauss linearUpwindV grad(U)`, `limitMag`
+(`100 m/s`), `nNonOrthogonalCorrectors 2` (3 pressure solves per SIMPLE iteration), `tolerance 1e-12`
+on `U`/`k`/`epsilon`, `potentialFoam` start fields, and a 4,878-point `z = 1.75 m` pedestrian
+sampling surface (`pedGridFO`).
+
+### Speed against 8-core macfoam `foamRun` (M2 Max, ~2 cores background CPU load)
+
+`foamRun` timings are solver wall clock (`mpirun -np 8 foamRun -parallel`, scotch), excluding
+`decomposePar` and `reconstructPar` (~3 s together).
+
+| Mode | `foamRun`, 8 cores | `gpuSimpleFoam` on Metal | Speedup |
+|---|---:|---:|---:|
+| 500 iterations, `-noFunctionObjects`, no `residualControl` | 32.70 s (65.40 ms/iter) | 13.20 s `LoopTime`, 13.88 s wall (26.15 ms/iter steady) | **2.48x** (2.36x wall) |
+| Converged to `residualControl 1e-4`, `-noFunctionObjects` | 21.00 s (289 iters, 72.65 ms/iter) | 7.57 s `LoopTime`, 8.39 s wall (299 iters, 25.3 ms/iter) | **2.77x** (2.50x wall) |
+| Converged to `residualControl 1e-4`, with 4 per-iter CPU `volFieldValue` monitors | 22.21 s (289 iters) | 10.47 s `LoopTime`, 11.88 s wall (299 iters) | **2.12x** (1.87x wall) |
+
+Steady GPU iteration breakdown (iterations 11 to 500): pressure `19.9 ms` across 3 AMG solves
+(`gpuAMG` `17.4 ms`, ~5.8 ms/solve), momentum `3.3 ms` (14–15 Jacobi sweeps at the float floor, vs
+`177.7 ms` / 1,000 sweeps without the stagnation stop, where 500 iterations took `44.69 s`),
+turbulence `2.1 ms`, correction `0.56 ms`.
+
+### Field and pedestrian-level agreement at iteration 500
+
+3-D volume fields across all 105,446 cells (`tests/validate/compare.py`):
+
+| Field | CPU 8-core vs Metal GPU: `rms/range` | `max\|diff\|/range` | CPU 8-core vs CPU 1-core: `rms/range` | `max\|diff\|/range` |
+|---|---:|---:|---:|---:|
+| `U` | `8.04e-6` | `2.45e-4` (`4.13e-3 m/s`) | `1.83e-6` | `1.35e-4` (`2.28e-3 m/s`) |
+| `p` | `5.73e-6` | `1.12e-4` | `7.30e-7` | `8.88e-5` |
+| `k` | `1.14e-4` | `1.35e-2` | `1.02e-4` | `1.30e-2` |
+| `epsilon` | `3.51e-5` | `4.63e-3` | `3.08e-5` | `4.37e-3` |
+| `nut` | `2.38e-3` | `6.85e-2` | `1.09e-6` | `8.77e-5` |
+
+1.75 m pedestrian wind speed `|U|` (`postProcessing/pedestrianSurface/500/ped175.vtk`, 4,878 points,
+range `0 .. 7.713 m/s`):
+
+| Pair | `\|U\|` MAE (m/s) | `\|U\|` RMSE (m/s) | `max \|d\|U\|\|` (m/s) | `max \|d\|U\|\| / span` |
+|---|---:|---:|---:|---:|
+| CPU 8-core vs Metal GPU | `7.24e-5` | `1.00e-4` | `1.07e-3` | `1.39e-4` |
+| CPU 8-core vs CPU 1-core (MPI control) | `1.82e-5` | `4.78e-5` | `1.05e-3` | `1.36e-4` |
+| CPU 1-core vs Metal GPU | `6.41e-5` | `8.76e-5` | `4.02e-4` | `5.21e-5` |
+
+### Integration notes found during the Eddy3D run
+
+- **Working directory vs `-case` in upstream `gpuSimpleFoam.C`:** `system/fvModels` (`porosityForce`)
+  and `system/fvConstraints` (`limitMag`) are opened relative to the process working directory, not
+  `-case <dir>`. Running `gpuSimpleFoam` from inside the case directory loads both; invoking
+  `gpuSimpleFoam -case <dir>` from outside silently omits them.
+- **Eddy3D `0/epsilon` template on OpenFOAM 14:** `SimpleWindAnalysis/0/epsilon` writes
+  `#    include "ABLConditions";` (whitespace after `#` and a trailing semicolon), which OpenFOAM 14
+  rejects with a fatal IO error on inlet patches; `#include "ABLConditions"` works in both
+  `foamRun` and `gpuSimpleFoam`.
