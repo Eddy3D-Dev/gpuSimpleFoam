@@ -9,6 +9,7 @@
 #ifndef gsMetal_h
 #define gsMetal_h
 
+#include <functional>
 #include <type_traits>
 #include <cstddef>
 #include <cstdint>
@@ -203,14 +204,18 @@ struct gsmKrylovResult
 bool gsmUseFloatKrylov();
 
 void gsmAmgFreeDD(gsmAmgDD*& st);
-//- later: leave the final check of x to gsmAmgAgainDD. started: gsmAmgStartDD was
-//  called for this b and x.
+//- started: gsmAmgStartDD was called for this b and x.
+//  rate: the change of ln(residual) per batch in the last solve of this kind, 0 if
+//  unknown; updated here. As many batches as it says are needed go to the GPU at once;
+//  those after the one that converges change nothing.
+//  after: launches what the caller wants to know of x, so that the last wait covers it
 gsmKrylovResult gsmAmgSolveDD
 (
     gsmAmgDD*& st, int n, const int* ss, const int* sc, const gsReal* vds,
     float* vcycB, float* const* vcycXPtr,
-    const gsReal* b, gsReal* x, double tolL1, int maxIter, int batch,
-    void (*runVcycle)(void*), void* ctx, bool later = false, bool started = false
+    const gsReal* b, gsReal* x, float tolL1, int maxIter, int batch,
+    void (*runVcycle)(void*), void* ctx,
+    bool started = false, float* rate = nullptr, const std::function<void()>& after = nullptr
 );
 //- Launches the residual that gsmAmgSolveDD starts from, so that one wait covers it
 //  and whatever was launched before
@@ -219,10 +224,9 @@ void gsmAmgStartDD
     gsmAmgDD*& st, int n, const int* ss, const int* sc, const gsReal* vds,
     float* vcycB, const gsReal* b, const gsReal* x
 );
-//- The final check of a solve made with later: did it converge, and would another
-//  solve of the same system, to tolL1, find anything to do? Costs no wait of its own
-//  if the caller has waited for something launched since.
-bool gsmAmgAgainDD(const gsmAmgDD* st, double tolL1);
+//- Did the last solve converge, and would another one of the same system, to tolL1,
+//  find anything to do?
+bool gsmAmgAgainDD(const gsmAmgDD* st, float tolL1);
 
 void gsmBamgFreeDD(gsmBamgDD*& st);
 gsmKrylovResult gsmBamgSolveGcrDD

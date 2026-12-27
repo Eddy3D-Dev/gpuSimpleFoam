@@ -209,7 +209,7 @@ kernel void kDdCgUpdate(constant DdCgUpdate& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
     gsdd a(0.0f);
     if (i < A.n)
     {
-        A.x[i] += alpha * A.p[i];
+        if (A.scalars[7].hi == 0.0f) A.x[i] += alpha * A.p[i];     // see kDdCgCheck
         const gsdd ri = A.r[i] - alpha * A.Ap[i];
         A.r[i] = ri;
         A.f[i] = float(ri);
@@ -263,6 +263,17 @@ kernel void kDdCgRoll(constant DdCgRoll& A [[buffer(0)]], uint i [[thread_positi
     A.scalars[1] = gsdd(0.0f);
     A.scalars[2] = gsdd(0.0f);
     A.scalars[5] = gsdd(0.0f);
+}
+
+// after a batch: the residual to [4], the iterations done to [7].lo, and 1 to [7].hi
+// if it is converged (or not a number): x and these stay as they are from then on
+struct DdCgCheck { device gsdd* scalars; float tol; int its; };
+kernel void kDdCgCheck(constant DdCgCheck& A [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+    if (i > 0 || A.scalars[7].hi != 0.0f) return;
+    const gsdd r = A.scalars[3];
+    A.scalars[4] = r;
+    A.scalars[7] = gsdd(r.hi > A.tol || (r.hi == A.tol && r.lo > 0.0f) ? 0.0f : 1.0f, A.scalars[7].lo + float(A.its));
 }
 
 struct DdWriteRes
@@ -448,6 +459,7 @@ struct DdCgUpdateArgs { const gsddHost *p, *Ap; gsddHost *x, *r; float* f; gsddH
 struct DdCgZArgs { const float* zf; const gsddHost *r, *Ap; gsddHost *p, *scalars; int n, setP, slot, hasAp; };
 struct DdCgPArgs { const float* zf; gsddHost* p; const gsddHost* scalars; int n, pad; };
 struct DdCgRollArgs { gsddHost* scalars; };
+struct DdCgCheckArgs { gsddHost* scalars; float tol; int its; };
 struct DdWriteResArgs { const int *ss, *sc; const float *v, *b; const gsddHost* xdd; float* xout; gsddHost* scalars; int n, mode; };
 
 struct DdBInitArgs { const int *rowPtr, *col; const float *v, *b, *x; gsddHost *r, *r0, *e, *scalars; int n, pad; };
@@ -476,6 +488,7 @@ gsmKernel kCgUpdateDD = {&fillCopyLib, "kDdCgUpdate", sizeof(DdCgUpdateArgs), nu
 gsmKernel kCgZDD = {&fillCopyLib, "kDdCgZ", sizeof(DdCgZArgs), nullptr, true};
 gsmKernel kCgPDD = {&fillCopyLib, "kDdCgP", sizeof(DdCgPArgs), nullptr, false};
 gsmKernel kCgRollDD = {&fillCopyLib, "kDdCgRoll", sizeof(DdCgRollArgs), nullptr, false};
+gsmKernel kCgCheckDD = {&fillCopyLib, "kDdCgCheck", sizeof(DdCgCheckArgs), nullptr, false};
 gsmKernel kWriteResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, false};
 gsmKernel kCheckResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, true};
 
@@ -1236,9 +1249,8 @@ struct gsmAmgDD
     float* vcycOut = nullptr;
     cudaGraphExec_t vcycGraph = nullptr;
     cudaGraphExec_t stepGraph = nullptr, dirGraph = nullptr;
-    double r0 = 0, tol = 0;     // of the last solve, for its final check
-    bool met = false;           // its CG got below tol
-    bool converged(const double rFloat) const { return met && (rFloat <= tol || rFloat < 0.5*r0); }
+    double rOut = 0;            // of the last solve: the residual of the x it wrote
+    bool converged = false;
 };
 
 void gsmAmgFreeDD(gsmAmgDD*& st)
@@ -1282,22 +1294,19 @@ void gsmAmgStartDD
     gsmLaunch(kCgResDD, grid, 256, &aRes);
 }
 
-bool gsmAmgAgainDD(const gsmAmgDD* st, const double tolL1)
+bool gsmAmgAgainDD(const gsmAmgDD* st, const float tolL1)
 {
-    gsddHost h = {};
-    ckDd(cudaMemcpy(&h, st->sc + 6, sizeof(gsddHost), cudaMemcpyDeviceToHost), "read rFloat");
-    const double rFloat = fromDd(h);
-    if (!std::isfinite(rFloat)) throw std::string("the pressure solve diverged (non-finite residual)");
-    // rFloat is, to the bit, what another solve would start from
-    return st->converged(rFloat) && rFloat > tolL1;
+    // rOut is, to the bit, what another solve would start from
+    return st->converged && st->rOut > tolL1;
 }
 
 gsmKrylovResult gsmAmgSolveDD
 (
     gsmAmgDD*& st, const int n, const int* ss, const int* sc, const gsReal* vds,
     float* vcycB, float* const* vcycXPtr,
-    const gsReal* b, gsReal* x, const double tolL1, const int maxIter, const int batch,
-    void (*runVcycle)(void*), void* ctx, const bool later, const bool started
+    const gsReal* b, gsReal* x, const float tolL1, const int maxIter, const int batch,
+    void (*runVcycle)(void*), void* ctx,
+    const bool started, float* rate, const std::function<void()>& after
 )
 {
     if (!started) gsmAmgStartDD(st, n, ss, sc, vds, vcycB, b, x);
@@ -1308,17 +1317,16 @@ gsmKrylovResult gsmAmgSolveDD
 
     gsmKrylovResult res = {0, 0.0, 0.0, false, true};
     res.r0 = res.r = fromDd(hSc[3]);
+    st->converged = false;
     if (!std::isfinite(res.r0))
     {
         res.finite = false;
         return res;
     }
-    if (res.r0 <= tolL1)
+    if (res.r0 <= tolL1 || maxIter <= 0)
     {
-        // Nothing to do, and "not converged" tells upstream's pass loop so. It asks
-        // again only while its own residual of this x, evaluated in float, is above
-        // its target; x is as it was, so every further pass would end here as well,
-        // at two readbacks each (up to four more passes per pressure solve).
+        // nothing to do, and "not converged" tells upstream's pass loop so: x is as
+        // it was, and every further pass would end here as well
         return res;
     }
 
@@ -1365,52 +1373,42 @@ gsmKrylovResult gsmAmgSolveDD
         ckDd(cudaGraphDestroy(g), "destroy cg direction graph");
     }
 
-    double rDd = res.r0;
-    while (res.iters < maxIter)
+    int ahead = 1, launched = 0;
+    if (rate && *rate < 0) ahead = int(std::ceil(std::min(100.0, std::log(tolL1/res.r0)/ *rate)));
+    do
     {
-        const int launches = std::max(1, std::min(batch, maxIter - res.iters));
-        for (int k = 0; k < launches; k++)
+        do
         {
-            if (res.iters + k > 0) ckDd(cudaGraphLaunch(st->dirGraph, nullptr), "launch cg direction");
-            ckDd(cudaGraphLaunch(st->stepGraph, nullptr), "launch cg step");
-        }
-        res.iters += launches;
-        ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r");
-        rDd = fromDd(hSc[3]);
-        if (!std::isfinite(rDd))
-        {
-            res.finite = false;
-            return res;
-        }
-        if (rDd <= tolL1)
-        {
-            break;
-        }
-    }
+            const int its = std::max(1, std::min(batch, maxIter - launched));
+            for (int k = 0; k < its; k++)
+            {
+                if (launched + k > 0) ckDd(cudaGraphLaunch(st->dirGraph, nullptr), "launch cg direction");
+                ckDd(cudaGraphLaunch(st->stepGraph, nullptr), "launch cg step");
+            }
+            launched += its;
+            const DdCgCheckArgs aS = {st->sc, tolL1, its};
+            gsmLaunch(kCgCheckDD, 1, 1, &aS);
+        } while (--ahead > 0 && launched < maxIter);
 
-    const DdWriteResArgs aW = {ss, sc, vds, b, st->x, x, st->sc, n, 0};
-    gsmLaunch(kWriteResDD, grid, 256, &aW);
-    ckDd(cudaMemset(st->sc + 6, 0, sizeof(gsddHost)), "zero sc6");
-    const DdWriteResArgs aC = {ss, sc, vds, b, st->x, x, st->sc, n, 1};
-    gsmLaunch(kCheckResDD, grid, 256, &aC);
-    st->r0 = res.r0;
-    st->tol = tolL1;
-    st->met = rDd <= tolL1;
-    if (later)
-    {
-        res.r = rDd;
-        res.converged = st->met;
-        return res;
-    }
-    ckDd(cudaMemcpy(hSc + 6, st->sc + 6, sizeof(gsddHost), cudaMemcpyDeviceToHost), "read rFloat");
-    const double rFloat = fromDd(hSc[6]);
-    res.r = rFloat;
-    if (!std::isfinite(rFloat))
+        const DdWriteResArgs aW = {ss, sc, vds, b, st->x, x, st->sc, n, 0};
+        gsmLaunch(kWriteResDD, grid, 256, &aW);
+        ckDd(cudaMemset(st->sc + 6, 0, sizeof(gsddHost)), "zero sc6");
+        const DdWriteResArgs aC = {ss, sc, vds, b, st->x, x, st->sc, n, 1};
+        gsmLaunch(kCheckResDD, grid, 256, &aC);
+        if (after) after();
+        ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r");
+    } while (hSc[7].hi == 0.0f && launched < maxIter);
+
+    const double rDd = fromDd(hSc[4]);
+    res.iters = int(hSc[7].lo);
+    st->rOut = res.r = fromDd(hSc[6]);
+    if (!std::isfinite(rDd) || !std::isfinite(res.r))
     {
         res.finite = false;
         return res;
     }
-    res.converged = st->converged(rFloat);
+    st->converged = res.converged = rDd <= tolL1 && (res.r <= tolL1 || res.r < 0.5*res.r0);
+    if (rate) *rate = float(std::log(rDd/res.r0)*batch/res.iters);
     return res;
 }
 

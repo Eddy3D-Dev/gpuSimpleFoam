@@ -192,26 +192,32 @@ int main(int argc, char** argv) try
         std::printf("  a solve with nothing to do: %d its, %s%s\n", r.iters, r.converged ? "converged" : "not converged", idle ? "" : "  WRONG");
         ok = ok && idle;
 
-        // as tools/kernels.patch uses it: the first residual launched ahead, the final check read later
-        std::vector<gsReal> whole(n), split(n);
-        GSAMG_CUDA(cudaMemset(x, 0, n*sizeof(gsReal)));
-        const gsamg::Result a = amg.solve(db, x, gsReal(1e-4*r0), 200);
-        GSAMG_CUDA(cudaMemcpy(whole.data(), x, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
-        GSAMG_CUDA(cudaMemset(x, 0, n*sizeof(gsReal)));
-        amg.start(db, x);
-        const gsamg::Result c = amg.solve(db, x, gsReal(1e-4*r0), 200, true, true);
-        GSAMG_CUDA(cudaMemcpy(split.data(), x, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
-        const long waits = gsmStats().waits;
-        // nothing left to do for a looser tolerance, something for a tighter one
-        bool good = c.converged && !amg.again(c, gsReal(1e-2*r0)) && amg.again(c, gsReal(1e-6*r0)) && gsmStats().waits == waits;
-        const char* bits = std::getenv("GS_REPRODUCIBLE");
-        if (bits && std::atoi(bits) != 0)
+        // as tools/kernels.patch uses it: started before, and all batches launched at once,
+        // as many as needed (after the first solve), then too many, then too few
+        const char* e = std::getenv("GS_REPRODUCIBLE");
+        const bool bits = e && std::atoi(e) != 0;
+        std::vector<gsReal> first(n), xk(n);
+        gsamg::Result a;
+        bool good = true;
+        float rate = 0;
+        for (const float wrong : {1.0f, 1.0f, 0.3f, 3.0f})
         {
-            good = good && a.iters == c.iters && !std::memcmp(whole.data(), split.data(), n*sizeof(gsReal));
-            // the final check is what the next solve starts from
-            good = good && amg.solve(db, x, gsReal(1e-2*r0), 200).r0 == a.r;
+            rate *= wrong;
+            GSAMG_CUDA(cudaMemset(x, 0, n*sizeof(gsReal)));
+            amg.start(db, x);
+            const long waits = gsmStats().waits;
+            bool behind = false;
+            const gsamg::Result c = amg.solve(db, x, gsReal(1e-4*r0), 200, true, &rate, [&]{ behind = true; });
+            std::printf("  started ahead: %d its, %ld waits\n", c.iters, gsmStats().waits - waits);
+            GSAMG_CUDA(cudaMemcpy(xk.data(), x, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
+            // nothing left to do for a looser tolerance, something for a tighter one
+            good = good && behind && c.converged && !amg.again(c, gsReal(1e-2*r0)) && amg.again(c, gsReal(1e-6*r0));
+            if (!a.iters) { a = c; first = xk; }
+            else if (bits) good = good && a.iters == c.iters && a.r == c.r && !std::memcmp(first.data(), xk.data(), n*sizeof(gsReal));
         }
-        std::printf("  started ahead and checked later: %d its%s\n", c.iters, good ? "" : "  WRONG");
+        // the final check is what the next solve starts from
+        if (bits) good = good && amg.solve(db, x, gsReal(1e-2*r0), 200).r0 == a.r;
+        std::printf("  solves started ahead%s%s\n", bits ? " give the same bits" : "", good ? "" : "  WRONG");
         ok = ok && good;
     }
 

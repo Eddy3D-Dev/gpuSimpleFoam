@@ -7,9 +7,9 @@ or a sign instead; and kResidual and kHbyA go through the faces once, not two an
 three times. The order of the additions is upstream's.
 
 In gpuSimple.cu the pressure corrector waits for the GPU less often: what does not
-depend on a value read back is launched before the read, the solver's final check
-is read with upstream's residual, and a pass that would find nothing to do is not
-started. p, its iteration counts and the printed residuals are the same.
+depend on a value read back is launched before the read, upstream's residual goes to
+the GPU behind the solve, and a pass that would find nothing to do is not started.
+p, its iteration counts and the printed residuals are the same.
 
 To change it, edit build/src after a build, then in metal/, for each file f here:
   diff -u -L a/$f -L b/$f ../src/gpuSimpleFoam/$f build/src/$f
@@ -144,7 +144,17 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
 --- a/gpuSimple.cu
 +++ b/gpuSimple.cu
-@@ -221,9 +221,23 @@
+@@ -213,6 +213,9 @@
+         GS_CUDA(cudaMemsetAsync(acc, 0, 2*sizeof(double)));
+     }
+ 
++    //- by corrector: see gsPressureSolve
++    double pRate[8] = {};
++
+     //- OpenFOAM's normalised residual of diag/upper/lower x = b (sum(x)
+     //  stays on the device: one copy back)
+     double residual
+@@ -221,9 +224,23 @@
          const double* x, const int stride, const int k, const double* b
      )
      {
@@ -168,17 +178,18 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          double h[2];
          GS_CUDA(cudaMemcpy(h, racc + 2, 2*sizeof(double), cudaMemcpyDeviceToHost));
          const double r = h[0], nf = h[1];
-@@ -1771,7 +1785,8 @@
+@@ -1771,7 +1788,9 @@
  static void gsPressureSolve
  (
      gsSolverImpl& s, gsReport* rep, const double r0, const double tol,
 -    const double relTol, const int maxIter, double& r, int& its, double& tSolve, double& tSetup
 +    const double relTol, const int maxIter, double& r, int& its, double& tSolve, double& tSetup,
-+    const bool started = false      // the hierarchy is refreshed, and amg->start() called
++    const bool started = false,     // the hierarchy is refreshed, and amg->start() called
++    double* rate = nullptr          // of the first pass: see gsMetal.h, gsmAmgSolveDD
  )
  {
      const DMesh& m = s.m;
-@@ -1807,7 +1822,7 @@
+@@ -1807,7 +1826,7 @@
              s.amg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, s.vals);
              rep->pSetups++;
          }
@@ -187,26 +198,28 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          {
              s.amg->refresh();
          }
-@@ -1818,14 +1833,16 @@
+@@ -1818,14 +1837,17 @@
          for (int pass = 0; pass < 5 && r > target && its < maxIt; pass++)
          {
              const gsamg::Result res =
 -                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its);
-+                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its, true, started && pass == 0);
++                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its, started && !pass, pass ? nullptr : rate,
++                    [&]{ s.residualLaunch(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB); });
              its += res.iters;
              if (!res.finite)
              {
                  throw std::string("the pressure solve diverged (non-finite residual)");
              }
+-            r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
+-            if (!res.converged) break;
 +            // nothing was done: p is as it was, and so is r
 +            if (!res.iters && !res.converged) break;
-             r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
--            if (!res.converged) break;
++            r = s.residualRead();
 +            if (!s.amg->again(res, target*s.lastNf)) break;
          }
      };
  
-@@ -2141,14 +2158,23 @@
+@@ -2141,14 +2163,23 @@
              );
              s.sync();
  
@@ -228,11 +241,11 @@ To change it, edit build/src after a build, then in metal/, for each file f here
              double r = r0;
              int its = 0;
 -            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup);
-+            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup, started);
++            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup, started, &s.pRate[corr & 7]);
              if (corr == ctl.nNonOrthCorr)
              {
                  rep->pFinal = r;
-@@ -2168,10 +2194,10 @@
+@@ -2168,10 +2199,10 @@
          // continuity errors (OpenFOAM's, deltaT 1)
          s.zeroAcc();
          kContinuity<<<blocks(m.nC), TPB>>>(m, s.phi, s.phiB, s.acc);
@@ -247,7 +260,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
  
          // ------------------------------------------------ correctors
          if (ctl.alphaP > 0)
-@@ -2200,11 +2226,14 @@
+@@ -2200,11 +2231,14 @@
          s.sync();
          const auto t3 = clock::now();
  

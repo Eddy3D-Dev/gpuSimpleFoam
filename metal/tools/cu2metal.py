@@ -1084,19 +1084,21 @@ class Translator:
             r"(if\s*\(graph_\)\s*\{\s*cudaGraphExecDestroy\(graph_\);\s*graph_\s*=\s*nullptr;\s*\})",
             r"gsmAmgFreeDD(dd_); \1",
             body, count=1)
-        # later, started, start() and again(): see gsMetal.h, used by tools/kernels.patch
+        # start(), again() and solve()'s last three: see gsMetal.h, used by tools/kernels.patch
         hook = (
             "void start(const gsReal* b, const gsReal* x) { if (!gsmUseFloatKrylov()) gsmAmgStartDD("
             "dd_, lv_[0].n, lv_[0].ss, lv_[0].sc, lv_[0].vds, lv_[0].b, b, x); } "
             "bool again(const Result& r, const gsReal tolL1) const { "
-            "return gsmUseFloatKrylov() ? r.converged : gsmAmgAgainDD(dd_, double(tolL1)); } "
+            "return gsmUseFloatKrylov() ? r.converged : gsmAmgAgainDD(dd_, tolL1); } "
             "Result solve(const gsReal* b, gsReal* x, const gsReal tolL1, const int maxIter, "
-            "const bool later = false, const bool started = false) { "
-            "if (!gsmUseFloatKrylov()) { const gsmKrylovResult kr = gsmAmgSolveDD("
+            "const bool started = false, float* rate = nullptr, const std::function<void()>& after = nullptr) { "
+            "if (gsmUseFloatKrylov()) { const Result r = solveFloat(b, x, tolL1, maxIter); if (after) after(); return r; } "
+            "const gsmKrylovResult kr = gsmAmgSolveDD("
             "dd_, lv_[0].n, lv_[0].ss, lv_[0].sc, lv_[0].vds, lv_[0].b, &lv_[0].x, "
-            "b, x, double(tolL1), maxIter, opt_.batch, "
-            "[](void* p) { static_cast<Solver*>(p)->vcycle(0); }, this, later, started); "
+            "b, x, tolL1, maxIter, opt_.batch, "
+            "[](void* p) { static_cast<Solver*>(p)->vcycle(0); }, this, started, rate, after); "
             "return Result{kr.iters, gsReal(kr.r0), gsReal(kr.r), kr.converged, kr.finite}; } "
+            "Result solveFloat(const gsReal* b, gsReal* x, const gsReal tolL1, const int maxIter) {"
         )
         body, n3 = re.subn(
             r"Result\s+solve\(const\s+gsReal\*\s+b,\s*gsReal\*\s+x,\s*const\s+gsReal\s+tolL1,\s*const\s+int\s+maxIter\)\s*\{",
