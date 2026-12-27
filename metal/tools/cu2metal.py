@@ -713,7 +713,6 @@ class Translator:
             if reduces:
                 out.append(f"    threadgroup float2 gsm_tg[{size}];\n")
                 out.append("    uint gsm_rslot = 0;\n")
-                out.append("    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }\n")
             out += [f"    {d}\n" for d in decls]
             for decl, pn, _ in ps:
                 out.append(f"    {self.device(decl, item).strip()} = gsmA.{pn};\n")

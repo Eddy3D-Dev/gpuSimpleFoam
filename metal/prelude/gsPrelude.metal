@@ -165,12 +165,12 @@ inline gsdd gsmSimdSumLazy(gsdd v, const uint lane)
 constant uint GSM_RED_SLOTS = 32;
 constant uint GSM_RED_BLOCKS = 65536;
 
+//- For each reduction of a kernel, its slot: the address of its target (0: not used)
+//  and the sums of the blocks (hi, lo), which gsmReduceFinish adds up
 struct GsmRedBuf
 {
-    uint nSlots;
-    uint grid;
     ulong targets[GSM_RED_SLOTS];
-    float2 partials[GSM_RED_SLOTS * GSM_RED_BLOCKS];
+    float2 partials[GSM_RED_SLOTS*GSM_RED_BLOCKS];
 };
 
 // The block reductions: the translator passes the kernel's threadgroup array
@@ -235,9 +235,18 @@ inline void gsmRedApply(const ulong raw, const gsdd total)
     }
     else if (raw != 0)
     {
-        device float* dst = reinterpret_cast<device float*>(raw);
-        *dst = float(gsdd(*dst, 0.0f) + total);
+        // the reductions of a kernel end at the same time, and two may have the same target
+        device atomic_uint* dst = reinterpret_cast<device atomic_uint*>(raw);
+        uint o = atomic_load_explicit(dst, memory_order_relaxed);
+        while (!atomic_compare_exchange_weak_explicit(dst, &o, as_type<uint>(float(gsdd(as_type<float>(o), 0.0f) + total)), memory_order_relaxed, memory_order_relaxed)) {}
     }
+}
+
+//- Leave a block's sum for gsmReduceFinish
+inline void gsmRedStore(device GsmRedBuf& red, const uint slot, const uint bid, const gsdd b, const ulong target)
+{
+    red.partials[slot*GSM_RED_BLOCKS + bid] = float2(b.hi, b.lo);
+    if (bid == 0) red.targets[slot] = target;
 }
 
 inline void gsm_blockAddDetDD
@@ -251,22 +260,21 @@ inline void gsm_blockAddDetDD
     const gsdd b = gsmBlockSumDD(tg, slot, lane, simd, v);
     if (simd == 0 && lane == 0)
     {
-        // one block: its sum is the total, and gsmLaunch queues no finishing pass
-        if (grid == 1) gsmRedApply(taggedTarget, b);
-        else if (grid <= GSM_RED_BLOCKS && slot < GSM_RED_SLOTS)
-        {
-            red.partials[slot * GSM_RED_BLOCKS + bid] = float2(b.hi, b.lo);
-            if (bid == 0)
-            {
-                red.targets[slot] = taggedTarget;
-                red.nSlots = slot + 1;
-            }
-        }
-        else if (fallbackTarget)
-        {
-            atomicAdd(fallbackTarget, float(b));
-        }
+        if (grid == 1) gsmRedApply(taggedTarget, b);     // its sum is the total
+        else if (grid <= GSM_RED_BLOCKS && slot < GSM_RED_SLOTS) gsmRedStore(red, slot, bid, b, taggedTarget);
+        else if (fallbackTarget) atomicAdd(fallbackTarget, float(b));
     }
+}
+
+inline void gsm_blockAddDD
+(
+    threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
+    const uint bid, const uint grid, const uint lane, const uint simd,
+    const gsdd v, device gsdd* target
+)
+{
+    gsm_blockAddDetDD(tg, red, rslot, bid, grid, lane, simd, v,
+                      reinterpret_cast<ulong>(target) | 1ul, nullptr);
 }
 
 inline void gsm_blockAddDet
@@ -332,13 +340,8 @@ template<int N> inline void gsm_blockAddNDet
         for (uint g = 0; g < 8; g++) s = gsmAddLazy(s, gsdd(t[256*j + 32*g + lane], 0.0f));
         s = gsmSimdSumLazy(s, lane);
         s = gsmTwoSum(s.hi, s.lo);
-        if (lane == 0)
-        {
-            red.partials[(slot + j)*GSM_RED_BLOCKS + bid] = float2(s.hi, s.lo);
-            if (bid == 0) red.targets[slot + j] = reinterpret_cast<ulong>(acc + idx[j]);
-        }
+        if (lane == 0) gsmRedStore(red, slot + j, bid, s, reinterpret_cast<ulong>(acc + idx[j]));
     }
-    if (bid == 0 && simd == 0 && lane == 0) red.nSlots = slot + N;
 }
 
 template<int N> inline void gsm_warpAddNDet

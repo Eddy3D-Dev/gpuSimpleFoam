@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <mach/mach.h>
 #include <sstream>
@@ -51,7 +52,6 @@ kernel void kDetCancel(constant DetCancel& A [[buffer(0)]], device GsmRedBuf& gs
 {
     threadgroup float2 gsm_tg[512];
     uint gsm_rslot = 0;
-    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     gsReal v = 0;
     if (i < A.n) v = ((i & 1) ? -1.0f : 1.0f) + 1e-7f * float((i % 17) + 1);
@@ -62,7 +62,6 @@ kernel void kDet3(constant Det3& A [[buffer(0)]], device GsmRedBuf& gsm_red [[bu
 {
     threadgroup float2 gsm_tg[128*9];
     uint gsm_rslot = 0;
-    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     gsReal v[3] = {0, 0, 0}, w[9];
     int iw[9];
@@ -230,6 +229,16 @@ int main(int argc, char** argv) try
                 "thirteen 48-bit reductions in " + std::to_string((n3 + 255)/256) + " block(s), "
                 + std::to_string(launches) + " launch(es): rel err " + std::to_string(worst));
         }
+        CK(cudaFree(d3));
+
+        // launches of all sizes, back to back
+        const int sizes[] = {1000003, 700, 37000, 4100, 205000}, nRep = 600;
+        CK(cudaMalloc(&d3, 5*nRep*13*sizeof(gsReal)));
+        for (int r0 = 0; r0 < 5*nRep; r0++) GS_LAUNCH(kDet3, (sizes[r0 % 5] + 255)/256, 256, 0, sizes[r0 % 5], d3 + 13*r0);
+        CK(cudaDeviceSynchronize());
+        int wrong = 0;
+        for (int r0 = 5; r0 < 5*nRep; r0++) wrong += std::memcmp(gsmHostPtr(d3) + 13*r0, gsmHostPtr(d3) + 13*(r0 % 5), 13*sizeof(gsReal)) != 0;
+        check(wrong == 0, std::to_string(5*nRep) + " launches of 13 reductions each: " + std::to_string(wrong) + " differ from the first of their size");
         CK(cudaFree(d3));
     }
     {
