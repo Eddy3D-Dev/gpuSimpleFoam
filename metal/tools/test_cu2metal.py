@@ -308,6 +308,47 @@ class Output(unittest.TestCase):       # rules 8 and 9
         self.assertNotIn("kB", host + msl)
         self.assertNotIn("int f()", host)
 
+    def test_loops_written_out(self):
+        loop = "for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)"
+        src = ("struct M { const int *cfStart = nullptr; const double *w = nullptr; };\n"
+               "__device__ inline void lim(double& a, const double b) { if (b > a) a = b; }\n"
+               "__global__ void kA(const M m, const int c, double* out)\n{\n    double s = 0, t = 0;\n"
+               "    %s\n    {\n        s += m.w[q];   // note\n    }\n"
+               "    double* o = out + c;\n"
+               "    %s { if (q > 3) s += 1; }\n    %s lim(t, m.w[q]);\n"
+               "    __shared__ double sh; o[0] = s + t;\n}\n" % (loop, loop, loop))
+        _, msl, _ = tr(src)
+        # the loops with a branch, in the body or in a helper it calls, stay
+        self.assertEqual(flat(msl).count("for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)"), 2)
+        self.assertIn("auto o = out + c;", flat(msl))
+        # run what was written out, for every length: each entry once and in order
+        body = re.search(r"\{ int gsm_q = .*?\n    \} \} .*?(?=\n)", msl, re.S).group(0)
+        for n in range(12):
+            q, order = 5, []
+            chunks = [(int(u), t == "for") for t, u in
+                      re.findall(r"(for|if) \((?:; )?gsm_q \+ (\d+) <= gsm_e", flat(body))]
+            for u, loops in chunks:
+                while q + u <= 5 + n:
+                    order += [q + o for o in range(u)]
+                    q += u
+                    if not loops:
+                        break
+            self.assertEqual(order, list(range(5, 5 + n)))
+        self.assertEqual([int(o) for o in re.findall(r"const int q = gsm_q \+ (\d+);", body)], [0, 1, 2, 3, 0, 1, 0])
+        self.assertEqual(body.count("s += m.w[q];"), 7)
+        self.assertEqual(msl.count("\n"), tr(src.replace("cfStart[c]", "other[c]"))[1].count("\n"))
+
+    def test_row_loop_written_out(self):
+        row = ("#define GSAMG_ROW(i, ss, body) \\\n    { const int s_ = (i) >> 5; const int b_ = ss[s_]; const int w_ = 3; \\\n"
+               "        %s \\\n        { const int k = b_ + 32*j_; body } }\n"
+               "__global__ void kA(const int n, const int* p, double* o) { %s GSAMG_ROW(i, p, o[i] += k;) }")
+        _, msl, _ = tr(row % ("for (int j_ = 0; j_ < w_; j_++)", IDX))
+        self.assertEqual(re.findall(r"j_ \+ (\d+) <= w_", msl), ["8", "4", "2", "1"])
+        self.assertEqual([int(o) for o in re.findall(r"32\*\(j_ \+ (\d+)\)", msl)],
+                         [*range(8), *range(4), 0, 1, 0])
+        with self.assertRaises(c.Unsupported):
+            tr(row % ("for (int j_ = 1; j_ < w_; j_++)", IDX))
+
     def test_phase_sync_hook(self):
         other = "int %s(S& s)\n{\n    s.sync();\n    return 0;\n}\n"
         src = (other % "gsSetFields"

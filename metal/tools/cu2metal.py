@@ -43,6 +43,16 @@ STUB_KERNELS = {
     "kKeepWarm": "reads NVIDIA's global timer in assembly to keep the card's clock up",
 }
 
+#: Loops over the faces of a cell and over a row of the scalar AMG's matrices. Each
+#: entry takes two or three loads that depend on each other, and the compiler issues
+#: those of the next entry only after them: written out for several entries at a time
+#: the loads overlap. The order of the additions, and so every result, stays. A loop
+#: with a branch in it is left alone: the loads do not move across it.
+UNROLL = re.compile(r"int(\w+)=((?:m\.)?cfStart\[(\w+)\]);\1<((?:m\.)?cfStart\[\3\+1\]);\1\+\+")
+UNROLL_FACES = (4, 2, 1)
+UNROLL_ROW = (8, 4, 2, 1)
+ROW_LOOP = "for (int j_ = 0; j_ < w_; j_++) { const int k = b_ + 32*j_; body }"
+
 #: constants that no float holds -> OpenFOAM's single-precision counterpart
 #: (floatScalar.H); others out of range fall to VGREAT or VSMALL
 CONSTANTS = {
@@ -167,6 +177,17 @@ def split_commas(toks):
     if parts or any(t.kind not in BLANK for t in cur):
         parts.append(cur)
     return parts
+
+
+def written_out(q, end, body, chunks):
+    """body(o) for q, q + 1, ... < end, chunks[0] of them at a time and the rest
+    in the smaller chunks (each half of the one before)"""
+    out = []
+    for n, u in enumerate(chunks):
+        head = f"for (; {q} + {u} <= {end}; {q} += {u})" if n == 0 else f"if ({q} + {u} <= {end})"
+        out.append(f"{head} {{ {' '.join(body(o, n + o == 0) for o in range(u))}"
+                   f"{f' {q} += {u};' if n else ''} }}")
+    return " ".join(out)
 
 
 # ------------------------------------------------------------- conditionals
@@ -564,6 +585,48 @@ class Translator:
             i += 1
         return out, decls
 
+    def unroll(self, toks, item):
+        """The UNROLL loops, written out"""
+        out, i = [], 0
+        while i < len(toks):
+            t = toks[i]
+            m = None
+            if t.kind == "id" and t.text == "for":
+                a = step(toks, i)
+                b = match(toks, a, item.file)
+                m = UNROLL.fullmatch("".join(x.text for x in toks[a + 1:b] if x.kind not in BLANK))
+            if not m:
+                out.append(t)
+                i += 1
+                continue
+            s = step(toks, b)
+            e = match(toks, s, item.file) if toks[s].text == "{" else \
+                next(k for k in range(s, len(toks)) if toks[k].text == ";")
+            body = toks[s:e + 1]
+            calls = [self.find(x.text, item.file) for x in body if x.kind == "id" and x.text not in PRELUDE]
+            if any(x.text == "if" for y in [body] + [h.toks for h in calls if h and h.kind == "helper"] for x in y):
+                out += toks[i:e + 1]
+                i = e + 1
+                continue
+            # the first copy keeps the line numbers
+            flat = [Tok("ws", " ", x.line) if x.kind in BLANK else x for x in body]
+            q, start, end = m.group(1), m.group(2), m.group(4)
+            copies = []
+
+            def copy(o, first):
+                copies.append(body if first else flat)
+                return f"{{ const int {q} = gsm_q + {o}; \0 }}"
+            text = written_out("gsm_q", "gsm_e", copy, UNROLL_FACES).split("\0")
+            out.append(Tok("op", "{", t.line))
+            out.append(Tok("raw", f" int gsm_q = {start}; const int gsm_e = {end}; {text[0]}", t.line))
+            out.append(Tok("ws", newlines(toks[i:s]) or " ", t.line))
+            for k, c in enumerate(copies):
+                out += c
+                out.append(Tok("raw", text[k + 1], t.line))
+            out.append(Tok("op", "}", t.line))
+            i = e + 1
+        return out
+
     # MSL pointers carry an address space (device memory, or a thread's own
     # arrays). A kernel's parameters are device memory; everywhere else the
     # compiler deduces it.
@@ -632,7 +695,7 @@ class Translator:
         ps = self.params(ptoks, item)
         used = {t.text for t in body if t.kind == "id"}
         reduces = bool(used & PRELUDE_TG)
-        body, decls = self.expand(self.local_pointers(body), item)
+        body, decls = self.expand(self.local_pointers(self.unroll(body, item)), item)
         out = []
         red_arg = ", device GsmRedBuf& gsm_red [[buffer(1)]]" if reduces else ""
         for name, values in self.names(item):
@@ -702,12 +765,19 @@ class Translator:
             s = self.device(item.toks, item).strip()
             return re.sub(r"^const\b", "constant", s) + "\n"
         if item.kind == "macro":
-            m = re.match(r"\s*#\s*define\s+\w+(\([^)]*\))?", item.toks[0].text)
-            body = lex(item.toks[0].text[m.end():], item.file, item.line, pp=False)
+            text = item.toks[0].text
+            if item.name == "GSAMG_ROW":
+                text = re.sub(r"\s*\\\n\s*", " ", text)
+                if text.count(ROW_LOOP) != 1:
+                    self.err(item.file, item.line, "the row loop of GSAMG_ROW changed upstream")
+                row = written_out("j_", "w_", lambda o, _: f"{{ const int k = b_ + 32*(j_ + {o}); body }}", UNROLL_ROW)
+                text = text.replace(ROW_LOOP, f"int j_ = 0; {row}")
+            m = re.match(r"\s*#\s*define\s+\w+(\([^)]*\))?", text)
+            body = lex(text[m.end():], item.file, item.line, pp=False)
             return m.group(0).strip() + self.device(body, item) + "\n"
         toks = [t for t in item.toks if t.text not in ("static",)]
         if item.kind == "helper":
-            toks = self.local_pointers(self.pointer_params(toks, item))
+            toks = self.local_pointers(self.pointer_params(self.unroll(toks, item), item))
         toks, _ = self.expand(toks, item)
         if item.shared:
             a = next(k for k, t in enumerate(toks) if t.text == "__shared__")
