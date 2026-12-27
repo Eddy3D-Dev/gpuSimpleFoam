@@ -25,34 +25,27 @@ Time per iteration on an Apple M2 Max at the GPU's full clock, without function 
 You need an Apple silicon Mac with macOS 15 Sequoia or later, and [Homebrew](https://brew.sh).
 
 ```sh
-brew install macfoam/openfoam/openfoam@14 macfoam/openfoam/gpusimplefoam
-```
-
-The first of the two is [macfoam](https://github.com/macfoam/macfoam), OpenFOAM 14 for the Mac.
-
-<details><summary><b>Or build it yourself</b></summary>
-
-```sh
 brew install eigen macfoam/openfoam/openfoam@14
 git clone https://github.com/macfoam/gpuSimpleFoam
 openfoam14 gpuSimpleFoam/metal/Allwmake
 ```
 
-This takes about a minute and puts the solver into your own OpenFOAM folder, `~/OpenFOAM`. There it takes precedence over the one from Homebrew.
-</details>
+The last line builds the solver in about a minute and puts it into your own OpenFOAM folder, `~/OpenFOAM`. A ready-built package for Homebrew is in preparation.
 
 ## Use
 
 Run it in a case folder, in place of `foamRun`:
 
 ```sh
-openfoam14 gpuSimpleFoam
+GS_OF14_DIVDEVTAU=0 openfoam14 gpuSimpleFoam
 ```
+
+> **Why `GS_OF14_DIVDEVTAU=0`?** It computes one turbulent stress term as OpenFOAM 12 does. With OpenFOAM 14's own form, wind around buildings with `realizableKE` can diverge, in `foamRun` too. Where both forms converge, results differ slightly from the app's `foamRun`: up to 0.6 m/s at single points in the smallest case above. Leave it out to follow `foamRun`.
 
 To try it, this copies, meshes and solves OpenFOAM's wind-around-buildings tutorial in about a minute:
 
 ```sh
-openfoam14 bash -c 'mkdir -p $FOAM_RUN && cp -r $FOAM_TUTORIALS/incompressibleFluid/windAroundBuildings $FOAM_RUN/windOnGPU && cd $FOAM_RUN/windOnGPU && sed -i "" s/foamRun/gpuSimpleFoam/ Allrun && ./Allrun'
+GS_OF14_DIVDEVTAU=0 openfoam14 bash -c 'mkdir -p $FOAM_RUN && cp -r $FOAM_TUTORIALS/incompressibleFluid/windAroundBuildings $FOAM_RUN/windOnGPU && cd $FOAM_RUN/windOnGPU && sed -i "" s/foamRun/gpuSimpleFoam/ Allrun && ./Allrun'
 ```
 
 The solver takes about 10 s of that. `foamRun` takes 39 s on 8 cores.

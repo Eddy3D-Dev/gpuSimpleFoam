@@ -1088,6 +1088,19 @@ urban case, 500 iterations, against the released `foamRun` on 8 cores:
 
 Builds against the development OpenFOAM are as before: identical bits for `r105_500`, `r512_1` and `cav_nsums`.
 
+**OpenFOAM 14's own form can diverge.** Wind around the GT campus buildings (718,766 cells, `realizableKE`, no heat),
+300 iterations, largest speed. For `foamRun` only this line was changed, in the released app:
+
+| | OpenFOAM 14's form | OpenFOAM 12's (Eddy3D's) form |
+|---|---:|---:|
+| `foamRun`, 8 cores | 17,228 m/s | 6.436 m/s |
+| this port | 23,228 m/s | 6.436 m/s |
+
+Continued from the converged solution, OpenFOAM 14's form diverges as well. It starts in small cells near buildings,
+where one cell has 117 times the viscosity of its neighbour. The next macfoam app is to have OpenFOAM 12's form;
+`Allwmake` then takes it by itself. With that form the port differs from `foamRun` here by 0.002 m/s on average and
+up to 0.05 m/s near the ground.
+
 **kOmegaSST** stopped in its first iteration (`the omega equation has a non-finite residual before its solve`). Metal's
 default `tanh` is 0 at 44 and NaN from 45 on, with safe math too, and the blending functions ask for up to 1e4. The
 prelude now takes `precise::tanh`; `runtimeTest` checks it. No other model uses `tanh`.
