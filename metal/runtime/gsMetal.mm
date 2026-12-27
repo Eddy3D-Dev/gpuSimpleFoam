@@ -78,45 +78,73 @@ kernel void gsmGatherAdd(constant GatherAdd& a [[buffer(0)]], uint i [[thread_po
     a.target[i] = s;
 }
 
-// Adds up the block sums of a launch's reductions, in a fixed order, and adds the
-// totals to the targets. SIMD group g does reductions g, g + 8, ... The time here is
-// the wait for one load after another, so each lane reads 32 terms at once. The
-// pragma is needed: a loop that stays a loop waits for every term, 3 times slower.
+// Sum each slot in the same order as gsm_blockSums: 256 strided partials,
+// then eight per lane and finally the shuffle tree. For short grids one SIMD
+// group can finish a slot directly. For longer grids use all 256 threads
+// of a threadgroup per slot to overlap the loads of the strided partials.
 struct RedFinish { uint grid; };
-kernel void gsmReduceFinish
+kernel void gsmReduceShort
 (
     constant RedFinish& A [[buffer(0)]],
     device GsmRedBuf& red [[buffer(1)]],
     uint lane [[thread_index_in_simdgroup]],
+    uint slot [[threadgroup_position_in_grid]]
+)
+{
+    const ulong target = red.targets[slot];
+    if (!target) return;
+    device const float2* p = red.partials + slot*GSM_RED_BLOCKS;
+    gsdd s(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 8; i++)
+    {
+        const uint r = lane + 32*i;
+        const float2 v = r < A.grid ? p[r] : float2(0.0f);
+        s = gsmAddLazy(s, gsmUnpack(v));
+    }
+    s = gsmSimdSumLazy(s, lane);
+    if (lane == 0)
+    {
+        gsmRedApply(target, gsmTwoSum(s.hi, s.lo));
+        red.targets[slot] = 0;
+    }
+}
+
+kernel void gsmReduceFinish
+(
+    constant RedFinish& A [[buffer(0)]],
+    device GsmRedBuf& red [[buffer(1)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 )
 {
-    ulong target = red.targets[simd];
-    for (uint slot = simd; target != 0; slot += 8)
+    threadgroup float2 tg[256];
+    const ulong target = red.targets[slot];
+    if (!target) return;
+    device const float2* p = red.partials + slot*GSM_RED_BLOCKS;
+    gsdd s(0.0f);
+    // Keep the order within each stride, unrolling to overlap reads.
+    for (uint r = tid; r < A.grid; r += 256*8)
     {
-        const ulong next = slot + 8 < GSM_RED_SLOTS ? red.targets[slot + 8] : 0;
-        device const float2* p = red.partials + slot*GSM_RED_BLOCKS;
-        // 256 strided sums, 8 on each lane; then as in gsm_blockSums
-        gsdd acc[8];
-        for (uint g = 0; g < 8; g++) acc[g] = gsdd(0.0f, 0.0f);
-        for (uint r = lane; r < A.grid; r += 32*32)
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; i++)
         {
-            float2 v[32];
-            #pragma clang loop unroll(full)
-            for (uint g = 0; g < 32; g++) v[g] = p[r + 32*g < A.grid ? r + 32*g : r];
-            #pragma clang loop unroll(full)
-            for (uint g = 0; g < 32; g++) if (r + 32*g < A.grid) acc[g % 8] = gsmAddLazy(acc[g % 8], gsdd(v[g].x, v[g].y));
+            const uint j = r + 256*i;
+            if (j < A.grid) s = gsmAddLazy(s, gsmUnpack(p[j]));
         }
-        gsdd s(0.0f, 0.0f);
-        for (uint g = 0; g < 8; g++) s = gsmAddLazy(s, acc[g]);
-        s = gsmSimdSumLazy(s, lane);
-        s = gsmTwoSum(s.hi, s.lo);
+    }
+    tg[tid] = gsmPack(s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0)
+    {
+        const gsdd total = gsmSumOf(tg, lane);
         if (lane == 0)
         {
-            gsmRedApply(target, s);
+            gsmRedApply(target, total);
             red.targets[slot] = 0;
         }
-        target = next;
     }
 }
 
@@ -480,6 +508,7 @@ gsmKernel fill4 = {&fillCopyLib, "gsmFill4", sizeof(FillArgs), nullptr, false};
 gsmKernel fill1 = {&fillCopyLib, "gsmFill1", sizeof(FillArgs), nullptr, false};
 gsmKernel copy4 = {&fillCopyLib, "gsmCopy4", sizeof(CopyArgs), nullptr, false};
 gsmKernel copy1 = {&fillCopyLib, "gsmCopy1", sizeof(CopyArgs), nullptr, false};
+gsmKernel redShort = {&fillCopyLib, "gsmReduceShort", sizeof(RedFinishArgs), nullptr, false};
 gsmKernel redFinish = {&fillCopyLib, "gsmReduceFinish", sizeof(RedFinishArgs), nullptr, false};
 gsmKernel gatherAdd = {&fillCopyLib, "gsmGatherAdd", sizeof(GatherAddArgs), nullptr, false};
 
@@ -885,7 +914,9 @@ void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args
         if (k.reduces && grid > 1 && grid <= long(kRedBlocks))
         {
             const RedFinishArgs rf = {uint32_t(grid)};
-            gsmLaunch(redFinish, 1, 256, &rf);
+            // Each slot is independent. A null target skips unused slots, including holes.
+            if (grid <= 256) gsmLaunch(redShort, kRedSlots, 32, &rf);
+            else gsmLaunch(redFinish, kRedSlots, 256, &rf);
         }
     }
 }

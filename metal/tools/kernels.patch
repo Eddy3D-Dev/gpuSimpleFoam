@@ -7,6 +7,13 @@ or a sign instead; and kResidual and kHbyA go through the faces once, not two an
 three times. The order of the additions is upstream's. The Jacobi sweeps read each
 cell's neighbours in 16 bits, as offsets from the cell (m.cfNbr16), if they fit.
 
+kGradVec and kGradScaExact collect the bounds for cellLimited while they read
+the neighbouring values. The limiter works on the gradient in registers.
+kUCells writes the momentum coefficients in cell order. kJacobiRes3 adds them
+in that same order for all three row sums, so there is no row-sum buffer.
+kSCells also writes the scalar solve's coefficients. Only cells next to a fixed
+cell revisit the faces to adjust the source after relaxation, as kSFix does.
+
 In gpuSimple.cu the pressure corrector waits for the GPU less often: what does not
 depend on a value read back is launched before the read, upstream's residual goes to
 the GPU behind the solve, and a pass that would find nothing to do is not started.
@@ -23,6 +30,16 @@ its values hold the same numbers here.
 To change it, edit build/src after a build, then in metal/, for each file f here:
   diff -u -L a/$f -L b/$f ../src/gpuSimpleFoam/$f build/src/$f
 
+--- a/gsAdjoint.cuh
++++ b/gsAdjoint.cuh
+@@ -393,7 +393,6 @@
+         );
+         gsadj::kAdd<<<blocks(3*nC), TPB>>>(3*nC, a.atc, s.u.B);
+         kGradSca<<<blocks(nC), TPB>>>(m, pa, a.pab, s.gp);
+-        kCellCoeffs<<<blocks(nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
+
+         gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
+         s.sync();
 --- a/gsAmg.cuh
 +++ b/gsAmg.cuh
 @@ -377,7 +377,6 @@
@@ -45,7 +62,198 @@ To change it, edit build/src after a build, then in metal/, for each file f here
              L.x = alloc<float>(L.n);
 --- a/gsFlow.cuh
 +++ b/gsFlow.cuh
-@@ -558,22 +558,14 @@
+@@ -106,23 +106,36 @@
+     }
+ }
+
+-__global__ void kLimitGradVec
++//- Gauss linear gradient of a vector. Gather the limiter bounds while
++//  the neighbouring velocities are still in registers.
++__global__ void kGradVec
+ (
+-    const DMesh m, const double k, const double* U, const double* Ub, double* G
++    const DMesh m, const double* U, const double* Ub, double* G, const double k = 0
+ )
+ {
+     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+     if (c >= m.nC) return;
++    double g[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+     double Uc[3], mx[3], mn[3];
+     for (int j = 0; j < 3; j++) Uc[j] = mx[j] = mn[j] = U[3*c+j];
+     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+     {
+         const int nb = m.cfNbr[q];
++        const int e = m.cfFace[q];
++        const int f = e >= 0 ? e : ~e;
++        const double s = e >= 0 ? 1.0 : -1.0;
++        const double wf = m.w[f];
++        double Uf[3];
+         for (int j = 0; j < 3; j++)
+         {
+-            mx[j] = fmax(mx[j], U[3*nb+j]);
+-            mn[j] = fmin(mn[j], U[3*nb+j]);
++            const double other = U[3*nb+j];
++            mx[j] = fmax(mx[j], other);
++            mn[j] = fmin(mn[j], other);
++            Uf[j] = wf*(e >= 0 ? Uc[j] : other) + (1.0 - wf)*(e >= 0 ? other : Uc[j]);
+         }
++        for (int i = 0; i < 3; i++)
++            for (int j = 0; j < 3; j++)
++                g[3*i+j] += s*m.Sf[3*f+i]*Uf[j];
+     }
+     for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+     {
+@@ -132,7 +145,17 @@
+             mx[j] = fmax(mx[j], Ub[3*b+j]);
+             mn[j] = fmin(mn[j], Ub[3*b+j]);
+         }
++        for (int i = 0; i < 3; i++)
++            for (int j = 0; j < 3; j++)
++                g[3*i+j] += m.bSf[3*b+i]*Ub[3*b+j];
+     }
++    const double rV = 1.0/m.V[c];
++    for (int i = 0; i < 9; i++) g[i] *= rV;
++    if (!(k > 0))
++    {
++        for (int i = 0; i < 9; i++) G[9*c+i] = g[i];
++        return;
++    }
+     for (int j = 0; j < 3; j++)
+     {
+         mx[j] -= Uc[j];
+@@ -144,8 +167,6 @@
+             mn[j] -= w;
+         }
+     }
+-    double g[9];
+-    for (int i = 0; i < 9; i++) g[i] = G[9*c+i];
+     double lim[3] = {1, 1, 1};
+     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+     {
+@@ -174,36 +195,6 @@
+     const int b = blockIdx.x*blockDim.x + threadIdx.x;
+     if (b >= m.nB || type[b] != GS_ZERO_GRADIENT) return;
+     pb[b] = p[m.bCell[b]];
+-}
+-
+-//- Gauss linear gradient of a vector: G_ij = sum Sf_i U_f_j / V
+-__global__ void kGradVec(const DMesh m, const double* U, const double* Ub, double* G)
+-{
+-    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+-    if (c >= m.nC) return;
+-    double g[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+-    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+-    {
+-        const int e = m.cfFace[q];
+-        const int f = e >= 0 ? e : ~e;
+-        const double s = e >= 0 ? 1.0 : -1.0;
+-        const double wf = m.w[f];
+-        const int o = m.own[f], n = m.nei[f];
+-        double Uf[3];
+-        for (int j = 0; j < 3; j++) Uf[j] = wf*U[3*o+j] + (1.0 - wf)*U[3*n+j];
+-        for (int i = 0; i < 3; i++)
+-            for (int j = 0; j < 3; j++)
+-                g[3*i+j] += s*m.Sf[3*f+i]*Uf[j];
+-    }
+-    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+-    {
+-        const int b = m.cbFace[q];
+-        for (int i = 0; i < 3; i++)
+-            for (int j = 0; j < 3; j++)
+-                g[3*i+j] += m.bSf[3*b+i]*Ub[3*b+j];
+-    }
+-    const double rV = 1.0/m.V[c];
+-    for (int k = 0; k < 9; k++) G[9*c+k] = g[k]*rV;
+ }
+
+ //- Gauss linear gradient of a scalar
+@@ -218,7 +209,8 @@
+         const int f = e >= 0 ? e : ~e;
+         const double s = e >= 0 ? 1.0 : -1.0;
+         const double wf = m.w[f];
+-        const double pf = wf*p[m.own[f]] + (1.0 - wf)*p[m.nei[f]];
++        const int nb = m.cfNbr[q];
++        const double pf = wf*p[e >= 0 ? c : nb] + (1.0 - wf)*p[e >= 0 ? nb : c];
+         s0 += s*m.Sf[3*f]*pf; s1 += s*m.Sf[3*f+1]*pf; s2 += s*m.Sf[3*f+2]*pf;
+     }
+     for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+@@ -237,18 +229,24 @@
+ //  uniform field the result is the round-off of the cell's face-area sum,
+ //  with foamRun's bits; the NVD/TVD limiters take its sign there
+ //  (kSFaces), so the plain kGradSca will not do for them.
+-__global__ void kGradScaExact(const DMesh m, const double* p, const double* pb, double* g)
++__global__ void kGradScaExact(const DMesh m, const double* p, const double* pb, double* g, const double k)
+ {
+     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+     if (c >= m.nC) return;
++    // Gather the bounds here too, before the cellLimited pass over face offsets.
++    const double pc = p[c];
++    double mx = pc, mn = pc;
+     double s0 = 0, s1 = 0, s2 = 0;
+     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+     {
+         const int e = m.cfFace[q];
+         const int f = e >= 0 ? e : ~e;
+         const double s = e >= 0 ? 1.0 : -1.0;
+-        const double pN = p[m.nei[f]];
+-        const double pf = __dadd_rn(__dmul_rn(m.w[f], p[m.own[f]] - pN), pN);
++        const double other = p[m.cfNbr[q]];
++        mx = fmax(mx, other);
++        mn = fmin(mn, other);
++        const double pN = e >= 0 ? other : pc;
++        const double pf = __dadd_rn(__dmul_rn(m.w[f], (e >= 0 ? pc : other) - pN), pN);
+         s0 = __dadd_rn(s0, s*__dmul_rn(m.Sf[3*f], pf));
+         s1 = __dadd_rn(s1, s*__dmul_rn(m.Sf[3*f+1], pf));
+         s2 = __dadd_rn(s2, s*__dmul_rn(m.Sf[3*f+2], pf));
+@@ -256,12 +254,38 @@
+     for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+     {
+         const int b = m.cbFace[q];
++        mx = fmax(mx, pb[b]);
++        mn = fmin(mn, pb[b]);
+         s0 = __dadd_rn(s0, __dmul_rn(m.bSf[3*b], pb[b]));
+         s1 = __dadd_rn(s1, __dmul_rn(m.bSf[3*b+1], pb[b]));
+         s2 = __dadd_rn(s2, __dmul_rn(m.bSf[3*b+2], pb[b]));
+     }
+     const double V = m.V[c];
+-    g[3*c] = s0/V; g[3*c+1] = s1/V; g[3*c+2] = s2/V;
++    const double g0 = s0/V, g1 = s1/V, g2 = s2/V;
++    double lim = 1;
++    if (k > 0)
++    {
++        mx -= pc;
++        mn -= pc;
++        if (k < 1.0)
++        {
++            const double w = (1.0/k - 1.0)*(mx - mn);
++            mx += w;
++            mn -= w;
++        }
++        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
++        {
++            const int e = m.cfFace[q];
++            const double* d = e >= 0 ? m.dO + 3*e : m.dN + 3*(~e);
++            limitFace(lim, mx, mn, d[0]*g0 + d[1]*g1 + d[2]*g2);
++        }
++        for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
++        {
++            const double* d = m.bD + 3*m.cbFace[q];
++            limitFace(lim, mx, mn, d[0]*g0 + d[1]*g1 + d[2]*g2);
++        }
++    }
++    g[3*c] = lim*g0; g[3*c+1] = lim*g1; g[3*c+2] = lim*g2;
+ }
+
+ //- gaussGrad::correctBoundaryConditions for grad(U) on boundary faces:
+@@ -343,6 +367,7 @@
+     double *D, *Dk, *DA, *B, *rAU;
+     //- effective viscosity, cells and boundary faces
+     double *nuC, *nuB;
++    double* offC;                  // same scratch as the scalar solves, in cfNbr order
+ };
+
+ //- Momentum matrix, internal faces: the bounded/upwind convection, minus the
+@@ -558,22 +583,15 @@
      for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
      {
          const int e = m.cfFace[q];
@@ -71,12 +279,13 @@ To change it, edit build/src after a build, then in metal/, for each file f here
 +        const double* up = e >= 0 ? u.upper : u.lower;
 +        D0 -= lo[f];
 +        sumOff += fabs(up[f]);
++        u.offC[q] = up[f];
 +        netPhi += s*phi[f];
 +        for (int j = 0; j < 3; j++) S[j] += s*u.e[3*f+j];
      }
      // boundary: per component sums of internalCoeffs, and the sums of
      // cmptMax(cmptMag(ic)), cmptMin(ic) and cmptAv(ic) used by relax and A()
-@@ -700,7 +692,8 @@
+@@ -700,7 +718,8 @@
      for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
      {
          const int e = m.cfFace[q];
@@ -86,7 +295,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      }
      return s;
  }
-@@ -728,8 +721,17 @@
+@@ -728,34 +747,21 @@
      if (c < m.nC)
      {
          const double xRef = xSum[0]/m.nC;
@@ -106,14 +315,54 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          r = fabs(b[c] - Ax);
          nf = fabs(Ax - sA) + fabs(b[c] - sA);
      }
-@@ -845,7 +847,15 @@
+     blockAdd2(r, nf, acc);
+-}
+-
+-//- The momentum matrix's off-diagonal coefficients in cell order (parallel
+-//  to cfNbr) and each component's row sums Dk + sum(off), once per outer
+-//  iteration
+-__global__ void kCellCoeffs
+-(
+-    const DMesh m, const double* Dk, const double* upper, const double* lower,
+-    double* offC, double* rowSum
+-)
+-{
+-    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+-    if (c >= m.nC) return;
+-    double sum = 0;
+-    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+-    {
+-        const int e = m.cfFace[q];
+-        const double a = e >= 0 ? upper[e] : lower[~e];
+-        offC[q] = a;
+-        sum += a;
+-    }
+-    for (int k = 0; k < 3; k++) rowSum[3*c+k] = Dk[3*c+k] + sum;
+ }
+
+ //- Block-reduce N values and atomically add value j to acc[idx[j]]
+@@ -816,7 +822,7 @@
+ //  stops at its own sweep, on the device (JStop).
+ __global__ void kJacobiRes3
+ (
+-    const DMesh m, const double* offC, const double* diag, const double* rowSum,
++    const DMesh m, const double* offC, const double* diag,
+     const double* xPrev, const double* x, double* xNew, const double* b, double* acc,
+     int i, const JStop js, const JRing jr
+ )
+@@ -844,10 +850,22 @@
+     double v[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
      if (c < m.nC)
      {
-         double off[3] = {0, 0, 0};
+-        double off[3] = {0, 0, 0};
 -        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
++        // The three rows share their off-diagonal sum. Form it in face order
++        // while the coefficients are in registers, saving three loads per cell.
++        double off[3] = {0, 0, 0}, sum = 0;
 +        if (m.cfNbr16) for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
 +        {
 +            const double a = offC[q];
++            sum += a;
 +            const int nb = c + m.cfNbr16[q];
 +            off[0] += a*x[3*nb];
 +            off[1] += a*x[3*nb + 1];
@@ -122,8 +371,20 @@ To change it, edit build/src after a build, then in metal/, for each file f here
 +        else for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
          {
              const double a = offC[q];
++            sum += a;
              const int nb = m.cfNbr[q];
-@@ -890,11 +900,22 @@
+             off[0] += a*x[3*nb];
+             off[1] += a*x[3*nb + 1];
+@@ -861,7 +879,7 @@
+                 continue;
+             }
+             const double d = diag[3*c + k];
+-            const double rs = rowSum[3*c + k];
++            const double rs = d + sum;
+             const double bk = b[k*m.nC + c];
+             const double xRef = mean[k];
+             const double Ax = d*x[3*c + k] + off[k];
+@@ -890,11 +908,22 @@
      const int c = blockIdx.x*blockDim.x + threadIdx.x;
      if (c >= m.nC) return;
      const double DA = u.DA[c];
@@ -147,7 +408,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
            + (DA - u.Dk[3*c+k])*U[3*c+k]
          )/DA;
      }
-@@ -1421,7 +1442,7 @@
+@@ -1421,7 +1450,7 @@
          for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
          {
              const int e = m.cfFace[q];
@@ -156,9 +417,43 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          }
          for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
          {
+--- a/gsFluidHost.cuh
++++ b/gsFluidHost.cuh
+@@ -481,7 +481,6 @@
+             );
+         }
+         kFluidNeg<<<blocks(3*m.nC), TPB>>>(3*m.nC, f.netForce, s.gp);
+-        kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
+         gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
+         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+         kFluidK<<<blocks(m.nC), TPB>>>(m.nC, s.U, f.K);
+--- a/gsGasHost.cuh
++++ b/gsGasHost.cuh
+@@ -104,7 +104,6 @@
+         {
+             // solve(UEqn == -fvc::grad(p))
+             kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+-            kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
+             gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
+             gsv::kVEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub);
+             kFluidK<<<blocks(m.nC), TPB>>>(m.nC, s.U, f.K);
 --- a/gsKOmegaSST.cuh
 +++ b/gsKOmegaSST.cuh
-@@ -408,21 +408,14 @@
+@@ -398,31 +398,33 @@
+     const double* phi, const double* phiB, const double* x,
+     const double* k, const double* eps, const double* Gk,
+     const double* rC1, const double* rMagS, SCoeffs sc, const SSTFields sst,
++    const int* fix, double* offC, double* diag, double* rowSum, double* rhs,
+     const int bounded = 1, const double rDeltaT = 0, const double* x0 = nullptr,
+     const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* x00 = nullptr
+ )
+ {
+     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+     if (c >= m.nC) return;
++    const bool fixed = fix && fix[c];
++    bool touchesFixed = false;
++    double sum = 0;
+     double D0 = 0, sumOff = 0, S = 0, netPhi = 0;
      for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
      {
          const int e = m.cfFace[q];
@@ -183,12 +478,47 @@ To change it, edit build/src after a build, then in metal/, for each file f here
 +        const double* up = e >= 0 ? sc.upper : sc.lower;
 +        D0 -= lo[f];
 +        sumOff += fabs(up[f]);
++        const bool constrained = fix ? fix[m.cfNbr[q]] != 0 : false;
++        touchesFixed |= constrained;
++        const double a = fixed || constrained ? 0.0 : up[f];
++        offC[q] = a;
++        sum += a;
 +        netPhi += s*phi[f];
 +        S += s*sc.e[f];
      }
      double icS = 0, icAbs = 0, bcS = 0;
      for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
-@@ -602,7 +595,11 @@
+@@ -503,10 +505,25 @@
+         D = fmax(fabs(D0 + icAbs), sumOff)/alpha - icS;
+         S += (D - D0)*x[c];
+     }
+-    sc.D[c] = D;
+-    sc.B[c] = S;
+-    sc.icS[c] = icS;
+-    sc.bcS[c] = bcS;
++    // As in kSFix, move constrained neighbours into the relaxed source
++    // in face order. Only cells next to a wall need this second walk.
++    if (touchesFixed && !fixed)
++    {
++        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
++        {
++            const int nb = m.cfNbr[q];
++            if (fix[nb])
++            {
++                const int e = m.cfFace[q];
++                const double a = e >= 0 ? sc.upper[e] : sc.lower[~e];
++                S -= a*x[nb];
++            }
++        }
++    }
++    const double d = fixed ? D : D + icS;
++    diag[c] = d;
++    rowSum[c] = d + sum;
++    rhs[c] = fixed ? D*x[c] : S + bcS;
+ }
+
+ //- The solve's coefficients in cell order, with fvMatrix::setValues for the
+@@ -602,7 +619,11 @@
      if (c < m.nC)
      {
          double off = 0;
@@ -213,6 +543,15 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      double totalV;
 --- a/gpuSimple.cu
 +++ b/gpuSimple.cu
+@@ -69,7 +69,7 @@
+     //  state and per-sweep reduction slots and their host copy, last sweep
+     //  counts
+     static const int nRing = 3;
+-    double *offC, *rowSum, *xRing[nRing], *accU;
++    double *offC, *xRing[nRing], *accU;
+     std::vector<double> accUHost;
+     int prevUIters[3];
+     // pressure
 @@ -213,6 +213,9 @@
          GS_CUDA(cudaMemsetAsync(acc, 0, 2*sizeof(double)));
      }
@@ -251,7 +590,67 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          const double r = h[0], nf = h[1];
          lastNf = nf + 1e-20;
          return r/(nf + 1e-20);
-@@ -683,6 +701,17 @@
+@@ -444,17 +462,17 @@
+         if (ctl.turbConvection)
+         {
+             kGradSca<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
++            if (gradLimit > 0)
++            {
++                kLimitGradSca<<<blocks(m.nC), TPB>>>(m, gradLimit, x, xb, tgS);
++            }
+         }
+         else
+         {
+             // limitedLinear reads the sign of this gradient where the field
+             // is uniform: foamRun's round-off, bit for bit
+-            kGradScaExact<<<blocks(m.nC), TPB>>>(m, x, xb, tgS);
++            kGradScaExact<<<blocks(m.nC), TPB>>>(m, x, xb, tgS, gradLimit);
+         }
+-        if (gradLimit > 0)
+-        {
+-            kLimitGradSca<<<blocks(m.nC), TPB>>>(m, gradLimit, x, xb, tgS);
+-        }
+         kSFaces<<<blocks(m.nF), TPB>>>(m, ctl.limitedLinearK, ctl.turbConvection, ctl.laplacianCorrected, ctl.laplacianLimit, phi, x, tgS, tGam, sc);
+         kSBFaces<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, xb, tGamB, mode == 0 || mode == 2, sc);
+         const SSTFields sst{sGbyNu, sS2, sF1, sF23, sCD};
+@@ -462,9 +480,9 @@
+         kSCells<<<blocks(m.nC), TPB>>>
+         (
+             m, ctl, mode, alpha, phi, phiB, x, tk, teps, tGk, tC1, tMagS, sc, sst,
++            fix, offC, tDiag, tRowSum, tB,
+             tBounded, tRDeltaT, kField ? k0 : eps0, tcT, tcT0, tcT00, kField ? k00 : eps00
+         );
+-        kSFix<<<blocks(m.nC), TPB>>>(m, sc, fix, x, offC, tDiag, tRowSum, tB);
+
+         sweepS(mode, x, tol, relTol, maxIter, rInit, rFinal, iters);
+         kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, x, xb, 0);
+@@ -473,11 +491,7 @@
+     //- kOmegaSSTBase::correct()
+     void correctSST(gsReport* rep)
+     {
+-        kGradVec<<<blocks(m.nC), TPB>>>(m, U, Ub, G);
+-        if (ctl.gradULimit > 0)
+-        {
+-            kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, U, Ub, G);
+-        }
++        kGradVec<<<blocks(m.nC), TPB>>>(m, U, Ub, G, ctl.gradULimit);
+         kSSTGrad<<<blocks(m.nC), TPB>>>(m.nC, G, tnut, tGk, sGbyNu, sS2);
+
+         // omegaWallFunction: G and omega in the wall cells
+@@ -540,11 +554,7 @@
+             return;
+         }
+         // G from the corrected U (grad(U) as the momentum equation has it)
+-        kGradVec<<<blocks(m.nC), TPB>>>(m, U, Ub, G);
+-        if (ctl.gradULimit > 0)
+-        {
+-            kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, U, Ub, G);
+-        }
++        kGradVec<<<blocks(m.nC), TPB>>>(m, U, Ub, G, ctl.gradULimit);
+         kTurbProd<<<blocks(m.nC), TPB>>>(m, G, tnut, tGk);
+         if (ctl.realizable)
+         {
+@@ -683,6 +693,17 @@
              cfNbr[q] = e >= 0 ? h.neighbour[e] : h.owner[~e];
          }
          m.cfNbr = s.track(dcopy(cfNbr.data(), cfNbr.size()));
@@ -269,7 +668,36 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      }
      m.cbStart = s.track(dcopy(cbStart.data(), cbStart.size()));
      m.cbFace = s.track(dcopy(cbFace.data(), cbFace.size()));
-@@ -1771,7 +1800,11 @@
+@@ -1577,9 +1598,8 @@
+         {
+             int nOff = 0;
+             GS_CUDA(cudaMemcpy(&nOff, s->m.cfStart + nC, sizeof(int), cudaMemcpyDeviceToHost));
+-            s->offC = s->track(dalloc<double>(nOff));
++            s->u.offC = s->offC = s->track(dalloc<double>(nOff));
+         }
+-        s->rowSum = s->track(dalloc<double>(3*nC));
+         for (int r = 0; r < gsSolverImpl::nRing; r++)
+         {
+             s->xRing[r] = s->track(dalloc<double>(3*nC));
+@@ -1726,7 +1746,7 @@
+         jacobiSolve
+         (
+             s.jgraphs, s.jcap,
+-            {s.accU, s.U, r[0], r[1], r[2], s.offC, s.u.Dk, s.rowSum, s.bU},
++            {s.accU, s.U, r[0], r[1], r[2], s.offC, s.u.Dk, s.bU},
+             tol, relTol, maxSweep,
+             std::max(s.prevUIters[0], std::max(s.prevUIters[1], s.prevUIters[2])),
+             s.accU, s.accUHost, 3, 9, s.jsum, s.jout,
+@@ -1739,7 +1759,7 @@
+             {
+                 kJacobiRes3<<<blocks(m.nC), TPB, 0, cs>>>
+                 (
+-                    m, s.offC, s.u.Dk, s.rowSum, r[(i + 2) % 3], r[i % 3], r[(i + 1) % 3],
++                    m, s.offC, s.u.Dk, r[(i + 2) % 3], r[i % 3], r[(i + 1) % 3],
+                     s.bU, acc, i, js, JRing{r[0], r[1], r[2], ctlp}
+                 );
+             },
+@@ -1771,7 +1791,11 @@
  static void gsPressureSolve
  (
      gsSolverImpl& s, gsReport* rep, const double r0, const double tol,
@@ -282,7 +710,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
  )
  {
      const DMesh& m = s.m;
-@@ -1807,7 +1840,7 @@
+@@ -1807,7 +1831,7 @@
              s.amg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, s.vals);
              rep->pSetups++;
          }
@@ -291,7 +719,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          {
              s.amg->refresh();
          }
-@@ -1818,14 +1851,17 @@
+@@ -1818,14 +1842,17 @@
          for (int pass = 0; pass < 5 && r > target && its < maxIt; pass++)
          {
              const gsamg::Result res =
@@ -312,7 +740,29 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          }
      };
  
-@@ -2126,14 +2162,12 @@
+@@ -2045,11 +2072,7 @@
+         s.gradUValid = s.gradPValid = false;
+         if (!gradUValid)
+         {
+-            kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
+-            if (ctl.gradULimit > 0)
+-            {
+-                kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+-            }
++            kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G, ctl.gradULimit);
+         }
+         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
+         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
+@@ -2062,8 +2085,6 @@
+         {
+             kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+         }
+-
+-        kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
+         if (std::getenv("GS_DEBUG"))
+         {
+             s.sync();
+@@ -2126,14 +2147,12 @@
          kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
  
          double tSolve = 0, tSetup = 0;
@@ -331,7 +781,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
              kPCells<<<blocks(m.nC), TPB>>>
              (
                  m, ctl, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, useCorr, s.pic, s.pbc,
-@@ -2141,37 +2175,56 @@
+@@ -2141,37 +2160,56 @@
              );
              s.sync();
  
@@ -406,7 +856,7 @@ To change it, edit build/src after a build, then in metal/, for each file f here
  
          // ------------------------------------------------ correctors
          if (ctl.alphaP > 0)
-@@ -2200,11 +2253,14 @@
+@@ -2200,11 +2238,14 @@
          s.sync();
          const auto t3 = clock::now();
  
@@ -422,3 +872,35 @@ To change it, edit build/src after a build, then in metal/, for each file f here
          rep->tTurbulence = sec(t3, clock::now());
  
          // the next iteration's predictor may take these as they are: grad(p)
+@@ -2566,17 +2607,12 @@
+         // ------------------------------------------------ momentum matrix
+         // fvm::ddt(U) + fvm::div(phi, U) - laplacian(nu, U), with phi the
+         // old time's flux; kept for every corrector (OpenFOAM's tUEqn)
+-        kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
+-        if (ctl.gradULimit > 0)
+-        {
+-            kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+-        }
++        kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G, ctl.gradULimit);
+         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
+         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
+         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
+         kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u, rDeltaT, s.U0, cT, cT0, cT00, s.U00);
+         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+-        kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
+
+         if (s.tc.momentumPredictor)
+         {
+@@ -3036,11 +3072,7 @@
+         const auto t0 = clock::now();
+
+         // the unrelaxed momentum matrix (as the SIMPLE predictor builds it)
+-        kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
+-        if (ctl.gradULimit > 0)
+-        {
+-            kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+-        }
++        kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G, ctl.gradULimit);
+         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
+         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
+         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);

@@ -1009,7 +1009,9 @@ means: the new runs differ from the old ones no more than the old ones differ fr
 - **A concurrent encoder with barriers only where a launch needs an earlier one**: most of the 1,470 launches
   form one chain, so at about `1 us` per barrier there is at most `0.3 ms` in it. Not built.
 
-### What is left
+### What was left after step 21
+
+Step 22 below covers part of items 4, 5 and 7.
 
 In order of what it brings at 1.05M cells:
 
@@ -1110,3 +1112,65 @@ With `limitedLinear 1` for k and omega, 3 of 3 runs stop after 313 to 452 iterat
 
 Not checked: kOmegaSST with `F3`, with the low-Reynolds wall functions or on a wind case; macOS 15 and 26 themselves;
 any Mac but this one.
+
+## Step 22. Fewer mesh passes and parallel reduction finishes (2026-12-27)
+
+The baseline is `0e6f824`. Both builds used OpenFOAM `14-0cddfb06b56d` on
+the same M2 Max as the earlier tests. Solver settings and tolerances stayed
+the same.
+
+- `kGradVec` and `kGradScaExact` collect the bounds for the limiter while computing
+  the gradient. The limiter then uses that gradient directly. The cell and its
+  neighbour give the two sides of each internal face in the original order.
+- `kUCells` writes the off-diagonal coefficients in cell order. Each momentum
+  sweep sums them in face order while reading them for the matrix product.
+  This saves a pass and three floats per cell (12 MiB at 1,049,754 cells).
+- `kSCells` writes the scalar solve's coefficients directly. Only cells next to
+  fixed wall cells revisit their faces to adjust the source after relaxation.
+  The separate `kSFix` remains available to the compressible solver.
+- Each reduction target gets its own Metal threadgroup. Up to 256 block sums,
+  one SIMD group finishes the sum. Above that, 256 threads first accumulate
+  one strided sum each. The order of additions and 48-bit accumulation are
+  unchanged. An unused slot no longer hides a later target.
+
+With `GS_REPRODUCIBLE=1` the written fields, printed residuals, iteration counts
+and continuity errors matched the baseline byte for byte on the three urban
+meshes (500, 100 and 300 iterations) and the laminar cavity (60). The same
+checks passed on 20 iterations each of kEpsilon and kOmegaSST with
+`GS_OF14_DIVDEVTAU=1` and upwind turbulence convection for SST.
+
+Default reductions vary between runs. Across the three urban meshes at
+500, 100 and 300 iterations, the largest RMS difference between builds
+was 0.0354% of the field range (`k` on the largest mesh). The corresponding
+maxima between repeats of the baseline and the new build were 0.0337% and
+0.0356%. These comparisons used four runs per build and the internal fields
+of `U`, `p`, `k`, `epsilon`, `nut` and `phi`.
+
+The runtime test covers unused slots on both sides of the 256-block cutoff
+and 3,000 consecutive launches. All 144 comparisons of the high and low
+parts of sums matched the previous implementation. The 36 translator tests,
+two AMG checks and ten termination tests also passed.
+
+### GPU time per iteration
+
+Runs used the default reductions and `-noFunctionObjects`. Each time is the
+median of four runs per build, using the increase in `LoopTime` from the
+end of iteration 10 to the last iteration divided by the number of iterations
+in that interval. The builds ran in alternating order.
+
+For the full-speed comparison, at least 97% of the sampled active GPU time
+had to be at 1,398 MHz (IOReport, 100 ms samples). Runs with lower clocks
+were repeated. Other solver jobs overlapped the first short runs at 1.05M
+cells. None of those runs met the clock threshold.
+
+| Cells | Iterations | Baseline ms (range) | Step 22 ms (range) | Time saved |
+|---:|---:|---:|---:|---:|
+| 105,446 | 500 | 8.383 (8.337–8.480) | 7.995 (7.956–8.033) | 4.6% |
+| 512,451 | 100 | 30.193 (30.018–30.763) | 28.978 (28.464–29.136) | 4.0% |
+| 1,049,754 | 40 | 44.765 (44.433–45.460) | 42.367 (42.236–42.784) | 5.4% |
+
+**Sustained run.** At 1,049,754 cells over 300 iterations, all four runs
+per build counted, regardless of clock. The GPU spent only 19–34% of its
+active time at 1,398 MHz. The median fell from 51.058 ms (50.894–57.118)
+to 50.160 ms (48.712–55.938). The 1.8% difference is small compared with
+the variation between runs. The CPU reference was not remeasured.

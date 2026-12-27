@@ -63,7 +63,7 @@ kernel void kDetCancel(constant DetCancel& A [[buffer(0)]], device GsmRedBuf& gs
     if (i < A.n) v = ((i & 1) ? -1.0f : 1.0f) + 1e-7f * float((i % 17) + 1);
     gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, v, A.sum);
 }
-struct Det3 { int n; device gsReal* sum; };
+struct Det3 { int n, skip; device gsReal* sum; };
 kernel void kDet3(constant Det3& A [[buffer(0)]], device GsmRedBuf& gsm_red [[buffer(1)]], GSM_KERNEL_PARAMS)
 {
     threadgroup float2 gsm_tg[128*9];
@@ -73,7 +73,7 @@ kernel void kDet3(constant Det3& A [[buffer(0)]], device GsmRedBuf& gsm_red [[bu
     int iw[9];
     for (int j = 0; j < 9; j++) { w[j] = i < A.n ? 0.125f*float((j + 1)*((i + j) % 7)) : 0.0f; iw[j] = 11 - j; }
     if (i < A.n) { v[0] = 1.0f + 1e-7f*float(i % 13); v[1] = float(i % 5) - 2.0f; v[2] = 0.25f*float(i % 3); }
-    const int idx[3] = {0, 1, 2};
+    const int idx[3] = {0, A.skip ? -1 : 1, 2};
     gsm_blockAddNDet<3>(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, v, A.sum, idx);
     gsm_blockAddNDet<9>(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, w, A.sum, iw);
     gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, i < A.n ? float(i % 2) : 0.0f, A.sum + 12);
@@ -96,8 +96,8 @@ struct kDetCancel_Args
 };
 struct kDet3_Args
 {
-    int n; gsReal* sum;
-    static kDet3_Args make(int n, gsReal* sum) { return {n, sum}; }
+    int n, skip; gsReal* sum;
+    static kDet3_Args make(int n, gsReal* sum, int skip = 0) { return {n, skip, sum}; }
     static gsmKernel& kernel() { static gsmKernel g = {&lib, "kDet3", sizeof(kDet3_Args), nullptr, true}; return g; }
 };
 
@@ -201,16 +201,19 @@ int main(int argc, char** argv) try
         CK(cudaFree(dc));
 
         // three, nine and one reductions in a row in the same threadgroup memory, in
-        // one block (which adds to the targets itself) and in many
+        // one block, on both sides of the 256-block finishing threshold,
+        // and across more than one unrolled batch of 2048 partials
         gsReal* d3;
         CK(cudaMalloc(&d3, 13*sizeof(gsReal)));
-        for (const int n3 : {200, 1000003})
+        for (const int n3 : {200, 257, 256*256, 256*256 + 1, 1000003})
         {
+            // Leave slot 1 empty in each finishing kernel. Slot 9 must still be summed.
+            const bool skip = n3 == 257 || n3 == 256*256 + 1;
             double ex[13] = {};
             for (int i = 0; i < n3; i++)
             {
                 ex[0] += double(1.0f + 1e-7f*float(i % 13));
-                ex[1] += double(float(i % 5) - 2.0f);
+                if (!skip) ex[1] += double(float(i % 5) - 2.0f);
                 ex[2] += double(0.25f*float(i % 3));
                 for (int j = 0; j < 9; j++) ex[11 - j] += 0.125*((j + 1)*((i + j) % 7));
                 ex[12] += i % 2;
@@ -221,7 +224,7 @@ int main(int argc, char** argv) try
             {
                 CK(cudaMemset(d3, 0, 13*sizeof(gsReal)));
                 const long l0 = gsmStats().launches;
-                GS_LAUNCH(kDet3, (n3 + 255)/256, 256, 0, n3, d3);
+                GS_LAUNCH(kDet3, (n3 + 255)/256, 256, 0, n3, d3, skip);
                 launches = gsmStats().launches - l0;
                 CK(cudaMemcpy(got[r0], d3, 13*sizeof(gsReal), cudaMemcpyDeviceToHost));
             }
