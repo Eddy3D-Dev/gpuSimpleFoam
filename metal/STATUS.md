@@ -471,6 +471,16 @@ Four changes in `metal/` (upstream untouched; `python3 tools/test_cu2metal.py` -
    iterate is accepted at the 24-bit `float` cancellation floor instead of spinning to `maxIter`,
    and `gsCreate` prints one `[approximated]` line when a linear tolerance is below `FLT_EPSILON`.
 
+Precision boundary (`DF64` / `gsdd` mixed-precision model): `gsdd` is the two-`float` unevaluated
+sum (`hi + lo`, ~48-bit significand, single-precision exponent range `~3.4e38`, Knuth `TwoSum` +
+`fma` `TwoProd` under `MTLMathModeSafe`). Bulk mesh/matrix data, 3-D stencils, Jacobi sweeps, AMG
+V-cycles and persistent inter-iteration fields (`U`, `p`, `phi`, `k`, `epsilon`, `nut`) remain in
+32-bit `float` (`double <-> float` at `gsAdapter.cpp` upload/download), while global reductions and
+outer CG/GCR Krylov vectors use `gsdd` (`double <-> gsdd` for host Krylov scalars). This keeps
+1x-`float` VRAM bandwidth (+5.7% at 1.05M cells) with an outer SIMPLE residual floor near `~1e-7`;
+if sub-`1e-7` outer residuals are ever needed (e.g. adjoint or `1e-12` MMS checks), persistent
+volume fields and `gsAdapter.cpp` upload/download can be promoted to `gsdd` (`double <-> gsdd`).
+
 ### Verification of the previously open precision and stability items
 
 - **`build/amgCheck 64 1.12` (1:1260 graded Poisson):** meets `1e-4` in one pass (`9.50e-5`, vs
