@@ -70,6 +70,17 @@ inline uint atomicCAS(device uint* p, uint expected, const uint v)
     return expected;
 }
 
+// The columns of a SELL row: ints, or, if the address has bit 0 set
+// (gsmShortCols), shorts that hold column - row
+inline bool gsmIsShort(device const int* c) { return reinterpret_cast<ulong>(c) & 1ul; }
+struct gsmCols16
+{
+    device const short* c;
+    int row;
+    gsmCols16(device const int* p, const int i) : c(reinterpret_cast<device const short*>(reinterpret_cast<ulong>(p) & ~1ul)), row(i) {}
+    int operator[](const int k) const thread { return row + c[k]; }
+};
+
 #define warpSum(v) simd_sum(v)
 
 // 48-bit double-float (unevaluated sum hi + lo) for deterministic reductions

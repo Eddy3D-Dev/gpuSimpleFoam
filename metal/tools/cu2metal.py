@@ -775,8 +775,11 @@ class Translator:
                 text = re.sub(r"\s*\\\n\s*", " ", text)
                 if text.count(ROW_LOOP) != 1:
                     self.err(item.file, item.line, "the row loop of GSAMG_ROW changed upstream")
-                row = written_out("j_", "w_", lambda o, _: f"{{ const int k = b_ + 32*(j_ + {o}); body }}", UNROLL_ROW)
-                text = text.replace(ROW_LOOP, f"int j_ = 0; {row}")
+                row = "{ int j_ = 0; " + written_out(
+                    "j_", "w_", lambda o, _: f"{{ const int k = b_ + 32*(j_ + {o}); body }}", UNROLL_ROW) + " }"
+                # every kernel calls its columns col: 16 or 32 bits (gsmShortCols)
+                text = text.replace(ROW_LOOP, "if (gsmIsShort(col)) { const gsmCols16 cols_(col, i); "
+                                              f"{{ const gsmCols16 col = cols_; {row} }} }} else {row}")
             m = re.match(r"\s*#\s*define\s+\w+(\([^)]*\))?", text)
             body = lex(text[m.end():], item.file, item.line, pp=False)
             return m.group(0).strip() + self.device(body, item) + "\n"
@@ -1063,6 +1066,10 @@ class Translator:
             body, count=1)
         if (n1, n2, n3) != (1, 1, 1):
             self.err(file, 1, f"gsAmg mixed-precision hook pattern changed ({n1},{n2},{n3})")
+        # 16-bit columns once a level's structure is complete
+        body, n = re.subn(r"GS_LAUNCH\(kSellFill,[^;]*L\.ss, L\.sc, L\.sm\);", r"\g<0> L.sc = gsmShortCols(L.sc, L.ss, L.n);", body)
+        if n != 1:
+            self.err(file, 1, "gsAmg column hook pattern changed")
         return body
 
     def hook_bamg_dd(self, body, file):

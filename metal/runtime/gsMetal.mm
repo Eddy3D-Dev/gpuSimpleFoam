@@ -268,12 +268,34 @@ inline void gsm_blockAddDD
     uint gsm_lane [[thread_index_in_simdgroup]], \
     uint gsm_simd [[simdgroup_index_in_threadgroup]]
 
-#define GSM_SELL_ROW(i, ss, body) \
+// The columns of a SELL row: ints, or, if the address has bit 0 set
+// (gsmShortCols), shorts that hold column - row. As in the prelude.
+inline bool gsmIsShort(device const int* c) { return reinterpret_cast<ulong>(c) & 1ul; }
+struct gsmCols16
+{
+    device const short* c;
+    int row;
+    gsmCols16(device const int* p, const int i) : c(reinterpret_cast<device const short*>(reinterpret_cast<ulong>(p) & ~1ul)), row(i) {}
+    int operator[](const int k) const thread { return row + c[k]; }
+};
+#define GSM_SELL_4(body) \
+    { const int k = b_ + 32*j_; body } { const int k = b_ + 32*(j_ + 1); body } \
+    { const int k = b_ + 32*(j_ + 2); body } { const int k = b_ + 32*(j_ + 3); body }
+// written out so that the loads of the entries overlap (UNROLL in cu2metal.py)
+#define GSM_SELL_LOOP(body) \
+    { \
+        int j_ = 0; \
+        for (; j_ + 4 <= w_; j_ += 4) { GSM_SELL_4(body) } \
+        if (j_ + 2 <= w_) { { const int k = b_ + 32*j_; body } { const int k = b_ + 32*(j_ + 1); body } j_ += 2; } \
+        if (j_ < w_) { const int k = b_ + 32*j_; body } \
+    }
+#define GSM_SELL_ROW(i, ss, sc, body) \
     { \
         const int s_ = (i) >> 5; \
         const int b_ = ss[s_] + ((i) & 31); \
         const int w_ = (ss[s_ + 1] - ss[s_]) >> 5; \
-        for (int j_ = 0; j_ < w_; j_++) { const int k = b_ + 32*j_; body } \
+        if (gsmIsShort(sc)) { const gsmCols16 col(sc, i); GSM_SELL_LOOP(body) } \
+        else { device const int* col = sc; GSM_SELL_LOOP(body) } \
     }
 
 struct DdFromF { device gsdd* dst; device const float* src; int n; int pad; };
@@ -299,7 +321,7 @@ kernel void kDdCgRes(constant DdCgRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
     if (i < A.n)
     {
         gsdd s(A.b[i], 0.0f);
-        GSM_SELL_ROW(i, A.ss, s -= gsdd(A.v[k]) * A.x[A.sc[k]];)
+        GSM_SELL_ROW(i, A.ss, A.sc, s -= gsdd(A.v[k]) * A.x[col[k]];)
         A.r[i] = s;
         A.f[i] = float(s);
         a = fabs(s);
@@ -323,7 +345,7 @@ kernel void kDdCgAp(constant DdCgAp& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
     if (i < A.n)
     {
         gsdd s(0.0f);
-        GSM_SELL_ROW(i, A.ss, s += gsdd(A.v[k]) * A.p[A.sc[k]];)
+        GSM_SELL_ROW(i, A.ss, A.sc, s += gsdd(A.v[k]) * A.p[col[k]];)
         A.Ap[i] = s;
         a = A.p[i] * s;
     }
@@ -427,7 +449,7 @@ kernel void kDdWriteRes(constant DdWriteRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
     if (i < A.n)
     {
         gsdd s(A.b[i], 0.0f);
-        GSM_SELL_ROW(i, A.ss, s -= gsmTwoProd(A.v[k], A.xout[A.sc[k]]);)
+        GSM_SELL_ROW(i, A.ss, A.sc, s -= gsmTwoProd(A.v[k], A.xout[col[k]]);)
         a = fabs(s);
     }
     gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 6);
@@ -1113,8 +1135,32 @@ cudaError_t gsmMalloc(void** p, size_t bytes)
 }
 
 
+int* gsmShortCols(int* sc, const int* ss, const int n)
+{
+    rt().sync();
+    int* c = gsmHostPtr(sc);
+    const int *s = gsmHostPtr(ss), nS = (n + 31)/32;
+    const char* e = std::getenv("GS_NO_SHORT_COLS");
+    if (e && std::atoi(e) != 0) return sc;
+    // entry k of slice q belongs to row 32 q + k % 32; the rows past n have none
+    auto offset = [&](const int q, const int k) { return 32*q + (k & 31) < n ? c[k] - (32*q + (k & 31)) : 0; };
+    for (int q = 0; q < nS; q++)
+        for (int k = s[q]; k < s[q + 1]; k++)
+            if (std::abs(offset(q, k)) > 32767) return sc;
+    // in place: a short is written at or before the int it is read from
+    for (int q = 0; q < nS; q++)
+        for (int k = s[q]; k < s[q + 1]; k++)
+        {
+            const short v = short(offset(q, k));
+            std::memcpy(reinterpret_cast<char*>(c) + 2*size_t(k), &v, 2);
+        }
+    return reinterpret_cast<int*>(reinterpret_cast<uint64_t>(sc) | 1);
+}
+
+
 cudaError_t cudaFree(void* p)
 {
+    p = reinterpret_cast<void*>(reinterpret_cast<uint64_t>(p) & ~uint64_t(1));     // gsmShortCols
     if (!p) return cudaSuccess;
     Runtime& r = rt();
     Arena* a = r.find(p);

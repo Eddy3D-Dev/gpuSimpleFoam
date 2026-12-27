@@ -194,7 +194,8 @@ int main(int argc, char** argv) try
     }
 
     // GS_REPRODUCIBLE=1: hierarchies built from scratch, and their solves, give the
-    // same bits whatever order the GPU's threads run in
+    // same bits whatever order the GPU's threads run in, and with 16-bit columns
+    // or 32-bit ones (the last two)
     const char* reproducible = std::getenv("GS_REPRODUCIBLE");
     if (reproducible && std::atoi(reproducible) != 0)
     {
@@ -202,6 +203,7 @@ int main(int argc, char** argv) try
         bool same = true;
         for (int k = 0; k < 4; k++)
         {
+            if (k == 2) setenv("GS_NO_SHORT_COLS", "1", 1);
             gsamg::Solver fresh;
             fresh.setup(n, int(A.v.size()), rp, ci, v);
             GSAMG_CUDA(cudaMemset(x, 0, n*sizeof(gsReal)));
@@ -209,7 +211,8 @@ int main(int argc, char** argv) try
             GSAMG_CUDA(cudaMemcpy((k ? again : first).data(), x, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
             same = same && (!k || !std::memcmp(first.data(), again.data(), n*sizeof(gsReal)));
         }
-        std::printf("  GS_REPRODUCIBLE: four fresh hierarchies give %s\n", same ? "the same bits" : "DIFFERENT bits");
+        unsetenv("GS_NO_SHORT_COLS");
+        std::printf("  GS_REPRODUCIBLE: four fresh hierarchies, two with 32-bit columns, give %s\n", same ? "the same bits" : "DIFFERENT bits");
         ok = ok && same;
     }
 

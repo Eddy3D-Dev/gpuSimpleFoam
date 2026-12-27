@@ -169,6 +169,11 @@ inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaDeviceSynchr
 //  its end and includes what the phase before left queued.
 bool gsmPhaseTiming();
 
+//- The columns sc of a SELL-32 matrix (ss: the starts of its slices) as 16-bit
+//  offsets from the row, if they all fit: 6 instead of 8 bytes to read per entry.
+//  Returns sc, with bit 0 set if it now holds shorts; cudaFree takes either.
+int* gsmShortCols(int* sc, const int* ss, int n);
+
 // Graphs: a recorded list of launches, fills and device copies
 cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode);
 cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t*);

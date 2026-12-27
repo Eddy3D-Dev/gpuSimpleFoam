@@ -279,6 +279,31 @@ int main(int argc, char** argv) try
         CK(cudaStreamDestroy(st));
     }
     {
+        // 40 rows in two slices, two entries each: 16-bit columns if all fit
+        const int n = 40;
+        int *ss, *sc;
+        CK(cudaMalloc(&ss, 3*sizeof(int)));
+        gsmHostPtr(ss)[1] = 64; gsmHostPtr(ss)[2] = 128;
+        for (const int far : {32767, -32768, 40000})
+        {
+            CK(cudaMalloc(&sc, 128*sizeof(int)));
+            for (int k = 0; k < 128; k++) gsmHostPtr(sc)[k] = 32*(k/64) + k % 32 + (k % 64 >= 32 ? 3 : k == 69 ? far : 0);
+            int* c = gsmShortCols(sc, ss, n);
+            const bool isShort = reinterpret_cast<uint64_t>(c) & 1;
+            bool ok = isShort == (far >= -32767 && far <= 32767);
+            for (int k = 0; k < 128 && ok; k++)
+            {
+                const int row = 32*(k/64) + k % 32;
+                if (row >= n) continue;
+                const int col = isShort ? row + reinterpret_cast<const short*>(gsmHostPtr(sc))[k] : gsmHostPtr(sc)[k];
+                ok = col == row + (k % 64 >= 32 ? 3 : k == 69 ? far : 0);
+            }
+            check(ok, "columns up to " + std::to_string(far) + " from the row are kept in " + (isShort ? "16" : "32") + " bits");
+            CK(cudaFree(c));
+        }
+        CK(cudaFree(ss));
+    }
+    {
         int* v;
         CK(cudaMalloc(&v, 1024));
         cudaEvent_t a, b;

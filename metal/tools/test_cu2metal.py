@@ -346,9 +346,10 @@ class Output(unittest.TestCase):       # rules 8 and 9
                "        %s \\\n        { const int k = b_ + 32*j_; body } }\n"
                "__global__ void kA(const int n, const int* p, double* o) { %s GSAMG_ROW(i, p, o[i] += k;) }")
         _, msl, _ = tr(row % ("for (int j_ = 0; j_ < w_; j_++)", IDX))
-        self.assertEqual(re.findall(r"j_ \+ (\d+) <= w_", msl), ["8", "4", "2", "1"])
+        # once for 16-bit and once for 32-bit columns
+        self.assertEqual(re.findall(r"j_ \+ (\d+) <= w_", msl), ["8", "4", "2", "1"]*2)
         self.assertEqual([int(o) for o in re.findall(r"32\*\(j_ \+ (\d+)\)", msl)],
-                         [*range(8), *range(4), 0, 1, 0])
+                         [*range(8), *range(4), 0, 1, 0]*2)
         with self.assertRaises(c.Unsupported):
             tr(row % ("for (int j_ = 1; j_ < w_; j_++)", IDX))
 
