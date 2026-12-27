@@ -125,9 +125,31 @@ class Kernels(unittest.TestCase):      # rules 4 and 7
         self.assertIn("struct kA_Args { int n; const int* p; float w; gsReal* z = nullptr; int nz = 0;", host)
 
     def test_reduction_memory(self):
-        _, msl, _ = tr("__global__ void kA(double* s) { blockAdd(1.0, &s[0]); }")
-        self.assertIn("threadgroup gsReal gsm_tg[8];", msl)
-        self.assertIn("gsm_blockAdd(gsm_tg, gsm_lane, gsm_simd, 1.0, &s[0]);", msl)
+        host, msl, _ = tr("__global__ void kA(double* s) { blockAdd(1.0, &s[0]); }")
+        self.assertIn("device GsmRedBuf& gsm_red [[buffer(1)]]", msl)
+        self.assertIn("threadgroup float2 gsm_tg[8];", msl)
+        self.assertIn("gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, 1.0, &s[0]);", msl)
+        self.assertIn("nullptr, true}", host)
+
+    def test_kufaces_cell_divdevtau(self):
+        src = ("__device__ inline void sDotDev2T(const double* S, const double* G, double* o) { o[0] = S[0]*G[0]; }\n"
+               "__global__ void kUFaces(const double* Sf, const double* G, double* e) {\n"
+               "  const int f = 0, o = 0, n = 1; const double wf = 0.5, nuO = 1, nuN = 2, nuf = 1.5; double Gf[9] = {};\n"
+               "  double sd[3]; sDotDev2T(m.Sf + 3*f, Gf, sd); for (int j = 0; j < 3; j++) e[j] += nuf*sd[j];\n"
+               "}\n")
+        # struct M stub so m.Sf is valid
+        _, msl, _ = tr("struct M { const double* Sf; };\n" + src.replace("const double* Sf", "const M m"), "gsFlow.cuh")
+        self.assertIn("GSM_CELL_DIVDEVTAU", msl)
+        self.assertIn("wf*nuO*sdO[j] + (1.0 - wf)*nuN*sdN[j]", msl)
+
+    def test_jstop_prelude_replacement(self):
+        src = ("struct JStop { double tol, relTol; int maxSweep; double* state; int guard; };\n"
+               "__device__ inline int jStop(const JStop& js, const double* acc, int w, int k, int i) { return 0; }\n"
+               "__global__ void kJ(const JStop js, const double* acc, int* out) { out[0] = jStop(js, acc, 3, 0, 1); }\n")
+        _, msl, _ = tr(src)
+        self.assertIn("struct JStop", msl)
+        self.assertNotIn("inline int jStop", msl)
+        self.assertIn("out[0] = jStop(js, acc, 3, 0, 1);", msl)
 
     def test_helper_with_shared_array(self):
         _, msl, _ = tr("template<int P> __device__ inline void share(const double* a, double* m)\n"

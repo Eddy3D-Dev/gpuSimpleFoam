@@ -26,14 +26,15 @@ from pathlib import Path
 
 #: helpers and built-ins that metal/prelude/gsPrelude.metal defines by hand
 PRELUDE = {
-    "warpSum", "blockAdd", "blockAdd2", "blockAddN", "atomicAdd", "atomicMax",
+    "warpSum", "blockAdd", "blockAdd2", "blockAddN", "warpAddN", "jStop",
+    "atomicAdd", "atomicMax",
     "atomicCAS", "__shfl_down_sync", "__shfl_sync", "__syncthreads",
     "__dmul_rn", "__dsub_rn", "__dadd_rn", "__double2float_rn",
     "__double_as_longlong", "__longlong_as_double",
 }
-#: these need the kernel's threadgroup array: blockAdd(...) becomes
-#: gsm_blockAdd(gsm_tg, gsm_lane, gsm_simd, ...)
-PRELUDE_TG = {"blockAdd", "blockAdd2", "blockAddN"}
+#: these need the kernel's threadgroup array and reduction buffer:
+#: blockAdd(...) -> gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, ...)
+PRELUDE_TG = {"blockAdd", "blockAdd2", "blockAddN", "warpAddN"}
 #: a function that uses one of these keeps a gsReal's bits in its 64-bit
 #: integers (atomicMax on the bits of a non-negative double): they become 32-bit
 BITS = {"__double_as_longlong", "__longlong_as_double"}
@@ -544,9 +545,9 @@ class Translator:
                 if toks[a].text != "(":
                     self.err(item.file, t.line, f"cannot read the call of {t.text}")
                 if t.text in PRELUDE_TG:
-                    out.append(Tok("id", "gsm_" + t.text, t.line))
+                    out.append(Tok("id", "gsm_" + t.text + "Det", t.line))
                     out += toks[i + 1:a + 1]
-                    out.append(Tok("raw", "gsm_tg, gsm_lane, gsm_simd, ", t.line))
+                    out.append(Tok("raw", "gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, ", t.line))
                 else:
                     extra = "".join(f", {n}" for n in h.ctx)
                     for ty, nm, size in h.shared:
@@ -630,22 +631,46 @@ class Translator:
         ptoks, body = self.kernel_parts(item)
         ps = self.params(ptoks, item)
         used = {t.text for t in body if t.kind == "id"}
+        reduces = bool(used & PRELUDE_TG)
         body, decls = self.expand(self.local_pointers(body), item)
         out = []
+        red_arg = ", device GsmRedBuf& gsm_red [[buffer(1)]]" if reduces else ""
         for name, values in self.names(item):
             out.append(f"struct {name}_Args\n{{\n")
             for decl, _, _ in ps:
                 out.append(f"    {self.device(self.member(decl), item).strip()};\n")
-            out.append(f"}};\nkernel void {name}(constant {name}_Args& gsmA [[buffer(0)]], GSM_KERNEL_PARAMS)\n{{\n")
+            out.append(f"}};\nkernel void {name}(constant {name}_Args& gsmA [[buffer(0)]]{red_arg}, GSM_KERNEL_PARAMS)\n{{\n")
             for n, v in zip(item.template or (), values):
                 out.append(f"    enum {{ {n} = {v} }};\n")
-            if used & PRELUDE_TG:
-                out.append("    threadgroup gsReal gsm_tg[8];\n")
+            if reduces:
+                out.append("    threadgroup float2 gsm_tg[8];\n")
+                out.append("    uint gsm_rslot = 0;\n")
+                out.append("    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }\n")
             out += [f"    {d}\n" for d in decls]
             for decl, pn, _ in ps:
                 out.append(f"    {self.device(decl, item).strip()} = gsmA.{pn};\n")
             out.append(f'#line {body[0].line} "{item.file}"\n')
-            out.append(self.device(body, item)[1:] + "\n")
+            kbody = self.device(body, item)[1:]
+            if name == "kUFaces":
+                pat = re.compile(
+                    r"gsReal\s+sd\[3\];\s*"
+                    r"sDotDev2T\(m\.Sf\s*\+\s*3\*f,\s*Gf,\s*sd\);\s*"
+                    r"for\s*\(int\s+j\s*=\s*0;\s*j\s*<\s*3;\s*j\+\+\)\s*e\[j\]\s*\+=\s*nuf\*sd\[j\];"
+                )
+                kbody, nrep = pat.subn(
+                    "\n#if !defined(GSM_CELL_DIVDEVTAU) || GSM_CELL_DIVDEVTAU\n"
+                    "    gsReal sdO[3], sdN[3]; "
+                    "sDotDev2T(m.Sf + 3*f, G + 9*o, sdO); "
+                    "sDotDev2T(m.Sf + 3*f, G + 9*n, sdN); "
+                    "for (int j = 0; j < 3; j++) e[j] += wf*nuO*sdO[j] + (1.0 - wf)*nuN*sdN[j];\n"
+                    "#else\n"
+                    "    gsReal sd[3]; sDotDev2T(m.Sf + 3*f, Gf, sd); "
+                    "for (int j = 0; j < 3; j++) e[j] += nuf*sd[j];\n"
+                    "#endif",
+                    kbody, count=1)
+                if nrep != 1:
+                    self.err(item.file, item.line, "kUFaces divDevTau pattern changed upstream")
+            out.append(kbody + "\n")
         return "".join(out)
 
     def msl_struct(self, item):
@@ -822,7 +847,8 @@ class Translator:
         return f"GS_LAUNCH({qual}{name}, {host(geo[0])}, {host(geo[1])}, {stream}, {args}){lost}", q
 
     def host_kernel(self, item, lib):
-        ptoks, _ = self.kernel_parts(item)
+        ptoks, body = self.kernel_parts(item)
+        reduces = "true" if ({t.text for t in body if t.kind == "id"} & PRELUDE_TG) else "false"
         out = []
         for name, _ in self.names(item):
             m, ids = [], []
@@ -838,7 +864,7 @@ class Translator:
                 f"static {name}_Args make({', '.join(m)}) {{ {name}_Args gsmR = {{}}; "
                 f"{' '.join(f'gsmR.{x} = {x};' for x in ids)} return gsmR; }} "
                 f"static gsmKernel& kernel() "
-                f'{{ static gsmKernel k = {{&::{lib}, "{name}", sizeof({name}_Args), nullptr}}; return k; }} }};')
+                f'{{ static gsmKernel k = {{&::{lib}, "{name}", sizeof({name}_Args), nullptr, {reduces}}}; return k; }} }};')
         return " ".join(out) + newlines(item.toks)
 
     # -------- driver
@@ -920,7 +946,59 @@ class Translator:
             head += f'#line 1 "{file}"\n'
         # gsReal against a double literal: std::max(x, 0.0) no longer deduces one type
         body = re.sub(r"\bstd::(max|min)\s*\(", lambda m: f"gsm{m.group(1).capitalize()}(", "".join(host))
+        if only is None and file == "gsAmg.cuh":
+            body = self.hook_amg_dd(body, file)
+        elif only is None and file == "gsBlockAmg.cuh":
+            body = self.hook_bamg_dd(body, file)
         return head + body, msl
+
+    def hook_amg_dd(self, body, file):
+        body, n1 = re.subn(
+            r"(cudaGraphExec_t\s+graph_\s*=\s*nullptr;)",
+            r"\1 gsmAmgDD* dd_ = nullptr;",
+            body, count=1)
+        body, n2 = re.subn(
+            r"(if\s*\(graph_\)\s*\{\s*cudaGraphExecDestroy\(graph_\);\s*graph_\s*=\s*nullptr;\s*\})",
+            r"gsmAmgFreeDD(dd_); \1",
+            body, count=1)
+        hook = (
+            "if (!gsmUseFloatKrylov()) { const gsmKrylovResult kr = gsmAmgSolveDD("
+            "dd_, lv_[0].n, lv_[0].ss, lv_[0].sc, lv_[0].vds, lv_[0].b, &lv_[0].x, "
+            "b, x, double(tolL1), maxIter, opt_.batch, "
+            "[](void* p) { static_cast<Solver*>(p)->vcycle(0); }, this); "
+            "return Result{kr.iters, gsReal(kr.r0), gsReal(kr.r), kr.converged, kr.finite}; } "
+        )
+        body, n3 = re.subn(
+            r"(Result\s+solve\(const\s+gsReal\*\s+b,\s*gsReal\*\s+x,\s*const\s+gsReal\s+tolL1,\s*const\s+int\s+maxIter\)\s*\{)",
+            lambda m: m.group(1) + " " + hook,
+            body, count=1)
+        if (n1, n2, n3) != (1, 1, 1):
+            self.err(file, 1, f"gsAmg mixed-precision hook pattern changed ({n1},{n2},{n3})")
+        return body
+
+    def hook_bamg_dd(self, body, file):
+        body, n1 = re.subn(
+            r"(cudaGraphExec_t\s+cycle_\s*=\s*nullptr;)",
+            r"\1 gsmBamgDD* dd_ = nullptr;",
+            body, count=1)
+        body, n2 = re.subn(
+            r"(if\s*\(cycle_\)\s*\{\s*cudaGraphExecDestroy\(cycle_\);\s*cycle_\s*=\s*nullptr;\s*\})",
+            r"gsmBamgFreeDD(dd_); \1",
+            body, count=1)
+        hook = (
+            "if (!gsmUseFloatKrylov()) { const gsmKrylovResult kr = gsmBamgSolveGcrDD("
+            "dd_, lv_[0].n, lv_[0].rowPtr, lv_[0].col, lv_[0].vd, lv_[0].b, &lv_[0].x, "
+            "b, x, double(relTol), maxIter, opt_.restart, opt_.stallRestarts, double(opt_.stallFactor), "
+            "[](void* p) { static_cast<Solver*>(p)->vcycle(0); }, this); "
+            "return Result{kr.iters, gsReal(kr.r0), gsReal(kr.r), kr.converged, kr.finite}; } "
+        )
+        body, n3 = re.subn(
+            r"(Result\s+solveGcr\(const\s+gsReal\*\s+b,\s*gsReal\*\s+x,\s*const\s+gsReal\s+relTol,\s*const\s+int\s+maxIter\)\s*\{)",
+            lambda m: m.group(1) + " " + hook,
+            body, count=1)
+        if (n1, n2, n3) != (1, 1, 1):
+            self.err(file, 1, f"gsBlockAmg mixed-precision hook pattern changed ({n1},{n2},{n3})")
+        return body
 
     def translate(self, text, file, only=None):
         self.parse(text, file)

@@ -33,6 +33,7 @@ struct gsmKernel
     const char* name;
     size_t argBytes;
     void* impl;
+    bool reduces;
 };
 
 //- Queue grid threadgroups of block threads; throws std::string on failure
@@ -167,5 +168,37 @@ cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t = nullptr);
 cudaError_t cudaEventSynchronize(cudaEvent_t);
 cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t);
 cudaError_t cudaEventDestroy(cudaEvent_t);
+
+// -------------------------------------------- mixed-precision (48-bit) Krylov
+
+struct gsmAmgDD;
+struct gsmBamgDD;
+struct gsmKrylovResult
+{
+    int iters;
+    double r0, r;
+    bool converged, finite;
+};
+
+bool gsmUseFloatKrylov();
+
+void gsmAmgFreeDD(gsmAmgDD*& st);
+gsmKrylovResult gsmAmgSolveDD
+(
+    gsmAmgDD*& st, int n, const int* ss, const int* sc, const gsReal* vds,
+    float* vcycB, float* const* vcycXPtr,
+    const gsReal* b, gsReal* x, double tolL1, int maxIter, int batch,
+    void (*runVcycle)(void*), void* ctx
+);
+
+void gsmBamgFreeDD(gsmBamgDD*& st);
+gsmKrylovResult gsmBamgSolveGcrDD
+(
+    gsmBamgDD*& st, int n, const int* rowPtr, const int* col, const gsReal* vd,
+    float* vcycB, float* const* vcycXPtr,
+    const gsReal* b, gsReal* x, double relTol, int maxIter,
+    int restart, int stallRestarts, double stallFactor,
+    void (*runVcycle)(void*), void* ctx
+);
 
 #endif

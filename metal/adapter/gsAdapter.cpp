@@ -87,6 +87,22 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
             "gpuSimple [approximated]: Metal has no double precision; the whole iteration "
             "runs in single precision on the GPU\n"
         );
+        const double floorTol = double(FLT_EPSILON);
+        if
+        (
+            (ctrl->UTolerance > 0 && ctrl->UTolerance < floorTol)
+         || (ctrl->pTolerance > 0 && ctrl->pTolerance < floorTol)
+         || (ctrl->turbulence && ((ctrl->kTolerance > 0 && ctrl->kTolerance < floorTol)
+                               || (ctrl->epsTolerance > 0 && ctrl->epsTolerance < floorTol)))
+        )
+        {
+            std::printf
+            (
+                "[approximated] linear tolerances below single-precision round-off (%.2e) "
+                "stop on stagnation at the float residual floor\n",
+                floorTol
+            );
+        }
         gsaArrays mem;
         gsf_gsMesh m;
         gsf_gsControls c;

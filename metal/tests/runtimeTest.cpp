@@ -46,6 +46,17 @@ kernel void kFinite(constant Fin& A [[buffer(0)]], GSM_KERNEL_PARAMS)
 {
     A.r[0] = isfinite(A.v[0]) ? 1 : 0; A.r[1] = isfinite(A.v[1]) ? 1 : 0; A.r[2] = isfinite(A.v[2]) ? 1 : 0;
 }
+struct DetCancel { int n; device gsReal* sum; };
+kernel void kDetCancel(constant DetCancel& A [[buffer(0)]], device GsmRedBuf& gsm_red [[buffer(1)]], GSM_KERNEL_PARAMS)
+{
+    threadgroup float2 gsm_tg[8];
+    uint gsm_rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    gsReal v = 0;
+    if (i < A.n) v = ((i & 1) ? -1.0f : 1.0f) + 1e-7f * float((i % 17) + 1);
+    gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, v, A.sum);
+}
 )MSL";
 
 static gsmLibrary lib = {"test", nullptr, nullptr};
@@ -56,6 +67,12 @@ struct kMulAdd_Args { int n; int* v; int mul, add; ARGS(kMulAdd) };
 struct kLanes_Args { int* bad; ARGS(kLanes) };
 struct kHot_Args { int n; gsReal* s; ARGS(kHot) };
 struct kFinite_Args { gsReal* v; int* r; ARGS(kFinite) };
+struct kDetCancel_Args
+{
+    int n; gsReal* sum;
+    static kDetCancel_Args make(int n, gsReal* sum) { return {n, sum}; }
+    static gsmKernel& kernel() { static gsmKernel g = {&lib, "kDetCancel", sizeof(kDetCancel_Args), nullptr, true}; return g; }
+};
 
 static int failures = 0;
 static void check(const bool ok, const std::string& what)
@@ -137,6 +154,23 @@ int main(int argc, char** argv) try
         const int* q = gsmHostPtr(r);
         check(q[0] == 1 && q[1] == 0 && q[2] == 0, "isfinite is not optimised away");
         CK(cudaFree(bad)); CK(cudaFree(s)); CK(cudaFree(r));
+
+        const int nc = 1000000;
+        double exact = 0;
+        for (int i = 0; i < nc; i++) exact += double(((i & 1) ? -1.0f : 1.0f) + 1e-7f * float((i % 17) + 1));
+        gsReal* dc;
+        CK(cudaMalloc(&dc, sizeof(gsReal)));
+        gsReal runs[3] = {};
+        for (int r0 = 0; r0 < 3; r0++)
+        {
+            CK(cudaMemset(dc, 0, sizeof(gsReal)));
+            GS_LAUNCH(kDetCancel, (nc + 255)/256, 256, 0, nc, dc);
+            CK(cudaMemcpy(&runs[r0], dc, sizeof(gsReal), cudaMemcpyDeviceToHost));
+        }
+        const double relDet = std::fabs(double(runs[0]) - exact) / std::fabs(exact);
+        check(relDet < 1e-6 && runs[0] == runs[1] && runs[1] == runs[2],
+            "deterministic 48-bit two-stage reduction (cancelled 1M sum): rel err " + std::to_string(relDet));
+        CK(cudaFree(dc));
     }
     {
         // order matters: v = ((v*3 + 1)*5 + 2) after a fill, three dispatches

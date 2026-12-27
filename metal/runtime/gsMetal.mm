@@ -34,9 +34,13 @@ const size_t kAlign = 256;
 const size_t kMaxArgs = 4096;
 // hand finished work to the GPU while the host still encodes
 const int kCommitEvery = 64;
+const size_t kRedSlots = 32;
+const size_t kRedBlocks = 65536;
+const size_t kRedBufBytes = 16 + kRedSlots*8 + kRedSlots*kRedBlocks*8;
 
 const char* kFillCopySource = R"MSL(
 #include <metal_stdlib>
+#include <metal_simdgroup>
 using namespace metal;
 struct Fill { device uchar* dst; ulong bytes; uint value; };
 kernel void gsmFill4(constant Fill& a [[buffer(0)]], uint3 g [[threadgroup_position_in_grid]], uint3 t [[thread_position_in_threadgroup]])
@@ -60,15 +64,532 @@ kernel void gsmCopy1(constant Copy& a [[buffer(0)]], uint3 g [[threadgroup_posit
     const ulong i = ulong(g.x)*256 + t.x;
     if (i < a.bytes) a.dst[i] = a.src[i];
 }
+
+struct gsdd
+{
+    float hi;
+    float lo;
+    gsdd() = default;
+    constexpr gsdd(const float h, const float l = 0.0f) : hi(h), lo(l) {}
+    explicit operator float() const thread { return hi + lo; }
+    explicit operator float() const device { return hi + lo; }
+    explicit operator float() const constant { return hi + lo; }
+};
+inline gsdd gsmTwoSum(const float a, const float b)
+{
+    const float s = a + b;
+    const float bb = s - a;
+    return gsdd(s, (a - (s - bb)) + (b - bb));
+}
+inline gsdd gsmTwoProd(const float a, const float b)
+{
+    const float p = a * b;
+    return gsdd(p, fma(a, b, -p));
+}
+inline gsdd operator+(const gsdd a, const gsdd b)
+{
+    const gsdd s = gsmTwoSum(a.hi, b.hi);
+    return gsmTwoSum(s.hi, s.lo + a.lo + b.lo);
+}
+inline gsdd operator-(const gsdd a) { return gsdd(-a.hi, -a.lo); }
+inline gsdd operator-(const gsdd a, const gsdd b) { return a + (-b); }
+inline gsdd operator*(const gsdd a, const gsdd b)
+{
+    const gsdd p = gsmTwoProd(a.hi, b.hi);
+    return gsmTwoSum(p.hi, p.lo + a.hi * b.lo + a.lo * b.hi);
+}
+inline gsdd operator/(const gsdd a, const gsdd b)
+{
+    const float q1 = a.hi / b.hi;
+    const gsdd r = a - gsdd(q1) * b;
+    const float q2 = r.hi / b.hi;
+    return gsmTwoSum(q1, q2);
+}
+inline thread gsdd& operator+=(thread gsdd& a, const gsdd b) { a = a + b; return a; }
+inline thread gsdd& operator-=(thread gsdd& a, const gsdd b) { a = a - b; return a; }
+inline thread gsdd& operator*=(thread gsdd& a, const gsdd b) { a = a * b; return a; }
+inline device gsdd& operator+=(device gsdd& a, const gsdd b) { a = a + b; return a; }
+inline device gsdd& operator-=(device gsdd& a, const gsdd b) { a = a - b; return a; }
+inline device gsdd& operator*=(device gsdd& a, const gsdd b) { a = a * b; return a; }
+inline gsdd fabs(const gsdd a) { return (a.hi < 0.0f || (a.hi == 0.0f && a.lo < 0.0f)) ? -a : a; }
+
+template<class T> inline T gsmShufDown(const T v, const uint o, const uint lane)
+{
+    return simd_shuffle(v, ushort(lane + o < 32 ? lane + o : lane));
+}
+inline gsdd gsmSimdSumDD(gsdd v, const uint lane)
+{
+    for (uint o = 16; o > 0; o >>= 1)
+    {
+        const float oh = gsmShufDown(v.hi, o, lane);
+        const float ol = gsmShufDown(v.lo, o, lane);
+        if (lane + o < 32) v = v + gsdd(oh, ol);
+    }
+    return v;
+}
+
+constant uint GSM_RED_SLOTS = 32;
+constant uint GSM_RED_BLOCKS = 65536;
+struct GsmRedBuf
+{
+    uint nSlots;
+    uint grid;
+    ulong targets[GSM_RED_SLOTS];
+    float2 partials[GSM_RED_SLOTS * GSM_RED_BLOCKS];
+};
+struct RedFinish { ulong unused; };
+
+// Deterministically accumulates per-block 48-bit partial sums in block index
+// order 0..grid-1, slot by slot (so even duplicate target pointers are race-free).
+kernel void gsmReduceFinish
+(
+    constant RedFinish& A [[buffer(0)]],
+    device GsmRedBuf& red [[buffer(1)]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+)
+{
+    (void)A;
+    threadgroup float2 tg[8];
+    const uint nSlots = min(red.nSlots, GSM_RED_SLOTS);
+    const uint grid = min(red.grid, GSM_RED_BLOCKS);
+    if (nSlots == 0 || grid == 0) return;
+    for (uint s = 0; s < nSlots; s++)
+    {
+        gsdd acc(0.0f, 0.0f);
+        const uint base = s * GSM_RED_BLOCKS;
+        for (uint b = tid.x; b < grid; b += 256)
+        {
+            const float2 p = red.partials[base + b];
+            acc += gsdd(p.x, p.y);
+        }
+        acc = gsmSimdSumDD(acc, lane);
+        if (lane == 0) tg[simd] = float2(acc.hi, acc.lo);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0)
+        {
+            const float2 w = lane < 8 ? tg[lane] : float2(0.0f, 0.0f);
+            const gsdd total = gsmSimdSumDD(gsdd(w.x, w.y), lane);
+            if (lane == 0)
+            {
+                const ulong raw = red.targets[s];
+                if (raw & 1ul)
+                {
+                    device gsdd* dst = reinterpret_cast<device gsdd*>(raw & ~1ul);
+                    *dst = *dst + total;
+                }
+                else if (raw != 0)
+                {
+                    device float* dst = reinterpret_cast<device float*>(raw);
+                    *dst = float(gsdd(*dst, 0.0f) + total);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid.x == 0) red.nSlots = 0;
+}
+
+inline void gsm_blockAddDD
+(
+    threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
+    const uint bid, const uint grid, const uint lane, const uint simd,
+    const gsdd v, device gsdd* target
+)
+{
+    const gsdd s = gsmSimdSumDD(v, lane);
+    if (lane == 0) tg[simd] = float2(s.hi, s.lo);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint slot = rslot++;
+    if (simd == 0)
+    {
+        const float2 w = lane < 8 ? tg[lane] : float2(0.0f, 0.0f);
+        const gsdd b = gsmSimdSumDD(gsdd(w.x, w.y), lane);
+        if (lane == 0 && grid <= GSM_RED_BLOCKS && slot < GSM_RED_SLOTS)
+        {
+            red.partials[slot * GSM_RED_BLOCKS + bid] = float2(b.hi, b.lo);
+            if (bid == 0)
+            {
+                red.targets[slot] = reinterpret_cast<ulong>(target) | 1ul;
+                red.nSlots = slot + 1;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#define GSM_KRYLOV_PARAMS \
+    device GsmRedBuf& gsm_red [[buffer(1)]], \
+    uint3 blockIdx [[threadgroup_position_in_grid]], \
+    uint3 threadIdx [[thread_position_in_threadgroup]], \
+    uint3 blockDim [[threads_per_threadgroup]], \
+    uint3 gridDim [[threadgroups_per_grid]], \
+    uint gsm_lane [[thread_index_in_simdgroup]], \
+    uint gsm_simd [[simdgroup_index_in_threadgroup]]
+
+#define GSM_SELL_ROW(i, ss, body) \
+    { \
+        const int s_ = (i) >> 5; \
+        const int b_ = ss[s_] + ((i) & 31); \
+        const int w_ = (ss[s_ + 1] - ss[s_]) >> 5; \
+        for (int j_ = 0; j_ < w_; j_++) { const int k = b_ + 32*j_; body } \
+    }
+
+struct DdFromF { device gsdd* dst; device const float* src; int n; int pad; };
+kernel void kDdFromF(constant DdFromF& A [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+    if (int(i) < A.n) A.dst[i] = gsdd(A.src[i], 0.0f);
+}
+
+struct DdCgRes
+{
+    device const int* ss; device const int* sc; device const float* v;
+    device const float* b; device const gsdd* x;
+    device gsdd* r; device float* f; device gsdd* scalars;
+    int n; int pad;
+};
+kernel void kDdCgRes(constant DdCgRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    gsdd a(0.0f);
+    if (i < A.n)
+    {
+        gsdd s(A.b[i], 0.0f);
+        GSM_SELL_ROW(i, A.ss, s -= gsdd(A.v[k]) * A.x[A.sc[k]];)
+        A.r[i] = s;
+        A.f[i] = float(s);
+        a = fabs(s);
+    }
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 3);
+}
+
+struct DdCgAp
+{
+    device const int* ss; device const int* sc; device const float* v;
+    device const gsdd* p; device gsdd* Ap; device gsdd* scalars;
+    int n; int pad;
+};
+kernel void kDdCgAp(constant DdCgAp& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    gsdd a(0.0f);
+    if (i < A.n)
+    {
+        gsdd s(0.0f);
+        GSM_SELL_ROW(i, A.ss, s += gsdd(A.v[k]) * A.p[A.sc[k]];)
+        A.Ap[i] = s;
+        a = A.p[i] * s;
+    }
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 1);
+}
+
+struct DdCgUpdate
+{
+    device const gsdd* p; device const gsdd* Ap;
+    device gsdd* x; device gsdd* r; device float* f; device gsdd* scalars;
+    int n; int pad;
+};
+kernel void kDdCgUpdate(constant DdCgUpdate& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const gsdd den = A.scalars[1];
+    const gsdd alpha = (den.hi != 0.0f || den.lo != 0.0f) ? A.scalars[0] / den : gsdd(0.0f);
+    gsdd a(0.0f);
+    if (i < A.n)
+    {
+        A.x[i] += alpha * A.p[i];
+        const gsdd ri = A.r[i] - alpha * A.Ap[i];
+        A.r[i] = ri;
+        A.f[i] = float(ri);
+        a = fabs(ri);
+    }
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 3);
+}
+
+struct DdCgZ
+{
+    device const float* zf; device const gsdd* r; device const gsdd* Ap;
+    device gsdd* p; device gsdd* scalars;
+    int n; int setP; int slot; int hasAp;
+};
+kernel void kDdCgZ(constant DdCgZ& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    gsdd a(0.0f), o(0.0f);
+    if (i < A.n)
+    {
+        const gsdd zi(A.zf[i], 0.0f);
+        if (A.setP) A.p[i] = zi;
+        a = A.r[i] * zi;
+        if (A.hasAp) o = A.Ap[i] * zi;
+    }
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + A.slot);
+    if (A.hasAp) gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, o, A.scalars + 5);
+}
+
+struct DdCgP
+{
+    device const float* zf; device gsdd* p; device const gsdd* scalars;
+    int n; int pad;
+};
+kernel void kDdCgP(constant DdCgP& A [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+    if (int(i) >= A.n) return;
+    const gsdd den = A.scalars[1];
+    const gsdd beta = (den.hi != 0.0f || den.lo != 0.0f) ? (-A.scalars[5]) / den : gsdd(0.0f);
+    A.p[i] = gsdd(A.zf[i], 0.0f) + beta * A.p[i];
+}
+
+struct DdCgRoll { device gsdd* scalars; };
+kernel void kDdCgRoll(constant DdCgRoll& A [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+    if (i > 0) return;
+    A.scalars[0] = A.scalars[2];
+    A.scalars[1] = gsdd(0.0f);
+    A.scalars[2] = gsdd(0.0f);
+    A.scalars[4] = A.scalars[3];
+    A.scalars[5] = gsdd(0.0f);
+}
+
+struct DdWriteRes
+{
+    device const int* ss; device const int* sc; device const float* v;
+    device const float* b; device const gsdd* xdd; device float* xout;
+    device gsdd* scalars;
+    int n; int mode;
+};
+kernel void kDdWriteRes(constant DdWriteRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    if (A.mode == 0)
+    {
+        const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+        if (i < A.n) A.xout[i] = float(A.xdd[i]);
+        return;
+    }
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    gsdd a(0.0f);
+    if (i < A.n)
+    {
+        gsdd s(A.b[i], 0.0f);
+        GSM_SELL_ROW(i, A.ss, s -= gsmTwoProd(A.v[k], A.xout[A.sc[k]]);)
+        a = fabs(s);
+    }
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 6);
+}
+
+// 4x4 block-CSR GCR kernels in 48-bit gsdd
+struct DdBInit
+{
+    device const int* rowPtr; device const int* col; device const float* v;
+    device const float* b; device const float* x;
+    device gsdd* r; device gsdd* r0; device gsdd* e; device gsdd* scalars;
+    int n; int pad;
+};
+kernel void kDdBInit(constant DdBInit& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int t = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int i = t >> 2;
+    const int p = t & 3;
+    gsdd sq(0.0f);
+    if (i < A.n)
+    {
+        gsdd s(0.0f);
+        for (int k = A.rowPtr[i]; k < A.rowPtr[i + 1]; k++)
+        {
+            device const float* a = A.v + 16*ulong(k) + 4*p;
+            device const float* xj = A.x + 4*ulong(A.col[k]);
+            s += gsmTwoProd(a[0], xj[0]) + gsmTwoProd(a[1], xj[1])
+               + gsmTwoProd(a[2], xj[2]) + gsmTwoProd(a[3], xj[3]);
+        }
+        const gsdd rt = gsdd(A.b[t], 0.0f) - s;
+        A.r[t] = rt;
+        A.r0[t] = rt;
+        A.e[t] = gsdd(0.0f);
+        sq = rt * rt;
+    }
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, sq, A.scalars);
+}
+
+struct DdBSpmv
+{
+    device const int* rowPtr; device const int* col; device const float* v;
+    device const gsdd* x; device gsdd* y;
+    int n; int pad;
+};
+kernel void kDdBSpmv(constant DdBSpmv& A [[buffer(0)]], uint t [[thread_position_in_grid]])
+{
+    const int i = int(t) >> 2;
+    const int p = int(t) & 3;
+    if (i >= A.n) return;
+    gsdd s(0.0f);
+    for (int k = A.rowPtr[i]; k < A.rowPtr[i + 1]; k++)
+    {
+        device const float* a = A.v + 16*ulong(k) + 4*p;
+        device const gsdd* xj = A.x + 4*ulong(A.col[k]);
+        s += gsdd(a[0])*xj[0] + gsdd(a[1])*xj[1] + gsdd(a[2])*xj[2] + gsdd(a[3])*xj[3];
+    }
+    A.y[t] = s;
+}
+
+struct DdBAxpy { device const gsdd* r; device const gsdd* v; device gsdd* out; gsdd a; int n4; int pad; };
+kernel void kDdBAxpy(constant DdBAxpy& A [[buffer(0)]], uint t [[thread_position_in_grid]])
+{
+    if (int(t) < A.n4) A.out[t] = A.r[t] + A.a * A.v[t];
+}
+
+struct DdToScaledF { device const gsdd* a; device float* b; gsdd s; int n4; int pad; };
+kernel void kDdToScaledF(constant DdToScaledF& A [[buffer(0)]], uint t [[thread_position_in_grid]])
+{
+    if (int(t) < A.n4) A.b[t] = float(A.s * A.a[t]);
+}
+
+struct DdFromScaledF { device const float* a; device gsdd* b; gsdd s; int n4; int pad; };
+kernel void kDdFromScaledF(constant DdFromScaledF& A [[buffer(0)]], uint t [[thread_position_in_grid]])
+{
+    if (int(t) < A.n4) A.b[t] = A.s * gsdd(A.a[t], 0.0f);
+}
+
+struct DdDot { device const gsdd* a; device const gsdd* b; device gsdd* scalars; int n4; int doBB; };
+kernel void kDdDot(constant DdDot& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int t = int(blockIdx.x * blockDim.x + threadIdx.x);
+    gsdd ab(0.0f), bb(0.0f);
+    if (t < A.n4) { ab = A.a[t] * A.b[t]; if (A.doBB) bb = A.b[t] * A.b[t]; }
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, ab, A.scalars);
+    if (A.doBB) gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, bb, A.scalars + 1);
+}
+
+struct DdMultiDot { device const gsdd* w; device const gsdd* Wb; device gsdd* scalars; int n4; int k; };
+kernel void kDdMultiDot(constant DdMultiDot& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
+{
+    threadgroup float2 tg[8];
+    uint rslot = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
+    const int t = int(blockIdx.x * blockDim.x + threadIdx.x);
+    for (int j = 0; j < A.k; j++)
+    {
+        const gsdd v = t < A.n4 ? A.w[t] * A.Wb[ulong(j)*ulong(A.n4) + ulong(t)] : gsdd(0.0f);
+        gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, v, A.scalars + j);
+    }
+}
+
+struct DdOrtho
+{
+    device const gsdd* Wb; device const gsdd* Zb; device const gsdd* scalars;
+    device gsdd* w; device gsdd* z;
+    int n4; int k;
+};
+kernel void kDdOrtho(constant DdOrtho& A [[buffer(0)]], uint t [[thread_position_in_grid]])
+{
+    if (int(t) >= A.n4) return;
+    gsdd aw = A.w[t], az = A.z[t];
+    for (int j = 0; j < A.k; j++)
+    {
+        const ulong idx = ulong(j)*ulong(A.n4) + ulong(t);
+        aw -= A.scalars[j] * A.Wb[idx];
+        az -= A.scalars[j] * A.Zb[idx];
+    }
+    A.w[t] = aw;
+    A.z[t] = az;
+}
+
+struct DdGcrUpdate
+{
+    device gsdd* w; device gsdd* z; device gsdd* e; device gsdd* r;
+    gsdd a; gsdd s;
+    int n4; int pad;
+};
+kernel void kDdGcrUpdate(constant DdGcrUpdate& A [[buffer(0)]], uint t [[thread_position_in_grid]])
+{
+    if (int(t) >= A.n4) return;
+    A.e[t] += A.a * A.z[t];
+    A.r[t] -= A.a * A.w[t];
+    A.w[t] *= A.s;
+    A.z[t] *= A.s;
+}
+
+struct DdBAddOut { device const gsdd* e; device float* x; int n4; int pad; };
+kernel void kDdBAddOut(constant DdBAddOut& A [[buffer(0)]], uint t [[thread_position_in_grid]])
+{
+    if (int(t) < A.n4) A.x[t] = float(gsdd(A.x[t], 0.0f) + A.e[t]);
+}
 )MSL";
 struct FillArgs { uint64_t dst, bytes; uint32_t value; };
 struct CopyArgs { uint64_t dst, src, bytes; };
+struct RedFinishArgs { uint64_t unused; };
+struct gsddHost { float hi, lo; };
+static inline gsddHost toDd(const double v) { const float h = float(v); return {h, float(v - double(h))}; }
+static inline double fromDd(const gsddHost d) { return double(d.hi) + double(d.lo); }
+
+struct DdFromFArgs { gsddHost* dst; const float* src; int n, pad; };
+struct DdCgResArgs { const int *ss, *sc; const float *v, *b; const gsddHost* x; gsddHost* r; float* f; gsddHost* scalars; int n, pad; };
+struct DdCgApArgs { const int *ss, *sc; const float* v; const gsddHost* p; gsddHost *Ap, *scalars; int n, pad; };
+struct DdCgUpdateArgs { const gsddHost *p, *Ap; gsddHost *x, *r; float* f; gsddHost* scalars; int n, pad; };
+struct DdCgZArgs { const float* zf; const gsddHost *r, *Ap; gsddHost *p, *scalars; int n, setP, slot, hasAp; };
+struct DdCgPArgs { const float* zf; gsddHost* p; const gsddHost* scalars; int n, pad; };
+struct DdCgRollArgs { gsddHost* scalars; };
+struct DdWriteResArgs { const int *ss, *sc; const float *v, *b; const gsddHost* xdd; float* xout; gsddHost* scalars; int n, mode; };
+
+struct DdBInitArgs { const int *rowPtr, *col; const float *v, *b, *x; gsddHost *r, *r0, *e, *scalars; int n, pad; };
+struct DdBSpmvArgs { const int *rowPtr, *col; const float* v; const gsddHost* x; gsddHost* y; int n, pad; };
+struct DdBAxpyArgs { const gsddHost *r, *v; gsddHost* out; gsddHost a; int n4, pad; };
+struct DdToScaledFArgs { const gsddHost* a; float* b; gsddHost s; int n4, pad; };
+struct DdFromScaledFArgs { const float* a; gsddHost* b; gsddHost s; int n4, pad; };
+struct DdDotArgs { const gsddHost *a, *b; gsddHost* scalars; int n4, doBB; };
+struct DdMultiDotArgs { const gsddHost *w, *Wb; gsddHost* scalars; int n4, k; };
+struct DdOrthoArgs { const gsddHost *Wb, *Zb, *scalars; gsddHost *w, *z; int n4, k; };
+struct DdGcrUpdateArgs { gsddHost *w, *z, *e, *r; gsddHost a, s; int n4, pad; };
+struct DdBAddOutArgs { const gsddHost* e; float* x; int n4, pad; };
 
 gsmLibrary fillCopyLib = {"gsMetal", kFillCopySource, nullptr};
-gsmKernel fill4 = {&fillCopyLib, "gsmFill4", sizeof(FillArgs), nullptr};
-gsmKernel fill1 = {&fillCopyLib, "gsmFill1", sizeof(FillArgs), nullptr};
-gsmKernel copy4 = {&fillCopyLib, "gsmCopy4", sizeof(CopyArgs), nullptr};
-gsmKernel copy1 = {&fillCopyLib, "gsmCopy1", sizeof(CopyArgs), nullptr};
+gsmKernel fill4 = {&fillCopyLib, "gsmFill4", sizeof(FillArgs), nullptr, false};
+gsmKernel fill1 = {&fillCopyLib, "gsmFill1", sizeof(FillArgs), nullptr, false};
+gsmKernel copy4 = {&fillCopyLib, "gsmCopy4", sizeof(CopyArgs), nullptr, false};
+gsmKernel copy1 = {&fillCopyLib, "gsmCopy1", sizeof(CopyArgs), nullptr, false};
+gsmKernel redFinish = {&fillCopyLib, "gsmReduceFinish", sizeof(RedFinishArgs), nullptr, false};
+
+gsmKernel kFromF = {&fillCopyLib, "kDdFromF", sizeof(DdFromFArgs), nullptr, false};
+gsmKernel kCgResDD = {&fillCopyLib, "kDdCgRes", sizeof(DdCgResArgs), nullptr, true};
+gsmKernel kCgApDD = {&fillCopyLib, "kDdCgAp", sizeof(DdCgApArgs), nullptr, true};
+gsmKernel kCgUpdateDD = {&fillCopyLib, "kDdCgUpdate", sizeof(DdCgUpdateArgs), nullptr, true};
+gsmKernel kCgZDD = {&fillCopyLib, "kDdCgZ", sizeof(DdCgZArgs), nullptr, true};
+gsmKernel kCgPDD = {&fillCopyLib, "kDdCgP", sizeof(DdCgPArgs), nullptr, false};
+gsmKernel kCgRollDD = {&fillCopyLib, "kDdCgRoll", sizeof(DdCgRollArgs), nullptr, false};
+gsmKernel kWriteResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, false};
+gsmKernel kCheckResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, true};
+
+gsmKernel kBInitDD = {&fillCopyLib, "kDdBInit", sizeof(DdBInitArgs), nullptr, true};
+gsmKernel kBSpmvDD = {&fillCopyLib, "kDdBSpmv", sizeof(DdBSpmvArgs), nullptr, false};
+gsmKernel kBAxpyDD = {&fillCopyLib, "kDdBAxpy", sizeof(DdBAxpyArgs), nullptr, false};
+gsmKernel kToScaledFDD = {&fillCopyLib, "kDdToScaledF", sizeof(DdToScaledFArgs), nullptr, false};
+gsmKernel kFromScaledFDD = {&fillCopyLib, "kDdFromScaledF", sizeof(DdFromScaledFArgs), nullptr, false};
+gsmKernel kDotDD = {&fillCopyLib, "kDdDot", sizeof(DdDotArgs), nullptr, true};
+gsmKernel kMultiDotDD = {&fillCopyLib, "kDdMultiDot", sizeof(DdMultiDotArgs), nullptr, true};
+gsmKernel kOrthoDD = {&fillCopyLib, "kDdOrtho", sizeof(DdOrthoArgs), nullptr, false};
+gsmKernel kGcrUpdateDD = {&fillCopyLib, "kDdGcrUpdate", sizeof(DdGcrUpdateArgs), nullptr, false};
+gsmKernel kBAddOutDD = {&fillCopyLib, "kDdBAddOut", sizeof(DdBAddOutArgs), nullptr, false};
 
 struct Arena
 {
@@ -84,6 +605,7 @@ struct Runtime
 {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
+    id<MTLBuffer> redBuf;
     id<MTLCommandBuffer> cb;                // open, or nil
     id<MTLComputeCommandEncoder> enc;
     id<MTLCommandBuffer> last;              // last committed, not waited for
@@ -100,6 +622,9 @@ struct Runtime
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) throw std::string("gsMetal: no Metal device");
         queue = [dev newCommandQueue];
+        redBuf = [dev newBufferWithLength:kRedBufBytes options:MTLResourceStorageModeShared];
+        if (!redBuf) throw std::string("gsMetal: failed to allocate reduction buffer");
+        std::memset(redBuf.contents, 0, 16);
     }
 
     void open()
@@ -112,6 +637,7 @@ struct Runtime
         {
             [enc useResource:a.second.buf usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
+        [enc setBuffer:redBuf offset:0 atIndex:1];
         bound = nil;
         inEncoder = 0;
     }
@@ -201,6 +727,14 @@ id<MTLLibrary> library(gsmLibrary& lib)
         MTLCompileOptions* o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion3_2;      // what macOS 15 ships
         o.mathMode = MTLMathModeSafe;                   // isfinite must work
+        const char* of14Ddt = std::getenv("GS_OF14_DIVDEVTAU");
+        const int cellDdt = (of14Ddt && std::atoi(of14Ddt) != 0) ? 0 : 1;
+        const char* noJStag = std::getenv("GS_NO_JACOBI_STAG");
+        const int jacobiStag = (noJStag && std::atoi(noJStag) != 0) ? 0 : 1;
+        o.preprocessorMacros = @{
+            @"GSM_CELL_DIVDEVTAU" : @(cellDdt),
+            @"GSM_JACOBI_STAG" : @(jacobiStag)
+        };
         NSError* e = nil;
         id<MTLLibrary> l =
             [rt().dev newLibraryWithSource:@(lib.source) options:o error:&e];
@@ -277,6 +811,11 @@ void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args
         );
         if (rt().capture) rt().capture->ops.push_back(op);
         else rt().dispatch(op);
+        if (k.reduces)
+        {
+            const RedFinishArgs rf = {0};
+            gsmLaunch(redFinish, 1, 256, &rf);
+        }
     }
 }
 
@@ -558,4 +1097,319 @@ cudaError_t cudaEventDestroy(cudaEvent_t e)
 {
     delete e;
     return cudaSuccess;
+}
+
+
+// -------------------------------------------- mixed-precision (48-bit) Krylov
+
+bool gsmUseFloatKrylov()
+{
+    const char* e = std::getenv("GS_FLOAT_KRYLOV");
+    return e && std::atoi(e) != 0;
+}
+
+namespace
+{
+    inline void ckDd(const cudaError_t e, const char* what)
+    {
+        if (e != cudaSuccess) throw std::string("gsMetal Krylov: ") + what + ": " + cudaGetErrorString(e);
+    }
+    inline long nbDd(const long n) { return (n + 255) / 256; }
+}
+
+struct gsmAmgDD
+{
+    int n = 0;
+    gsddHost *x = nullptr, *r = nullptr, *p = nullptr, *Ap = nullptr, *sc = nullptr;
+    float* vcycOut = nullptr;
+    cudaGraphExec_t vcycGraph = nullptr;
+    cudaGraphExec_t iterGraph = nullptr;
+};
+
+void gsmAmgFreeDD(gsmAmgDD*& st)
+{
+    if (!st) return;
+    if (st->vcycGraph) cudaGraphExecDestroy(st->vcycGraph);
+    if (st->iterGraph) cudaGraphExecDestroy(st->iterGraph);
+    cudaFree(st->x);
+    cudaFree(st->r);
+    cudaFree(st->p);
+    cudaFree(st->Ap);
+    cudaFree(st->sc);
+    delete st;
+    st = nullptr;
+}
+
+gsmKrylovResult gsmAmgSolveDD
+(
+    gsmAmgDD*& st, const int n, const int* ss, const int* sc, const gsReal* vds,
+    float* vcycB, float* const* vcycXPtr,
+    const gsReal* b, gsReal* x, const double tolL1, const int maxIter, const int batch,
+    void (*runVcycle)(void*), void* ctx
+)
+{
+    if (!st || st->n != n)
+    {
+        gsmAmgFreeDD(st);
+        st = new gsmAmgDD();
+        st->n = n;
+        ckDd(cudaMalloc(&st->x, size_t(n)*sizeof(gsddHost)), "alloc x");
+        ckDd(cudaMalloc(&st->r, size_t(n)*sizeof(gsddHost)), "alloc r");
+        ckDd(cudaMalloc(&st->p, size_t(n)*sizeof(gsddHost)), "alloc p");
+        ckDd(cudaMalloc(&st->Ap, size_t(n)*sizeof(gsddHost)), "alloc Ap");
+        ckDd(cudaMalloc(&st->sc, 8*sizeof(gsddHost)), "alloc sc");
+    }
+
+    const long grid = nbDd(n);
+    const DdFromFArgs aFrom = {st->x, x, n, 0};
+    gsmLaunch(kFromF, grid, 256, &aFrom);
+    ckDd(cudaMemset(st->sc, 0, 8*sizeof(gsddHost)), "zero sc");
+    const DdCgResArgs aRes = {ss, sc, vds, b, st->x, st->r, vcycB, st->sc, n, 0};
+    gsmLaunch(kCgResDD, grid, 256, &aRes);
+
+    gsddHost hSc[8] = {};
+    ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r0");
+
+    gsmKrylovResult res = {0, 0.0, 0.0, false, true};
+    res.r0 = res.r = fromDd(hSc[3]);
+    if (!std::isfinite(res.r0))
+    {
+        res.finite = false;
+        return res;
+    }
+    if (res.r0 <= tolL1)
+    {
+        res.converged = true;
+        return res;
+    }
+
+    if (!st->vcycGraph)
+    {
+        cudaGraph_t g = nullptr;
+        ckDd(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal), "capture vcycle");
+        runVcycle(ctx);
+        ckDd(cudaStreamEndCapture(nullptr, &g), "end capture vcycle");
+        ckDd(cudaGraphInstantiate(&st->vcycGraph, g, 0), "inst vcycle");
+        ckDd(cudaGraphDestroy(g), "destroy vcycle graph");
+        st->vcycOut = *vcycXPtr;
+    }
+
+    ckDd(cudaGraphLaunch(st->vcycGraph, nullptr), "launch first vcycle");
+    const DdCgZArgs aZ0 = {st->vcycOut, st->r, nullptr, st->p, st->sc, n, 1, 0, 0};
+    gsmLaunch(kCgZDD, grid, 256, &aZ0);
+
+    if (!st->iterGraph)
+    {
+        cudaGraph_t g = nullptr;
+        ckDd(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal), "capture cg iter");
+        const DdCgApArgs aAp = {ss, sc, vds, st->p, st->Ap, st->sc, n, 0};
+        gsmLaunch(kCgApDD, grid, 256, &aAp);
+        ckDd(cudaMemset(st->sc + 3, 0, sizeof(gsddHost)), "zero sc3");
+        const DdCgUpdateArgs aUp = {st->p, st->Ap, st->x, st->r, vcycB, st->sc, n, 0};
+        gsmLaunch(kCgUpdateDD, grid, 256, &aUp);
+        for (const gsmOp& op : st->vcycGraph->ops) rt().capture->ops.push_back(op);
+        const DdCgZArgs aZ = {st->vcycOut, st->r, st->Ap, st->p, st->sc, n, 0, 2, 1};
+        gsmLaunch(kCgZDD, grid, 256, &aZ);
+        const DdCgPArgs aP = {st->vcycOut, st->p, st->sc, n, 0};
+        gsmLaunch(kCgPDD, grid, 256, &aP);
+        const DdCgRollArgs aRoll = {st->sc};
+        gsmLaunch(kCgRollDD, 1, 1, &aRoll);
+        ckDd(cudaStreamEndCapture(nullptr, &g), "end capture cg iter");
+        ckDd(cudaGraphInstantiate(&st->iterGraph, g, 0), "inst cg iter");
+        ckDd(cudaGraphDestroy(g), "destroy cg iter graph");
+    }
+
+    double rDd = res.r0;
+    while (res.iters < maxIter)
+    {
+        const int launches = std::max(1, std::min(batch, maxIter - res.iters));
+        for (int k = 0; k < launches; k++)
+        {
+            ckDd(cudaGraphLaunch(st->iterGraph, nullptr), "launch cg iter");
+        }
+        res.iters += launches;
+        ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r");
+        rDd = fromDd(hSc[4]);
+        if (!std::isfinite(rDd))
+        {
+            res.finite = false;
+            return res;
+        }
+        if (rDd <= tolL1)
+        {
+            break;
+        }
+    }
+
+    const DdWriteResArgs aW = {ss, sc, vds, b, st->x, x, st->sc, n, 0};
+    gsmLaunch(kWriteResDD, grid, 256, &aW);
+    ckDd(cudaMemset(st->sc + 6, 0, sizeof(gsddHost)), "zero sc6");
+    const DdWriteResArgs aC = {ss, sc, vds, b, st->x, x, st->sc, n, 1};
+    gsmLaunch(kCheckResDD, grid, 256, &aC);
+    ckDd(cudaMemcpy(hSc + 6, st->sc + 6, sizeof(gsddHost), cudaMemcpyDeviceToHost), "read rFloat");
+    const double rFloat = fromDd(hSc[6]);
+    res.r = rFloat;
+    if (!std::isfinite(rFloat))
+    {
+        res.finite = false;
+        return res;
+    }
+    res.converged = (rDd <= tolL1) && (rFloat <= tolL1 || rFloat < 0.5 * res.r0);
+    return res;
+}
+
+struct gsmBamgDD
+{
+    int n = 0, restart = 0;
+    gsddHost *r = nullptr, *r0 = nullptr, *e = nullptr, *t = nullptr;
+    gsddHost *Wb = nullptr, *Zb = nullptr, *sc = nullptr;
+    float* vcycOut = nullptr;
+    cudaGraphExec_t vcycGraph = nullptr;
+};
+
+void gsmBamgFreeDD(gsmBamgDD*& st)
+{
+    if (!st) return;
+    if (st->vcycGraph) cudaGraphExecDestroy(st->vcycGraph);
+    cudaFree(st->r);
+    cudaFree(st->r0);
+    cudaFree(st->e);
+    cudaFree(st->t);
+    cudaFree(st->Wb);
+    cudaFree(st->Zb);
+    cudaFree(st->sc);
+    delete st;
+    st = nullptr;
+}
+
+gsmKrylovResult gsmBamgSolveGcrDD
+(
+    gsmBamgDD*& st, const int n, const int* rowPtr, const int* col, const gsReal* vd,
+    float* vcycB, float* const* vcycXPtr,
+    const gsReal* b, gsReal* x, const double relTol, const int maxIter,
+    const int restart, const int stallRestarts, const double stallFactor,
+    void (*runVcycle)(void*), void* ctx
+)
+{
+    const int n4 = 4 * n;
+    const int m = std::max(restart, 1);
+    if (!st || st->n != n || st->restart != m)
+    {
+        gsmBamgFreeDD(st);
+        st = new gsmBamgDD();
+        st->n = n;
+        st->restart = m;
+        ckDd(cudaMalloc(&st->r, size_t(n4)*sizeof(gsddHost)), "alloc r");
+        ckDd(cudaMalloc(&st->r0, size_t(n4)*sizeof(gsddHost)), "alloc r0");
+        ckDd(cudaMalloc(&st->e, size_t(n4)*sizeof(gsddHost)), "alloc e");
+        ckDd(cudaMalloc(&st->t, size_t(n4)*sizeof(gsddHost)), "alloc t");
+        ckDd(cudaMalloc(&st->Wb, size_t(n4)*size_t(m)*sizeof(gsddHost)), "alloc Wb");
+        ckDd(cudaMalloc(&st->Zb, size_t(n4)*size_t(m)*sizeof(gsddHost)), "alloc Zb");
+        ckDd(cudaMalloc(&st->sc, size_t(std::max(m, 4))*sizeof(gsddHost)), "alloc sc");
+    }
+
+    const long g = nbDd(n4);
+    ckDd(cudaMemset(st->sc, 0, sizeof(gsddHost)), "zero sc0");
+    const DdBInitArgs aInit = {rowPtr, col, vd, b, x, st->r, st->r0, st->e, st->sc, n, 0};
+    gsmLaunch(kBInitDD, g, 256, &aInit);
+    gsddHost h0 = {};
+    ckDd(cudaMemcpy(&h0, st->sc, sizeof(gsddHost), cudaMemcpyDeviceToHost), "read binit");
+
+    gsmKrylovResult res = {0, 0.0, 0.0, false, true};
+    double rr = std::max(fromDd(h0), 0.0);
+    res.r0 = res.r = std::sqrt(rr);
+    if (!std::isfinite(res.r0)) { res.finite = false; return res; }
+    if (res.r0 == 0.0) { res.converged = true; return res; }
+
+    if (!st->vcycGraph)
+    {
+        cudaGraph_t gr = nullptr;
+        ckDd(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal), "capture bamg vcycle");
+        runVcycle(ctx);
+        ckDd(cudaStreamEndCapture(nullptr, &gr), "end capture bamg vcycle");
+        ckDd(cudaGraphInstantiate(&st->vcycGraph, gr, 0), "inst bamg vcycle");
+        ckDd(cudaGraphDestroy(gr), "destroy bamg vcycle");
+        st->vcycOut = *vcycXPtr;
+    }
+
+    auto trueResidual = [&]()
+    {
+        const DdBSpmvArgs aSp = {rowPtr, col, vd, st->e, st->t, n, 0};
+        gsmLaunch(kBSpmvDD, g, 256, &aSp);
+        const DdBAxpyArgs aAx = {st->r0, st->t, st->r, toDd(-1.0), n4, 0};
+        gsmLaunch(kBAxpyDD, g, 256, &aAx);
+        ckDd(cudaMemset(st->sc, 0, sizeof(gsddHost)), "zero sc tr");
+        const DdDotArgs aDot = {st->r, st->r, st->sc, n4, 0};
+        gsmLaunch(kDotDD, g, 256, &aDot);
+        gsddHost hd = {};
+        ckDd(cudaMemcpy(&hd, st->sc, sizeof(gsddHost), cudaMemcpyDeviceToHost), "read tr");
+        rr = std::max(fromDd(hd), 0.0);
+    };
+
+    int k = 0;
+    std::vector<double> atRestart;
+    double lastClaim = 1e300;
+    int noProgress = 0;
+    for (int it = 1; it <= maxIter; it++)
+    {
+        if (k == m)
+        {
+            k = 0;
+            trueResidual();
+            res.r = std::sqrt(rr);
+            if (res.r <= relTol * res.r0) { res.converged = true; break; }
+            atRestart.push_back(res.r);
+            const size_t ns = atRestart.size(), w = size_t(stallRestarts);
+            if (w > 0 && ns > w && res.r > stallFactor * atRestart[ns - 1 - w]) break;
+        }
+        gsddHost* wVec = st->Wb + size_t(k)*size_t(n4);
+        gsddHost* zVec = st->Zb + size_t(k)*size_t(n4);
+        const double normR = std::sqrt(rr);
+        const double scale = (normR > 0.0 && std::isfinite(normR)) ? std::sqrt(double(n4)) / normR : 1.0;
+        const DdToScaledFArgs aToF = {st->r, vcycB, toDd(scale), n4, 0};
+        gsmLaunch(kToScaledFDD, g, 256, &aToF);
+        ckDd(cudaGraphLaunch(st->vcycGraph, nullptr), "launch bamg vcycle");
+        const DdFromScaledFArgs aToD = {st->vcycOut, zVec, toDd(1.0 / scale), n4, 0};
+        gsmLaunch(kFromScaledFDD, g, 256, &aToD);
+
+        const DdBSpmvArgs aSp = {rowPtr, col, vd, zVec, wVec, n, 0};
+        gsmLaunch(kBSpmvDD, g, 256, &aSp);
+        if (k > 0)
+        {
+            ckDd(cudaMemset(st->sc, 0, size_t(k)*sizeof(gsddHost)), "zero multidot");
+            const DdMultiDotArgs aMd = {wVec, st->Wb, st->sc, n4, k};
+            gsmLaunch(kMultiDotDD, g, 256, &aMd);
+            const DdOrthoArgs aOr = {st->Wb, st->Zb, st->sc, wVec, zVec, n4, k};
+            gsmLaunch(kOrthoDD, g, 256, &aOr);
+        }
+        ckDd(cudaMemset(st->sc, 0, 2*sizeof(gsddHost)), "zero dot2");
+        const DdDotArgs aDot = {st->r, wVec, st->sc, n4, 1};
+        gsmLaunch(kDotDD, g, 256, &aDot);
+        gsddHost h2[2] = {};
+        ckDd(cudaMemcpy(h2, st->sc, 2*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read dot2");
+        const double wr = fromDd(h2[0]), ww = fromDd(h2[1]);
+        if (!(ww > 0.0) || !std::isfinite(ww)) { res.finite = std::isfinite(ww); break; }
+        const double a = wr / ww;
+        const DdGcrUpdateArgs aUp = {wVec, zVec, st->e, st->r, toDd(a), toDd(1.0 / std::sqrt(ww)), n4, 0};
+        gsmLaunch(kGcrUpdateDD, g, 256, &aUp);
+        rr = std::max(rr - wr * (wr / ww), 0.0);
+        res.iters = it;
+        res.r = std::sqrt(rr);
+        k++;
+        if (res.r <= relTol * res.r0)
+        {
+            trueResidual();
+            res.r = std::sqrt(rr);
+            if (res.r <= relTol * res.r0) { res.converged = true; break; }
+            k = 0;
+            noProgress = res.r > 0.9 * lastClaim ? noProgress + 1 : 0;
+            lastClaim = std::min(lastClaim, res.r);
+            if (stallRestarts > 0 && noProgress >= 3) break;
+        }
+        if (!std::isfinite(res.r)) { res.finite = false; break; }
+    }
+
+    const DdBAddOutArgs aOut = {st->e, x, n4, 0};
+    gsmLaunch(kBAddOutDD, g, 256, &aOut);
+    return res;
 }
