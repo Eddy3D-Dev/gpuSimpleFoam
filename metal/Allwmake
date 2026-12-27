@@ -10,6 +10,12 @@ mkdir -p $B/gen $B/all
 CXX="clang++ -O3 -std=c++14 -mmacosx-version-min=15.0 -Wall -Wno-unused-function -Wno-unused-const-variable -Iruntime -Iruntime/thrust"
 FW="-framework Metal -framework Foundation"
 
+# upstream's sources, some kernels in a form this GPU runs faster
+mkdir -p $B/src
+cp $src/*.cuh $src/*.cu $src/*.h $B/src
+patch -s -F0 -p1 -d $B/src < tools/kernels.patch
+src=$B/src
+
 # the solver library's AMG and upstream's AMG benchmark, for the tests
 python3 tools/cu2metal.py --out $B/gen $src/gsAmg.cuh ../tests/amg/amgBench.cu
 $CXX -fobjc-arc -c runtime/gsMetal.mm -o $B/gsMetal.o

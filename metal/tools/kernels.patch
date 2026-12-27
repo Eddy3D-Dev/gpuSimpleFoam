@@ -1,0 +1,139 @@
+Kernels of upstream in a form that this GPU runs faster, with the same results.
+Allwmake applies this to a copy of the sources and stops if a hunk no longer fits.
+
+A branch in a loop over a cell's faces keeps the loads of its entries from
+overlapping (see UNROLL in tools/cu2metal.py), so the loops here choose an address
+or a sign instead; and kResidual and kHbyA go through the faces once, not two and
+three times. The order of the additions is upstream's.
+
+To change it, edit build/src after a build, then in metal/, for each file f here:
+  diff -u -L a/$f -L b/$f ../src/gpuSimpleFoam/$f build/src/$f
+
+--- a/gsFlow.cuh
++++ b/gsFlow.cuh
+@@ -558,22 +558,14 @@
+     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+     {
+         const int e = m.cfFace[q];
+-        if (e >= 0)
+-        {
+-            const int f = e;
+-            D0 -= u.lower[f];
+-            sumOff += fabs(u.upper[f]);
+-            netPhi += phi[f];
+-            for (int j = 0; j < 3; j++) S[j] += u.e[3*f+j];
+-        }
+-        else
+-        {
+-            const int f = ~e;
+-            D0 -= u.upper[f];
+-            sumOff += fabs(u.lower[f]);
+-            netPhi -= phi[f];
+-            for (int j = 0; j < 3; j++) S[j] -= u.e[3*f+j];
+-        }
++        const int f = e >= 0 ? e : ~e;
++        const double s = e >= 0 ? 1.0 : -1.0;
++        const double* lo = e >= 0 ? u.lower : u.upper;
++        const double* up = e >= 0 ? u.upper : u.lower;
++        D0 -= lo[f];
++        sumOff += fabs(up[f]);
++        netPhi += s*phi[f];
++        for (int j = 0; j < 3; j++) S[j] += s*u.e[3*f+j];
+     }
+     // boundary: per component sums of internalCoeffs, and the sums of
+     // cmptMax(cmptMag(ic)), cmptMin(ic) and cmptAv(ic) used by relax and A()
+@@ -700,7 +692,8 @@
+     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+     {
+         const int e = m.cfFace[q];
+-        s += e >= 0 ? upper[e] : lower[~e];
++        const double* a = e >= 0 ? upper + e : lower + ~e;
++        s += a[0];
+     }
+     return s;
+ }
+@@ -728,8 +721,17 @@
+     if (c < m.nC)
+     {
+         const double xRef = xSum[0]/m.nC;
+-        const double Ax = diag[c]*x[stride*c + k] + offProduct(m, upper, lower, x, stride, k, c);
+-        const double sA = (diag[c] + offSum(m, upper, lower, c))*xRef;
++        // offProduct and offSum in one pass over the faces
++        double off = 0, sum = 0;
++        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
++        {
++            const int e = m.cfFace[q];
++            const double* a = e >= 0 ? upper + e : lower + ~e;
++            off += a[0]*x[stride*m.cfNbr[q] + k];
++            sum += a[0];
++        }
++        const double Ax = diag[c]*x[stride*c + k] + off;
++        const double sA = (diag[c] + sum)*xRef;
+         r = fabs(b[c] - Ax);
+         nf = fabs(Ax - sA) + fabs(b[c] - sA);
+     }
+@@ -890,11 +892,22 @@
+     const int c = blockIdx.x*blockDim.x + threadIdx.x;
+     if (c >= m.nC) return;
+     const double DA = u.DA[c];
++    // offProduct of the three components in one pass over the faces
++    double off[3] = {0, 0, 0};
++    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
++    {
++        const int e = m.cfFace[q];
++        const double* a = e >= 0 ? u.upper + e : u.lower + ~e;
++        const int nb = m.cfNbr[q];
++        off[0] += a[0]*U[3*nb];
++        off[1] += a[0]*U[3*nb + 1];
++        off[2] += a[0]*U[3*nb + 2];
++    }
+     for (int k = 0; k < 3; k++)
+     {
+         HbyA[3*c+k] =
+         (
+-            u.B[3*c+k] - offProduct(m, u.upper, u.lower, U, 3, k, c)
++            u.B[3*c+k] - off[k]
+           + (DA - u.Dk[3*c+k])*U[3*c+k]
+         )/DA;
+     }
+@@ -1421,7 +1434,7 @@
+         for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+         {
+             const int e = m.cfFace[q];
+-            net += e >= 0 ? phi[e] : -phi[~e];
++            net += (e >= 0 ? 1.0 : -1.0)*phi[e >= 0 ? e : ~e];
+         }
+         for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+         {
+--- a/gsKOmegaSST.cuh
++++ b/gsKOmegaSST.cuh
+@@ -408,21 +408,14 @@
+     for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+     {
+         const int e = m.cfFace[q];
+-        if (e >= 0)
+-        {
+-            D0 -= sc.lower[e];
+-            sumOff += fabs(sc.upper[e]);
+-            netPhi += phi[e];
+-            S += sc.e[e];
+-        }
+-        else
+-        {
+-            const int f = ~e;
+-            D0 -= sc.upper[f];
+-            sumOff += fabs(sc.lower[f]);
+-            netPhi -= phi[f];
+-            S -= sc.e[f];
+-        }
++        const int f = e >= 0 ? e : ~e;
++        const double s = e >= 0 ? 1.0 : -1.0;
++        const double* lo = e >= 0 ? sc.lower : sc.upper;
++        const double* up = e >= 0 ? sc.upper : sc.lower;
++        D0 -= lo[f];
++        sumOff += fabs(up[f]);
++        netPhi += s*phi[f];
++        S += s*sc.e[f];
+     }
+     double icS = 0, icAbs = 0, bcS = 0;
+     for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
