@@ -151,6 +151,17 @@ int gsIterate(gsSolver s, gsReport* report)
     adapterError_.clear();
     return guarded<int>(1, [&]
     {
+        static bool told = false;
+        if (!told && !gsmPhaseTiming())
+        {
+            std::printf
+            (
+                "[approximated] gpuSimple timing: the iteration does not wait for the GPU at the "
+                "end of a phase, so work still queued there is counted in the next phase "
+                "(GS_PHASE_TIMING=1 waits, about 0.2 ms each)\n"
+            );
+        }
+        told = true;
         gsf_gsReport r = {};
         const int rc = gsf_gsIterate(s->s, &r);
         gsmProfTick("iterate");

@@ -53,10 +53,11 @@ struct gsmCounters { long launches, commits, waits; size_t bytesAllocated; };
 gsmCounters gsmStats();
 
 //- Profile, when GS_METAL_PROF is set: 1 prints a line of running totals per
-//  call and, at exit, the waits for the GPU by the kernel launched before
-//  each; 2 runs every launch in a command buffer of its own and prints the
-//  GPU time per kernel at exit instead; 3 splits that table by grid size as
-//  well. The tables count from call GS_METAL_PROF_FROM on.
+//  call (GPU time as of the last wait) and, at exit, the waits for the GPU by
+//  the kernel launched before each; 2 runs every launch in a command buffer
+//  of its own and prints the GPU time per kernel at exit instead; 3 splits
+//  that table by grid size as well. The tables count from call
+//  GS_METAL_PROF_FROM on.
 void gsmProfTick(const char* label);
 
 // kFoo_Args is generated next to the host code, with a static kernel()
@@ -160,6 +161,13 @@ cudaError_t cudaStreamCreate(cudaStream_t*);
 inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) { return cudaStreamCreate(s); }
 cudaError_t cudaStreamDestroy(cudaStream_t);
 inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaDeviceSynchronize(); }
+
+//- Whether gsIterate waits for the GPU at the end of each of its phases, as
+//  upstream does for the phase times it reports: only with GS_PHASE_TIMING=1,
+//  or with upstream's GS_DEBUG, which prints times of its own. Without these
+//  waits (about 0.2 ms each) a phase's time misses the work still queued at
+//  its end and includes what the phase before left queued.
+bool gsmPhaseTiming();
 
 // Graphs: a recorded list of launches, fills and device copies
 cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode);

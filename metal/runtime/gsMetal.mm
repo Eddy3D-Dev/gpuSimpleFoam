@@ -65,6 +65,15 @@ kernel void gsmCopy1(constant Copy& a [[buffer(0)]], uint3 g [[threadgroup_posit
     const ulong i = ulong(g.x)*256 + t.x;
     if (i < a.bytes) a.dst[i] = a.src[i];
 }
+// target[i] += value[item[q]] for q in start[i]..start[i+1], in that order
+struct GatherAdd { device const int *start, *item; device const float* value; device float* target; int n, pad; };
+kernel void gsmGatherAdd(constant GatherAdd& a [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+    if (int(i) >= a.n) return;
+    float s = a.target[i];
+    for (int q = a.start[i]; q < a.start[i + 1]; q++) s += a.value[a.item[q]];
+    a.target[i] = s;
+}
 
 struct gsdd
 {
@@ -570,6 +579,7 @@ kernel void kDdBAddOut(constant DdBAddOut& A [[buffer(0)]], uint t [[thread_posi
 struct FillArgs { uint64_t dst, bytes; uint32_t value; };
 struct CopyArgs { uint64_t dst, src, bytes; };
 struct RedFinishArgs { uint64_t unused; };
+struct GatherAddArgs { const int *start, *item; const float* value; float* target; int n, pad; };
 struct gsddHost { float hi, lo; };
 static inline gsddHost toDd(const double v) { const float h = float(v); return {h, float(v - double(h))}; }
 static inline double fromDd(const gsddHost d) { return double(d.hi) + double(d.lo); }
@@ -600,6 +610,7 @@ gsmKernel fill1 = {&fillCopyLib, "gsmFill1", sizeof(FillArgs), nullptr, false};
 gsmKernel copy4 = {&fillCopyLib, "gsmCopy4", sizeof(CopyArgs), nullptr, false};
 gsmKernel copy1 = {&fillCopyLib, "gsmCopy1", sizeof(CopyArgs), nullptr, false};
 gsmKernel redFinish = {&fillCopyLib, "gsmReduceFinish", sizeof(RedFinishArgs), nullptr, false};
+gsmKernel gatherAdd = {&fillCopyLib, "gsmGatherAdd", sizeof(GatherAddArgs), nullptr, false};
 
 gsmKernel kFromF = {&fillCopyLib, "kDdFromF", sizeof(DdFromFArgs), nullptr, false};
 gsmKernel kCgResDD = {&fillCopyLib, "kDdCgRes", sizeof(DdCgResArgs), nullptr, true};
@@ -621,6 +632,10 @@ gsmKernel kMultiDotDD = {&fillCopyLib, "kDdMultiDot", sizeof(DdMultiDotArgs), nu
 gsmKernel kOrthoDD = {&fillCopyLib, "kDdOrtho", sizeof(DdOrthoArgs), nullptr, false};
 gsmKernel kGcrUpdateDD = {&fillCopyLib, "kDdGcrUpdate", sizeof(DdGcrUpdateArgs), nullptr, false};
 gsmKernel kBAddOutDD = {&fillCopyLib, "kDdBAddOut", sizeof(DdBAddOutArgs), nullptr, false};
+
+//- A scatter map turned around, for GS_REPRODUCIBLE: the entries of each target
+//  in index order; for a restriction also a slot per row and the map row -> row
+struct InOrder { int nTarget; int *start, *item, *self; float* slot; };
 
 struct Arena
 {
@@ -655,6 +670,8 @@ struct Runtime
     std::map<std::string, KernelTime> perKernel;
     const char* lastName = "";              // of the last launch
     std::map<std::string, std::pair<long, double>> waitsAfter;
+    bool reproducible = false;              // GS_REPRODUCIBLE: see scatterInOrder
+    std::map<const void*, InOrder> inOrder; // by the address of the map
 
     Runtime()
     {
@@ -669,6 +686,8 @@ struct Runtime
         e = std::getenv("GS_METAL_PROF_FROM");
         profFrom = e ? std::atol(e) : 0;
         if (prof) std::atexit(profTable);
+        e = std::getenv("GS_REPRODUCIBLE");
+        reproducible = e && std::atoi(e) != 0;
     }
 
     void open()
@@ -858,12 +877,78 @@ id<MTLComputePipelineState> pipeline(gsmKernel& k)
     return (__bridge id<MTLComputePipelineState>)k.impl;
 }
 
+const InOrder& inOrderOf(const int* map, const int n, const bool restriction)
+{
+    Runtime& r = rt();
+    const auto it = r.inOrder.find(map);
+    if (it != r.inOrder.end()) return it->second;
+    r.sync();                               // the map may still be being written
+    const int* m = gsmHostPtr(map);
+    InOrder v = {n ? *std::max_element(m, m + n) + 1 : 0, nullptr, nullptr, nullptr, nullptr};
+    auto make = [](auto*& p, const size_t count)
+    {
+        if (gsmMalloc(reinterpret_cast<void**>(&p), count*4) != cudaSuccess)
+            throw std::string("gsMetal: out of memory (GS_REPRODUCIBLE)");
+    };
+    make(v.start, size_t(v.nTarget) + 1);
+    make(v.item, n);
+    int *start = gsmHostPtr(v.start), *item = gsmHostPtr(v.item);
+    for (int i = 0; i < n; i++) start[m[i] + 1]++;
+    for (int t = 0; t < v.nTarget; t++) start[t + 1] += start[t];
+    std::vector<int> at(start, start + v.nTarget);
+    for (int i = 0; i < n; i++) item[at[m[i]]++] = i;
+    if (restriction)
+    {
+        make(v.self, n);
+        make(v.slot, n);
+        for (int i = 0; i < n; i++) gsmHostPtr(v.self)[i] = i;
+    }
+    return r.inOrder[map] = v;
+}
+
+//- GS_REPRODUCIBLE=1: the scalar AMG's two scatters, whose atomic float
+//  additions otherwise come in whatever order the GPU runs them, add the terms
+//  of each target in index order, so that two runs give the same bits. For
+//  checking that a change leaves the results alone; not for speed. True if it
+//  took care of the launch.
+bool scatterInOrder(gsmKernel& k, const long grid, const long block, const void* args)
+{
+    struct Galerkin { int nnz; const float* fine; const int* map; float* coarse; };
+    struct Restrict { int n; const int *ss, *sc; const float *v, *b, *x; const int* agg; float* bc; };
+    static bool inside = false;
+    if (inside) return false;
+    GatherAddArgs g = {};
+    if (!std::strcmp(k.name, "kGalerkin") && k.argBytes == sizeof(Galerkin))
+    {
+        const Galerkin& a = *static_cast<const Galerkin*>(args);
+        const InOrder& v = inOrderOf(a.map, a.nnz, false);
+        g = {v.start, v.item, a.fine, a.coarse, v.nTarget, 0};
+    }
+    else if (!std::strcmp(k.name, "kResRestrict") && k.argBytes == sizeof(Restrict))
+    {
+        // the kernel itself, each row's residual into a slot of its own
+        Restrict a = *static_cast<const Restrict*>(args);
+        const InOrder& v = inOrderOf(a.agg, a.n, true);
+        g = {v.start, v.item, v.slot, a.bc, v.nTarget, 0};
+        a.agg = v.self;
+        a.bc = v.slot;
+        cudaMemset(v.slot, 0, size_t(a.n)*4);
+        inside = true;
+        gsmLaunch(k, grid, block, &a);
+        inside = false;
+    }
+    else return false;
+    gsmLaunch(gatherAdd, (g.n + 255)/256, 256, &g);
+    return true;
+}
+
 } // namespace
 
 
 void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args)
 {
     if (grid <= 0) return;
+    if (rt().reproducible && scatterInOrder(k, grid, block, args)) return;
     @autoreleasepool
     {
         gsmOp op;
@@ -948,8 +1033,8 @@ void gsmProfTick(const char* label)
     if (!r.prof) return;
     using clock = std::chrono::steady_clock;
     static const clock::time_point t0 = clock::now();
-    r.lastName = "(gsmProfTick)";
-    r.sync();
+    // no wait here: a run without the profile has none either. The GPU time of
+    // work still queued is added at the next wait.
     if (++r.ticks == r.profFrom) r.perKernel.clear();
     std::printf
     (
@@ -1037,6 +1122,13 @@ cudaError_t cudaFree(void* p)
     size_t off = reinterpret_cast<uint64_t>(p) - a->base;
     auto u = a->used.find(off);
     if (u == a->used.end()) return cudaErrorInvalidValue;
+    const auto turned = r.inOrder.find(p);
+    if (turned != r.inOrder.end())
+    {
+        const InOrder v = turned->second;
+        r.inOrder.erase(turned);
+        for (void* q : {(void*)v.start, (void*)v.item, (void*)v.self, (void*)v.slot}) cudaFree(q);
+    }
     const bool ok = r.sync();
     size_t len = u->second;
     r.n.bytesAllocated -= len;
@@ -1121,6 +1213,13 @@ cudaError_t cudaDeviceSynchronize()
 {
     if (rt().capture) return cudaErrorNotSupported;
     return rt().sync() ? cudaSuccess : cudaErrorLaunchFailure;
+}
+
+
+bool gsmPhaseTiming()
+{
+    const char* e = std::getenv("GS_PHASE_TIMING");
+    return (e && std::atoi(e) != 0) || std::getenv("GS_DEBUG");
 }
 
 

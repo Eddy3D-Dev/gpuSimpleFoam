@@ -193,6 +193,26 @@ int main(int argc, char** argv) try
         ok = ok && idle;
     }
 
+    // GS_REPRODUCIBLE=1: hierarchies built from scratch, and their solves, give the
+    // same bits whatever order the GPU's threads run in
+    const char* reproducible = std::getenv("GS_REPRODUCIBLE");
+    if (reproducible && std::atoi(reproducible) != 0)
+    {
+        std::vector<gsReal> first(n), again(n);
+        bool same = true;
+        for (int k = 0; k < 4; k++)
+        {
+            gsamg::Solver fresh;
+            fresh.setup(n, int(A.v.size()), rp, ci, v);
+            GSAMG_CUDA(cudaMemset(x, 0, n*sizeof(gsReal)));
+            fresh.solve(db, x, gsReal(1e-6*r0), 200);
+            GSAMG_CUDA(cudaMemcpy((k ? again : first).data(), x, n*sizeof(gsReal), cudaMemcpyDeviceToHost));
+            same = same && (!k || !std::memcmp(first.data(), again.data(), n*sizeof(gsReal)));
+        }
+        std::printf("  GS_REPRODUCIBLE: four fresh hierarchies give %s\n", same ? "the same bits" : "DIFFERENT bits");
+        ok = ok && same;
+    }
+
     // As the port uses it: each pass solves A d = r in float for a residual r
     // computed in double, and x += d in double
     Vec xd(n, 0.0), y(n), rd(b);

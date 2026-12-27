@@ -642,6 +642,26 @@ pass, `build/amgCheck 64 1.12` -> PASS, 18 of 19 MSL libraries compile (`gsGas` 
    time per kernel at exit (for where the time goes, not for how long a run takes). `3`: the same
    per kernel and grid size, which separates the AMG levels. `GS_METAL_PROF_FROM=n` starts the
    tables at iteration `n`.
+4. **No waits for phase times (`hook_phase_sync` in `cu2metal.py`, `gsmPhaseTiming`).** Upstream's
+   steady iteration ends each phase with `sync()`, only for the times in its `gpuSimple timing`
+   line (its transient steps go without). The translator now makes those 6 calls in `gsIterate`
+   conditional: by default the iteration does not wait there, so work still queued at the end of a
+   phase is counted in the next one, and the solver says so once at start. `GS_PHASE_TIMING=1` (or
+   upstream's `GS_DEBUG`) brings the waits and exact phase times back. `sync()` elsewhere is
+   untouched. 32 -> 25 waits per iteration at 105,446 cells; `20.4 -> 19.0 ms` there (4 rounds taken
+   in turn, `-6 .. -8%` in each) and `58.7 -> 57.5 ms` at 512k cells (`-1.3 .. -2.8%`).
+5. **`GS_REPRODUCIBLE=1` (`scatterInOrder` in `gsMetal.mm`): runs that are the same bit for bit.**
+   Two normal runs differ because the scalar AMG adds floats with atomics in whatever order the
+   GPU runs its threads (`kGalerkin`, `kResRestrict`; this is also why level 2 has 145 or 146
+   blocks). In this mode both add the terms of each target in index order, and two runs give
+   identical fields and printed residuals (checked at 105,446, 512k and 1.05M cells). It costs about
+   10% of speed and is meant for checks: **a change that must not alter results is right if a run
+   with it equals a run without it, both with `GS_REPRODUCIBLE=1`.** `build/prof/bits.sh A B` compares
+   two runs. Not covered: the block AMG of the coupled solver.
+   With it, runs with and without the waits of item 4 are identical on all three meshes. Without
+   it, a relabelling test over 15 normal runs per mesh finds a slight shift between the two
+   (within the size of the run-to-run scatter): the waits change the timing and so the order of
+   the atomic additions, not the arithmetic.
 
 ### Speed, re-measured (M2 Max, 2026-12-26)
 
@@ -699,7 +719,7 @@ in the same session.
   did not shorten it. So the small mesh is bound by round trips, the large one by GPU work.
 - The waits per iteration at 105,446 cells: `19.9` readbacks of a reduction (residuals), `6.8` CG
   batch readbacks (one every 2 iterations), and 7 upstream `sync()` calls (after `kPCells` x3,
-  `kLimitMagB` x2, `kBFlux`, `kNutB`); at 1.05M cells `12.4`, `6.1` and 6.
+  `kLimitMagB` x2, `kBFlux`, `kNutB`; gone since, see item 4); at 1.05M cells `12.4`, `6.1` and 6.
 - GPU time at 1.05M cells by the size of the launch (`GS_METAL_PROF=3`, iterations 11 to 100,
   before -> now, ms per iteration): 2000 blocks and more (kernels over cells, faces or matrix
   entries) `55.8 -> 45.9`; 500 to 1999 blocks (AMG level 1 with 801) `10.7 -> 10.4`; 100 to 499
@@ -757,12 +777,6 @@ means: the new runs differ from the old ones no more than the old ones differ fr
 
 ### Left as it is
 
-- **Upstream's `sync()` calls in the steady iteration**, 7 per iteration (6 at 1.05M cells), about
-  `1.3 ms` per iteration at every size (7% at 105,446 cells, 1.6% at 1.05M). They exist for the
-  `gpuSimple timing` line (upstream's transient steps already go without them). Skipping the wait
-  changes no result but makes that line approximate, and needs a translator hook on the solver's
-  own `sync()`: other callers of `cudaDeviceSynchronize` need the wait. Not built: it changes what
-  a printed diagnostic means.
 - **CG batch readbacks**, 6 to 9 per iteration. Avoiding them means launching the next batch before
   the last one's residual is known and letting a flag on the device turn it into no-ops.
 - **The first idle pass of a pressure solve** and upstream's residual after it (`1.7` per iteration

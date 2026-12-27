@@ -950,7 +950,21 @@ class Translator:
             body = self.hook_amg_dd(body, file)
         elif only is None and file == "gsBlockAmg.cuh":
             body = self.hook_bamg_dd(body, file)
+        elif only is None and file == "gpuSimple.cu":
+            body = self.hook_phase_sync(body, file)
         return head + body, msl
+
+    def hook_phase_sync(self, body, file):
+        """gsIterate's sync() calls serve only the phase times it reports (upstream's
+        transient steps go without them, see gsSolverImpl::check): wait for the GPU
+        there only when gsmPhaseTiming() asks for exact times. No other function's
+        sync() is touched."""
+        m = re.search(r"^int\s+(?:gsf_)?gsIterate\s*\([^)]*\)\s*\{.*?^\}", body, re.S | re.M)
+        fn, n = re.subn(r"\bs\.sync\(\);", "(gsmPhaseTiming() ? s.sync() : s.check());",
+                        m.group(0)) if m else ("", 0)
+        if not n:
+            self.err(file, 1, "gsIterate phase timing hook pattern changed")
+        return body[:m.start()] + fn + body[m.end():]
 
     def hook_amg_dd(self, body, file):
         body, n1 = re.subn(

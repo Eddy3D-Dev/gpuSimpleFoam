@@ -308,6 +308,21 @@ class Output(unittest.TestCase):       # rules 8 and 9
         self.assertNotIn("kB", host + msl)
         self.assertNotIn("int f()", host)
 
+    def test_phase_sync_hook(self):
+        other = "int %s(S& s)\n{\n    s.sync();\n    return 0;\n}\n"
+        src = (other % "gsSetFields"
+               + "int gsIterate(S& s)\n{\n    if (s.n)\n    {\n        s.sync();\n    }\n    s.sync();\n    return 0;\n}\n"
+               + other % "gsStep")
+        for rename in (None, {"gsIterate": "gsf_gsIterate"}):
+            host, _, _ = tr(src, file="gpuSimple.cu", rename=rename)
+            self.assertEqual(host.count("(gsmPhaseTiming() ? s.sync() : s.check());"), 2)
+            self.assertEqual(host.count("s.sync();"), 2)    # the other functions keep their waits
+            self.assertLess(host.index("s.sync();"), host.index("gsmPhaseTiming"))
+            self.assertLess(host.rindex("gsmPhaseTiming"), host.rindex("s.sync();"))
+        with self.assertRaises(c.Unsupported):
+            tr(other % "gsStep", file="gpuSimple.cu")
+        self.assertNotIn("gsmPhaseTiming", tr(src)[0])      # another file is left alone
+
 
 class Loud(unittest.TestCase):
     CASES = {
