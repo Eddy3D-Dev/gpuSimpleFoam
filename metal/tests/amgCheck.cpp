@@ -183,6 +183,16 @@ int main(int argc, char** argv) try
         ok = ok && r.converged;
     }
 
+    // x solves the system far below this tolerance: the 48-bit solve has nothing to
+    // do and must say so by "not converged", which ends upstream's pass loop
+    if (!gsmUseFloatKrylov())
+    {
+        const gsamg::Result r = amg.solve(db, x, gsReal(1e-2*r0), 200);
+        const bool idle = r.iters == 0 && !r.converged && r.finite;
+        std::printf("  a solve with nothing to do: %d its, %s%s\n", r.iters, r.converged ? "converged" : "not converged", idle ? "" : "  WRONG");
+        ok = ok && idle;
+    }
+
     // As the port uses it: each pass solves A d = r in float for a residual r
     // computed in double, and x += d in double
     Vec xd(n, 0.0), y(n), rd(b);

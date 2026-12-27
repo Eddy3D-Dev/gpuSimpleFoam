@@ -1301,7 +1301,10 @@ gsmKrylovResult gsmAmgSolveDD
     }
     if (res.r0 <= tolL1)
     {
-        res.converged = true;
+        // Nothing to do, and "not converged" tells upstream's pass loop so. It asks
+        // again only while its own residual of this x, evaluated in float, is above
+        // its target; x is as it was, so every further pass would end here as well,
+        // at two readbacks each (up to four more passes per pressure solve).
         return res;
     }
 
