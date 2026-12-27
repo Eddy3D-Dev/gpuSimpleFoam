@@ -52,6 +52,13 @@ template<class T> T* gsmHostPtr(T* p)
 struct gsmCounters { long launches, commits, waits; size_t bytesAllocated; };
 gsmCounters gsmStats();
 
+//- Profile, when GS_METAL_PROF is set: 1 prints a line of running totals per
+//  call and, at exit, the waits for the GPU by the kernel launched before
+//  each; 2 runs every launch in a command buffer of its own and prints the
+//  GPU time per kernel at exit instead; 3 splits that table by grid size as
+//  well. The tables count from call GS_METAL_PROF_FROM on.
+void gsmProfTick(const char* label);
+
 // kFoo_Args is generated next to the host code, with a static kernel()
 #define GS_LAUNCH(kernelName, grid, block, stream, ...)                        \
     do                                                                         \

@@ -127,7 +127,7 @@ class Kernels(unittest.TestCase):      # rules 4 and 7
     def test_reduction_memory(self):
         host, msl, _ = tr("__global__ void kA(double* s) { blockAdd(1.0, &s[0]); }")
         self.assertIn("device GsmRedBuf& gsm_red [[buffer(1)]]", msl)
-        self.assertIn("threadgroup float2 gsm_tg[8];", msl)
+        self.assertIn("threadgroup float2 gsm_tg[512];", msl)
         self.assertIn("gsm_blockAddDet(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, 1.0, &s[0]);", msl)
         self.assertIn("nullptr, true}", host)
 

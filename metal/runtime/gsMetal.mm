@@ -22,6 +22,7 @@ struct gsmOp
     __strong id<MTLComputePipelineState> pso;
     long grid, block;
     std::vector<char> args;
+    const char* name;
 };
 struct gsmGraph { std::vector<gsmOp> ops; };
 
@@ -117,13 +118,23 @@ template<class T> inline T gsmShufDown(const T v, const uint o, const uint lane)
 {
     return simd_shuffle(v, ushort(lane + o < 32 ? lane + o : lane));
 }
-inline gsdd gsmSimdSumDD(gsdd v, const uint lane)
+//- a + b without the renormalisation at the end: lo collects the rounding
+//  errors. For a sum that is renormalised once, when it is complete (Ogita,
+//  Rump and Oishi's Sum2: as accurate as the full additions, half the work).
+inline gsdd gsmAddLazy(const gsdd a, const gsdd b)
+{
+    const gsdd s = gsmTwoSum(a.hi, b.hi);
+    return gsdd(s.hi, s.lo + (a.lo + b.lo));
+}
+
+//- The sum over the 32 lanes of a SIMD group, on lane 0; not renormalised
+inline gsdd gsmSimdSumLazy(gsdd v, const uint lane)
 {
     for (uint o = 16; o > 0; o >>= 1)
     {
         const float oh = gsmShufDown(v.hi, o, lane);
         const float ol = gsmShufDown(v.lo, o, lane);
-        if (lane + o < 32) v = v + gsdd(oh, ol);
+        if (lane + o < 32) v = gsmAddLazy(v, gsdd(oh, ol));
     }
     return v;
 }
@@ -139,8 +150,53 @@ struct GsmRedBuf
 };
 struct RedFinish { ulong unused; };
 
-// Deterministically accumulates per-block 48-bit partial sums in block index
-// order 0..grid-1, slot by slot (so even duplicate target pointers are race-free).
+//- The 48-bit sum of v over the 256 threads of a block, valid on lane 0 of
+//  SIMD group 0. Every thread stores its value; SIMD group 0 alone adds the
+//  8 values of each lane and then its 32 lanes. The arithmetic of a kernel
+//  is what binds this GPU, and a shuffle tree in all 8 SIMD groups (as CUDA
+//  does it) takes four to five times as long.
+//  tg has 512 entries: consecutive reductions use different halves, so the
+//  stores of the next one cannot overtake the reads of this one.
+inline gsdd gsmBlockSumDD
+(
+    threadgroup float2* tg, const uint slot, const uint lane, const uint simd, const gsdd v
+)
+{
+    threadgroup float2* t = tg + 256*(slot & 1u);
+    t[32*simd + lane] = float2(v.hi, v.lo);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    gsdd s(0.0f, 0.0f);
+    if (simd == 0)
+    {
+        for (uint g = 0; g < 8; g++)
+        {
+            const float2 w = t[lane + 32*g];
+            s = gsmAddLazy(s, gsdd(w.x, w.y));
+        }
+        s = gsmSimdSumLazy(s, lane);
+        s = gsmTwoSum(s.hi, s.lo);
+    }
+    return s;
+}
+
+//- Add a sum to its target: a gsdd if the address is tagged with bit 0
+inline void gsmRedApply(const ulong raw, const gsdd total)
+{
+    if (raw & 1ul)
+    {
+        device gsdd* dst = reinterpret_cast<device gsdd*>(raw & ~1ul);
+        *dst = *dst + total;
+    }
+    else if (raw != 0)
+    {
+        device float* dst = reinterpret_cast<device float*>(raw);
+        *dst = float(gsdd(*dst, 0.0f) + total);
+    }
+}
+
+// Adds the blocks' 48-bit partial sums to their targets, slot by slot (so
+// duplicate targets are race-free) and in a fixed order. One block of 256:
+// 32 threads take four times as long over the 4101 blocks of a 1M-cell mesh.
 kernel void gsmReduceFinish
 (
     constant RedFinish& A [[buffer(0)]],
@@ -151,10 +207,9 @@ kernel void gsmReduceFinish
 )
 {
     (void)A;
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     const uint nSlots = min(red.nSlots, GSM_RED_SLOTS);
     const uint grid = min(red.grid, GSM_RED_BLOCKS);
-    if (nSlots == 0 || grid == 0) return;
     for (uint s = 0; s < nSlots; s++)
     {
         gsdd acc(0.0f, 0.0f);
@@ -162,31 +217,10 @@ kernel void gsmReduceFinish
         for (uint b = tid.x; b < grid; b += 256)
         {
             const float2 p = red.partials[base + b];
-            acc += gsdd(p.x, p.y);
+            acc = gsmAddLazy(acc, gsdd(p.x, p.y));
         }
-        acc = gsmSimdSumDD(acc, lane);
-        if (lane == 0) tg[simd] = float2(acc.hi, acc.lo);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd == 0)
-        {
-            const float2 w = lane < 8 ? tg[lane] : float2(0.0f, 0.0f);
-            const gsdd total = gsmSimdSumDD(gsdd(w.x, w.y), lane);
-            if (lane == 0)
-            {
-                const ulong raw = red.targets[s];
-                if (raw & 1ul)
-                {
-                    device gsdd* dst = reinterpret_cast<device gsdd*>(raw & ~1ul);
-                    *dst = *dst + total;
-                }
-                else if (raw != 0)
-                {
-                    device float* dst = reinterpret_cast<device float*>(raw);
-                    *dst = float(gsdd(*dst, 0.0f) + total);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const gsdd total = gsmBlockSumDD(tg, s, lane, simd, acc);
+        if (tid.x == 0) gsmRedApply(red.targets[s], total);
     }
     if (tid.x == 0) red.nSlots = 0;
 }
@@ -198,25 +232,22 @@ inline void gsm_blockAddDD
     const gsdd v, device gsdd* target
 )
 {
-    const gsdd s = gsmSimdSumDD(v, lane);
-    if (lane == 0) tg[simd] = float2(s.hi, s.lo);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint slot = rslot++;
-    if (simd == 0)
+    const gsdd b = gsmBlockSumDD(tg, slot, lane, simd, v);
+    if (simd == 0 && lane == 0)
     {
-        const float2 w = lane < 8 ? tg[lane] : float2(0.0f, 0.0f);
-        const gsdd b = gsmSimdSumDD(gsdd(w.x, w.y), lane);
-        if (lane == 0 && grid <= GSM_RED_BLOCKS && slot < GSM_RED_SLOTS)
+        const ulong tagged = reinterpret_cast<ulong>(target) | 1ul;
+        if (grid == 1) gsmRedApply(tagged, b);
+        else if (grid <= GSM_RED_BLOCKS && slot < GSM_RED_SLOTS)
         {
             red.partials[slot * GSM_RED_BLOCKS + bid] = float2(b.hi, b.lo);
             if (bid == 0)
             {
-                red.targets[slot] = reinterpret_cast<ulong>(target) | 1ul;
+                red.targets[slot] = tagged;
                 red.nSlots = slot + 1;
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 #define GSM_KRYLOV_PARAMS \
@@ -251,7 +282,7 @@ struct DdCgRes
 };
 kernel void kDdCgRes(constant DdCgRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -275,7 +306,7 @@ struct DdCgAp
 };
 kernel void kDdCgAp(constant DdCgAp& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -298,7 +329,7 @@ struct DdCgUpdate
 };
 kernel void kDdCgUpdate(constant DdCgUpdate& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -324,7 +355,7 @@ struct DdCgZ
 };
 kernel void kDdCgZ(constant DdCgZ& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -379,7 +410,7 @@ kernel void kDdWriteRes(constant DdWriteRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
         if (i < A.n) A.xout[i] = float(A.xdd[i]);
         return;
     }
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -403,7 +434,7 @@ struct DdBInit
 };
 kernel void kDdBInit(constant DdBInit& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int t = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -471,7 +502,7 @@ kernel void kDdFromScaledF(constant DdFromScaledF& A [[buffer(0)]], uint t [[thr
 struct DdDot { device const gsdd* a; device const gsdd* b; device gsdd* scalars; int n4; int doBB; };
 kernel void kDdDot(constant DdDot& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int t = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -484,7 +515,7 @@ kernel void kDdDot(constant DdDot& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 struct DdMultiDot { device const gsdd* w; device const gsdd* Wb; device gsdd* scalars; int n4; int k; };
 kernel void kDdMultiDot(constant DdMultiDot& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
-    threadgroup float2 tg[8];
+    threadgroup float2 tg[512];
     uint rslot = 0;
     if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }
     const int t = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -616,6 +647,14 @@ struct Runtime
     gsmGraph* capture = nullptr;
     gsmCounters n = {0, 0, 0, 0};
     std::string failure;                    // of a command buffer; sticky
+    // GS_METAL_PROF: see gsmProfTick
+    int prof = 0;
+    long ticks = 0, profFrom = 0;
+    double busy = 0, waiting = 0;           // GPU run time; host time in a wait
+    struct KernelTime { long n = 0; double gpu = 0, threads = 0; };
+    std::map<std::string, KernelTime> perKernel;
+    const char* lastName = "";              // of the last launch
+    std::map<std::string, std::pair<long, double>> waitsAfter;
 
     Runtime()
     {
@@ -625,6 +664,11 @@ struct Runtime
         redBuf = [dev newBufferWithLength:kRedBufBytes options:MTLResourceStorageModeShared];
         if (!redBuf) throw std::string("gsMetal: failed to allocate reduction buffer");
         std::memset(redBuf.contents, 0, 16);
+        const char* e = std::getenv("GS_METAL_PROF");
+        prof = e ? std::atoi(e) : 0;
+        e = std::getenv("GS_METAL_PROF_FROM");
+        profFrom = e ? std::atol(e) : 0;
+        if (prof) std::atexit(profTable);
     }
 
     void open()
@@ -661,10 +705,21 @@ struct Runtime
             commit();
             if (last)
             {
+                const auto w0 = std::chrono::steady_clock::now();
                 [last waitUntilCompleted];
                 n.waits++;
+                const double w = std::chrono::duration<double>
+                    (std::chrono::steady_clock::now() - w0).count();
+                waiting += w;
+                if (prof == 1 && ticks >= profFrom)
+                {
+                    auto& a = waitsAfter[lastName];
+                    a.first++;
+                    a.second += w;
+                }
                 for (id<MTLCommandBuffer> c : inFlight)
                 {
+                    busy += c.GPUEndTime - c.GPUStartTime;
                     if (c.error && failure.empty())
                     {
                         failure = std::string("gsMetal: GPU error: ")
@@ -690,8 +745,22 @@ struct Runtime
         [enc dispatchThreadgroups:MTLSizeMake(op.grid, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(op.block, 1, 1)];
         n.launches++;
+        lastName = op.name;
+        if (prof >= 2)
+        {
+            commit();
+            id<MTLCommandBuffer> c = last;
+            sync();
+            KernelTime& k = perKernel[std::string(op.name) + (prof >= 3 ? "@" + std::to_string(op.grid) : "")];
+            k.n++;
+            k.gpu += c.GPUEndTime - c.GPUStartTime;
+            k.threads += double(op.grid)*double(op.block);
+            return;
+        }
         if (++inEncoder >= kCommitEvery) commit();
     }
+
+    static void profTable();
 
     //- The arena holding a device address, or null
     Arena* find(const void* p)
@@ -801,6 +870,11 @@ void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args
         op.pso = pipeline(k);
         op.grid = grid;
         op.block = block;
+        op.name = k.name;
+        if (k.reduces && block != 256)
+        {
+            throw std::string("gsMetal: the block reductions need blocks of 256 threads: ") + k.name;
+        }
         if (k.argBytes > kMaxArgs || block > long(op.pso.maxTotalThreadsPerThreadgroup))
         {
             throw std::string("gsMetal: arguments or block too large for ") + k.name;
@@ -811,7 +885,8 @@ void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args
         );
         if (rt().capture) rt().capture->ops.push_back(op);
         else rt().dispatch(op);
-        if (k.reduces)
+        // a single block adds its sum to the target itself
+        if (k.reduces && grid > 1)
         {
             const RedFinishArgs rf = {0};
             gsmLaunch(redFinish, 1, 256, &rf);
@@ -835,6 +910,53 @@ void* gsmHostPtrRaw(const void* p)
 gsmCounters gsmStats()
 {
     return rt().n;
+}
+
+
+void Runtime::profTable()
+{
+    Runtime& r = rt();
+    std::vector<std::pair<std::string, KernelTime>> v(r.perKernel.begin(), r.perKernel.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b)
+    {
+        return a.second.gpu > b.second.gpu;
+    });
+    std::printf("gsmProfKernels over %ld calls\n", std::max(1L, r.ticks - r.profFrom));
+    for (const auto& k : v)
+    {
+        std::printf
+        (
+            "gsmProfKernel %-28s launches %8ld  gpu %9.3f ms  %8.1f us each  %10.0f threads each\n",
+            k.first.c_str(), k.second.n, 1e3*k.second.gpu,
+            1e6*k.second.gpu/k.second.n, k.second.threads/k.second.n
+        );
+    }
+    for (const auto& w : r.waitsAfter)
+    {
+        std::printf
+        (
+            "gsmProfWait after %-28s waits %8ld  host %9.3f ms\n",
+            w.first.c_str(), w.second.first, 1e3*w.second.second
+        );
+    }
+}
+
+
+void gsmProfTick(const char* label)
+{
+    Runtime& r = rt();
+    if (!r.prof) return;
+    using clock = std::chrono::steady_clock;
+    static const clock::time_point t0 = clock::now();
+    r.lastName = "(gsmProfTick)";
+    r.sync();
+    if (++r.ticks == r.profFrom) r.perKernel.clear();
+    std::printf
+    (
+        "gsmProf %s %ld wall %.6f launches %ld commits %ld waits %ld busy %.6f waiting %.6f\n",
+        label, r.ticks, std::chrono::duration<double>(clock::now() - t0).count(),
+        r.n.launches, r.n.commits, r.n.waits, r.busy, r.waiting
+    );
 }
 
 

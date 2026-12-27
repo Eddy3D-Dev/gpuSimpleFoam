@@ -153,6 +153,7 @@ int gsIterate(gsSolver s, gsReport* report)
     {
         gsf_gsReport r = {};
         const int rc = gsf_gsIterate(s->s, &r);
+        gsmProfTick("iterate");
         toDouble(r, *report);
         return rc;
     });

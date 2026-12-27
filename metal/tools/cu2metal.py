@@ -643,7 +643,7 @@ class Translator:
             for n, v in zip(item.template or (), values):
                 out.append(f"    enum {{ {n} = {v} }};\n")
             if reduces:
-                out.append("    threadgroup float2 gsm_tg[8];\n")
+                out.append("    threadgroup float2 gsm_tg[512];\n")
                 out.append("    uint gsm_rslot = 0;\n")
                 out.append("    if (blockIdx.x == 0 && threadIdx.x == 0) { gsm_red.nSlots = 0; gsm_red.grid = gridDim.x; }\n")
             out += [f"    {d}\n" for d in decls]
