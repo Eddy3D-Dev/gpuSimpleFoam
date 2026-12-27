@@ -17,9 +17,32 @@ The hierarchy is refreshed once per iteration, since the correctors differ in th
 right-hand side only, and the first one takes grad(p) from the predictor.
 p, its iteration counts and the printed residuals are the same.
 
+In gsAmg.cuh the finest matrix is kept once: upstream's "double" and "float" copies of
+its values hold the same numbers here.
+
 To change it, edit build/src after a build, then in metal/, for each file f here:
   diff -u -L a/$f -L b/$f ../src/gpuSimpleFoam/$f build/src/$f
 
+--- a/gsAmg.cuh
++++ b/gsAmg.cuh
+@@ -377,7 +377,6 @@
+     for (int k = rowPtr[i]; k < rowPtr[i+1]; k++)
+     {
+         vf[sm[k]] = float(vd[k]);
+-        if (vds) vds[sm[k]] = vd[k];
+     }
+     const double d = dpos[i] >= 0 ? vd[dpos[i]] : 0.0;
+     wdinv[i] = d != 0 ? float(omega/d) : 0.0f;
+@@ -1376,8 +1375,7 @@
+             GSAMG_CUDA(cudaMemsetAsync(L.vf, 0, size_t(total)*sizeof(float), st_));
+             if (l == 0)
+             {
+-                L.vds = alloc<double>(total);
+-                GSAMG_CUDA(cudaMemsetAsync(L.vds, 0, size_t(total)*sizeof(double), st_));
++                L.vds = L.vf;           // double is float here
+             }
+             L.wdinv = alloc<float>(L.n);
+             L.x = alloc<float>(L.n);
 --- a/gsFlow.cuh
 +++ b/gsFlow.cuh
 @@ -558,22 +558,14 @@
