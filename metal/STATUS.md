@@ -609,13 +609,15 @@ The end-to-end column was not re-measured.
 
 ## Runtime speed work
 
-Eleven steps in `metal/`, none of which changes results: the 48-bit path stays on and the fields stay
-where they are. The table of 2026-12-26 below measures steps 1 and 2 (`380d4a9`, `7954f0a`), the one of
-2026-12-27 steps 4 and 6 to 11 (`80cfdf1 .. b1f11dc`). Upstream's files are untouched; step 8 patches a
-copy of them at build time. Checks on `b1f11dc`: `python3 tools/test_cu2metal.py` -> 36 tests OK,
-`build/runtimeTest prelude/gsPrelude.metal` -> all pass, `build/amgCheck 64 1.12` -> PASS (with
-`GS_REPRODUCIBLE=1` too), 18 of 19 MSL libraries compile (`gsGas` fails as before), and steps 6 to 11
-each give the same bits as the build before them on all three meshes (step 5 says how that is checked).
+Eighteen steps in `metal/`, none of which changes results: the 48-bit path stays on and the fields stay
+where they are. Upstream's files are untouched, but the build patches a copy of them
+(`tools/kernels.patch`): since step 8 some kernels, since step 12 also the pressure loop in `gpuSimple.cu`,
+in what the host waits for and not in what is computed. Checks on `08c2bcc`:
+`python3 tools/test_cu2metal.py` -> 36 tests OK, `build/runtimeTest prelude/gsPrelude.metal` -> all pass,
+`build/amgCheck 64 1.12` -> PASS (with `GS_REPRODUCIBLE=1` too), 18 of 19 MSL libraries compile (`gsGas` fails
+as before), and steps 6 to 18 each give the same bits as the build before them (step 5 says how that is
+checked; since step 12 over 500 iterations at 105,446 cells, 40 at 512k, 300 at 1.05M and 60 of the laminar
+cavity of 64^3).
 
 1. **Block reductions (`gsPrelude.metal`, `gsMetal.mm`, `cu2metal.py`).** Before, every thread of a
    reducing kernel ran the SIMD-group shuffle tree in full `gsdd` arithmetic for each value it
@@ -690,9 +692,47 @@ each give the same bits as the build before them on all three meshes (step 5 say
     prelude, `b1f11dc`)**: `kCoarseDots`, `kK1`, `kK3`, `kDdCgZ`. The 48-bit solvers now also refuse
     more than 16.7 million rows and more than 32 GCR directions, beyond which they lost sums silently.
 
+12. **Fewer waits in the pressure corrector (`a09f60d`).** The host waited five times per solve for values
+    that it knew already or needed only later. Upstream's residual now goes to the GPU behind the solve and is
+    read with the solver's final check. A pass that would find nothing to do (step 2) is not started: the
+    final check is, to the bit, what it would start from. The hierarchy's values and the CG's first residual
+    are launched before upstream's residual is read. The continuity error, which is only printed, is read
+    after the turbulence equations have waited.
+13. **The CG ends with the step that converged (`3130ef3`).** Every solve ended with a V-cycle and a search
+    direction that nobody used. Also, the first 4 launches after a wait are committed at once, then 16, then
+    64 at a time: the driver starts on a command buffer only at its commit.
+14. **All CG batches of a solve go to the GPU at once (`12156b6`).** Their number follows from the reduction
+    per batch in the same corrector of the last iteration, right in 98 to 99% of the solves. The GPU itself
+    notes when the tolerance is met, and batches after that change nothing (`kDdCgCheck`), so a wrong guess
+    costs time and not the result.
+15. **Hierarchy and `grad(p)` only when they change (`bcd3882`).** The non-orthogonal correctors of an
+    iteration share the matrix: one refresh (`1.5 ms` at 1.05M cells) instead of one per corrector.
+16. **16-bit neighbours in the Jacobi sweeps (`a4d6ce5`)**, as in step 9: at 1.05M cells `kJacobiRes3` takes
+    `372` instead of `389 us` and `kJacobiRes1` `152` instead of `178`.
+17. **The GPU works on while the host reads (`gsmMark`, `gsmReadAtMark`, `0875397`).** A read at a mark waits
+    only for what was launched before the mark. Behind the residual that a pressure solve starts from, the
+    GPU goes on with the first CG batch, which is dropped if there is nothing to do; behind the residuals it
+    ends with, on what follows from the new `p`, which is launched again if the solve goes on.
+18. **Copies (`416389a`, `08c2bcc`).** The finest matrix's values are kept once: upstream's `double` and
+    `float` copies are equal here (`28 MB` per million cells, no measurable time). The adapter widens the
+    fields for the CPU straight from shared memory and on all cores: `2.7 .. 4.0` instead of `6.3 ms` per
+    iteration when function objects read them.
+
 GPU time per iteration at 1.05M cells (`GS_METAL_PROF=3`) after steps 4, 6, 7, 8 and 9: `71.5`, `63.7`,
 `61`, `57.8`, `54.5 ms`. Steps 10 and 11 save another `0.6` and `1.3 ms` (measured on a busier machine,
 old and new in turn).
+
+Milliseconds per iteration before and after steps 12 to 17, runs in turn beside a busy VM. Only the two numbers
+in a cell compare: the load of the machine changed from row to row.
+
+| Step | `105,446` cells | `512,451` cells | `1,049,754` cells |
+|---|---:|---:|---:|
+| 12 | `16.2 -> 13.6` | not timed | not timed |
+| 13 | `14.2 -> 13.3` | `45.2 -> 41.1` | `70.7 -> 66.7` |
+| 14 | `13.3 -> 11.4` | `39.5 -> 37.4` | `64.6 -> 65.2` |
+| 15 | `11.5 -> 10.9` | `36.7 -> 34.6` | `54.4 -> 52.7` |
+| 16 | not timed | not timed | `0.55 ms` less in the kernels |
+| 17 | `11.0 -> 10.0` | `34.3 -> 33.2` | `49.2 -> 48.1` |
 
 What the Metal compiler and this GPU taught, for whoever goes on:
 
@@ -702,23 +742,29 @@ What the Metal compiler and this GPU taught, for whoever goes on:
   `#pragma clang loop unroll(full)`: `67` against `21 us` for the finishing pass.
 - An index known only at run time into a thread array of nine `ulong` cost 25% of `kJacobiRes3`; into
   nine `int` it costs nothing. A branch that is rarely taken inside a hot loop cost 4%: two loops instead.
+- The smallest launch takes `1.9 us` in a row of others, about half of it the barrier before it. A wait leaves
+  the GPU idle for `0.4 .. 0.9 ms` at 1.05M cells: `0.12 .. 0.2` until the host is awake, `0.03 .. 0.3` for its
+  work, `0.16 .. 0.35` from the commit to the start on the GPU.
+- Beside the VM the GPU runs into the chip's power limit at 1.05M cells: idle time saved there shows only in
+  part (step 14), work saved shows in full.
 
-### Speed after steps 4 to 11 (2026-12-27)
+### Speed after all steps (2026-12-27)
 
-The build of step 2 (`7954f0a`) against that of step 11 (`b1f11dc`), 4 runs each, taken in turn, with the
-cases and iteration counts of the next table. **A VM kept 8 cores busy all the while**: both builds are
-slower than on a quiet machine and only the ratio counts. The last two columns apply it to the quiet
-times of the next table, so they are **estimates until `build/prof/bench.sh` has run on a quiet machine.**
+Milliseconds per iteration of the builds of step 2 (`7954f0a`), step 11 (`b1f11dc`) and step 18 (`08c2bcc`), in
+two comparisons (4 and 2 runs of each build, taken in turn), with the cases and iteration counts of the next
+table. **A VM kept 8 cores busy all the while**: every build is slower than on a quiet machine, and only the
+two numbers in a cell compare. The last two columns apply both ratios to the quiet times of the next table, so
+they are **estimates until `build/prof/bench.sh` has run on a quiet machine.**
 
-| Mesh | `7954f0a` | `b1f11dc` | Change (the 4 rounds) | Quiet machine, estimated | Speedup over 8-core `foamRun`, estimated |
-|---|---:|---:|---:|---:|---:|
-| `105,446` cells, 500 iters | `21.8 ms` | `15.7 ms` | **-28%** (`-27 .. -30%`) | `14.9 ms` | **2.6x** |
-| `512,451` cells, 100 iters | `72.0 ms` | `50.5 ms` | **-30%** (`-26 .. -31%`) | `41.4 ms` | **5.7x** |
-| `1,049,754` cells, 300 iters | `120.4 ms` | `92.9 ms` | **-23%** (`-22 .. -23%`) | `63.4 ms` | **7.5x** |
+| Mesh | Steps 4 to 11 | Steps 12 to 18 | Quiet machine, estimated | Speedup over 8-core `foamRun`, estimated |
+|---|---:|---:|---:|---:|
+| `105,446` cells, 500 iters | `21.8 -> 15.7` (-28%) | `15.2 -> 9.2` (**-40%**) | `9.0 ms` | **4.2x** |
+| `512,451` cells, 100 iters | `72.0 -> 50.5` (-30%) | `44.0 -> 34.2` (**-22%**) | `32 ms` | **7.4x** |
+| `1,049,754` cells, 300 iters | `120.4 -> 92.9` (-23%) | `81.6 -> 73.0` (**-11%**) | `57 ms` | **8.4x** |
 
-Beside the VM a run at 1.05M cells is fast for two seconds and then slower (`64`, `70`, then `90 .. 110 ms`
-per iteration; `7954f0a` `93`, `113`, `120 .. 137`), in every round alike: the CPU cores and the GPU share the
-chip's power and its memory bandwidth.
+Beside the VM a run at 1.05M cells is fast for its first two seconds (`08c2bcc`: `49 ms` per iteration over 40
+iterations) and then slower (`75 .. 80 ms`), in every round alike: the CPU cores and the GPU share the chip's
+power and its memory bandwidth.
 
 ### Speed after steps 1 and 2 (M2 Max, 2026-12-26)
 
@@ -783,40 +829,37 @@ two runs each, in turn:
   same bits.
 - They also cost `11 s` once, at the start: `inflowProfile`, a sample along a line, builds a search tree
   over all cells on one core (`meshSearch`).
+- That was `b1f11dc`. Steps 12 to 18 bring the case as Eddy3D writes it from `157` to `142 ms` (two runs
+  each, in turn, beside the VM).
 - `foamRun` evaluates them on 8 ranks and copies nothing. It was not measured with them; without them
-  it takes `475 ms`, so **an Eddy3D run as the case is written today is about 2.7x faster on the GPU, not
-  7.5x.**
+  it takes `475 ms`, so **an Eddy3D run as the case is written today is about 3.3x faster on the GPU, not
+  8.4x** (estimates, as above).
 
 ### Where the time goes now
 
-`GS_METAL_PROF=1` with `b1f11dc`, per iteration over iterations 11 to the end, beside the VM (so the times are
-long; launches and waits do not depend on it):
+`GS_METAL_PROF=1` with `08c2bcc` (in brackets `b1f11dc`), per iteration over iterations 11 to the end, beside the
+VM (so the times are long; launches and waits do not depend on it):
 
 | Mesh | wall | launches | waits | GPU busy | GPU idle |
 |---|---:|---:|---:|---:|---:|
-| `105,446` cells, 500 iters | `15.7 ms` | `1116` | `27` | `8.6 ms` (55%) | `7.1 ms` |
-| `512,451` cells, 100 iters | `49.4 ms` | `2551` | `25` | `40.4 ms` (82%) | `9.0 ms` |
-| `1,049,754` cells, 300 iters | `92.9 ms` | `1723` | `18` | `82.2 ms` (88%) | `10.7 ms` |
+| `105,446` cells, 500 iters | `9.7 ms` | `955` (`1116`) | `9.5` (`27`) | `7.6 ms` (79%) | `2.1 ms` (`7.1`) |
+| `512,451` cells, 100 iters | `33.8 ms` | `2226` (`2551`) | `9` (`25`) | `31.9 ms` (94%) | `1.9 ms` (`9.0`) |
+| `1,049,754` cells, 300 iters | `74.9 ms` | `1497` (`1723`) | `7.1` (`18`) | `72.9 ms` (97%) | `2.0 ms` (`10.7`) |
 
-- **A wait costs `0.2 ms` or more of GPU idle time at every mesh size**: about `130 us` from commit to the
-  start of the GPU work and `100 us` from its end to the return of `waitUntilCompleted`. The small mesh is
-  bound by round trips, the large one by GPU work.
-- The waits of an iteration at 1.05M cells: one after the momentum sweeps, one for the continuity error, one
-  each for `epsilon` and `k`, and for each of the two pressure solves: upstream's residual, the residual the
-  48-bit CG starts from, one per batch of 2 CG iterations (3), the CG's final check, upstream's residual again.
-  Late in a run at 105,446 cells each solve is followed by an idle one with two waits more (step 2).
-- GPU time at 1.05M cells by the size of the launch (`GS_METAL_PROF=3`, iterations 11 to 100, `7954f0a` on a
-  quiet machine -> `b1f11dc` beside the VM): 2000 blocks and more (kernels over cells, faces or matrix entries)
-  `45.9 -> 39.4 ms`; 500 to 1999 blocks (AMG level 1) `10.4 -> 8.5`; 100 to 499 (level 2) `5.9 -> 4.3`; 2 to 99
-  (level 3) `4.2 -> 2.1`; single blocks (coarsest level, finishing passes) `8.1 -> 5.9`; in all
-  `74.5 -> 60.0 ms` with 1690 launches.
-- The largest now: `kJac` `6.0 ms` (14 launches of `226 us` over all cells, 28 of `102 us` on level 1),
-  `kResRestrict` `6.9` (levels 0, 1, 2), `kJacobiRes3` `4.3`, `kDdCgAp` `2.7`, `kJacobiRes1` `2.6`, the finishing
-  passes `2.8` (220 of `13 us`), `kDdCgUpdate` `1.7`.
+- The waits of an iteration at 1.05M cells: one after the momentum sweeps, one each for `epsilon` and `k`, and
+  two for each of the two pressure solves (the residual it starts from, and all it ends with). During the last
+  four the GPU works on (step 17).
+- GPU time at 1.05M cells by the size of the launch (`GS_METAL_PROF=3`, iterations 11 to 16, `b1f11dc -> 08c2bcc`,
+  in turn): 2000 blocks and more (kernels over cells, faces or matrix entries) `37.6 -> 34.3 ms`; 500 to 1999
+  blocks (AMG level 1) `8.1 -> 6.8`; 100 to 499 (level 2) `4.3 -> 3.6`; 2 to 99 (level 3) `2.1 -> 1.8`; single
+  blocks (coarsest level, finishing passes) `6.0 -> 5.2`; in all `58.0 -> 51.7 ms`.
+- The largest now: `kJac` `6.6 ms` (13 launches of `215 us` over all cells, 25 of `90 us` on level 1),
+  `kResRestrict` `6.5` (levels 0, 1, 2), `kJacobiRes3` `4.0`, `kDdCgAp` `2.7`, the finishing passes `2.6` (206 of
+  `12.5 us`), `kJacobiRes1` `2.0`, `kDdCgUpdate` `1.6`, `kCoarseDots` `1.6`.
 
 ### Results are unchanged
 
-Steps 6 to 11: identical bits in all fields and all printed residuals, see step 5. The comparisons below
+Steps 6 to 18: identical bits in all fields and all printed residuals, see step 5. The comparisons below
 were made for steps 1 and 2, before `GS_REPRODUCIBLE=1` existed.
 
 Two runs of the same library are not bit-identical (scatter `atomic_float` on coarse AMG levels,
@@ -870,36 +913,55 @@ means: the new runs differ from the old ones no more than the old ones differ fr
 - **Other AMG settings** (levels with a K-cycle, sweeps, relaxation, passes and size of the
   aggregation): none beats upstream's defaults. **Renumbering the cells**: the mesh is in
   Cuthill-McKee order already.
+- **Loops without branches in `kPCells`, `kSFix`, `kLimitGradSca` and `kLimitGradVec`**: the first two take 4 and
+  7% less time, `kLimitGradVec` 20% more, in all no gain.
+- **`kJacobiRes3` with one vector load per neighbour, or without the product in the sweep that only copies**: no
+  gain.
+- **Waiting on a shared event** instead of `waitUntilCompleted`: 3 to 6% at 105,446 cells, polling it 6 to 10%
+  but with a core kept busy; nothing at 512k and 1.05M. That was before step 17.
+- **A higher scheduling class for the solver's thread** (it has the highest normal one; also real time), and
+  **a residency set** instead of declaring the memory per command buffer: no difference.
+- **A concurrent encoder with barriers only where a launch needs an earlier one**: most of the 1,470 launches
+  form one chain, so at about `1 us` per barrier there is at most `0.3 ms` in it. Not built.
 
 ### What is left
 
 In order of what it brings at 1.05M cells:
 
-1. **The function objects** (`115 ms`, above). In the case: `writeInterval 10;` and no `yPlus` during the
-   run, which is the owner's decision. In the code: start the next `gsIterate` before the function
-   objects run, so that the GPU works meanwhile (up to `60 ms`; a change to upstream's front end), or
-   minimum, maximum and average on the GPU.
-2. **The next CG batch before the last one's residual is known**, with indirect dispatches that the GPU
-   sets to zero on convergence: about `1.2 ms`, and 7 to 9% at 105,446 cells, which is bound by round
-   trips.
-3. **16-bit neighbours (`cfNbr`) for the Jacobi sweeps**, as in step 9: about `0.7 ms`.
-4. `kToFloat` and `kSFix`: load first, then store. A single sum on all 8 SIMD groups in the finishing
-   pass of a large launch. A few `0.1 ms` each.
-5. Outside "same results", so the owner's decision: half-precision matrix values inside the V-cycle (the
+1. **The function objects** (see above). In the case: `writeInterval 10;` and no `yPlus` during the run,
+   which is the owner's decision. In the code: run the next `gsIterate` in a thread of its own while the
+   function objects work on the fields already copied (a change to upstream's front end), or compute minimum,
+   maximum and average on the GPU.
+2. **A check of the CG after every iteration instead of every second** (`batch = 1` in `gsAmg.cuh`; since step 14
+   it costs no wait): `49.1 -> 47.4 ms`, `34.4 -> 33.9` at 512k, `10.8 -> 10.7` at 105,446 cells. It stops the
+   solves earlier, so `p` and its iteration counts change within the tolerance: the owner's decision.
+3. **Step 17 for the momentum and `epsilon` sweeps too** (`build/prof/behind-sweeps.diff`, `lib/behind`; built, same
+   bits): the GPU idles `1.3 ms` less at 1.05M cells, but beside the VM only `0.3%` of the time is gained there,
+   `0.8%` at 512k and `1.7%` at 105,446 cells, for 90 more lines in the patch. Worth another look on a quiet
+   machine: `./waits.sh c1m 40 5 "LIB=final1" "LIB=behind"`.
+4. **The finishing passes** (`2.6 ms`, 200 launches): the next kernel could add up the parts itself.
+5. `kToFloat` reads a map of `29 MB` (`sm`) that follows from the slices, about `0.1 ms`; a single sum on all 8
+   SIMD groups in the finishing pass of a large launch, a few `0.1 ms`.
+6. Outside "same results", so the owner's decision: half-precision matrix values inside the V-cycle (the
    48-bit CG around it corrects the error); the case's `p relTol 0.01` and `consistent no`.
 
-To check a change (`build/prof/` is not in git; it holds the cases, the reference runs `r105_1`, `r512_1`
-and `r1m_1`, and every library measured here in `lib/`, `b1f11dc` as `lib/nsums`):
+To check a change (`build/prof/` is not in git; it holds the cases, the reference runs `r105_500`, `r512_1`,
+`r1m_300` and `cav_nsums`, and every library measured here in `lib/`, `b1f11dc` as `nsums` and `08c2bcc` as
+`final1`). A change to `kernels.patch` is made in `build/src` after a build, then `python3 build/prof/repatch.py`
+puts it into the patch, before the next build copies upstream's files again:
 
 ```
 cd build/prof
 ./install.sh new                                  # build, runtime test, keep the library as lib/new
-./run.sh n105 LIB=new CASE=c105k ITERS=100 GS_REPRODUCIBLE=1; ./bits.sh r105_1 n105     # same bits?
+./run.sh n105 LIB=new CASE=c105k ITERS=500 GS_REPRODUCIBLE=1; ./bits.sh r105_500 n105   # same bits?
 ./run.sh n512 LIB=new CASE=c512k ITERS=40  GS_REPRODUCIBLE=1; ./bits.sh r512_1 n512
-./run.sh n1m  LIB=new CASE=c1m   ITERS=40  GS_REPRODUCIBLE=1; ./bits.sh r1m_1  n1m
-./variants.sh 2 'kJac|kK1' nsums new              # us per launch of these kernels, in turn
-./final.sh nsums new                              # ms per iteration on the three meshes, 15 min
-./bench.sh nsums new                              # the same, with function objects and foamRun, 30 min
+./run.sh n1m  LIB=new CASE=c1m   ITERS=300 GS_REPRODUCIBLE=1; ./bits.sh r1m_300 n1m
+./run.sh ncav LIB=new CASE=cav64 ITERS=60  GS_REPRODUCIBLE=1; ./bits.sh cav_nsums ncav  # laminar
+./waits.sh c1m 40 4 "LIB=final1" "LIB=new"        # ms per iteration (mean|median), in turn
+./variants.sh 2 'kJac|kK1' final1 new             # us per launch of these kernels, in turn
+python3 busy.py logs/x.log                        # waits and idle time of a run with GS_METAL_PROF=1
+./final.sh p7954 new                              # ms per iteration on the three meshes, 15 min
+./bench.sh p7954 new                              # the same, with function objects and foamRun, 30 min
 ```
 
 Not checked: the two `residualControl` rows and the end-to-end columns of the older tables;
