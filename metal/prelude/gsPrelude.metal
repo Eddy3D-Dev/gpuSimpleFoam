@@ -196,35 +196,6 @@ inline void gsm_blockAdd
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-//- The 48-bit sum of v over the 256 threads of a block, valid on lane 0 of
-//  SIMD group 0. Every thread stores its value; SIMD group 0 alone adds the
-//  8 values of each lane and then its 32 lanes. The arithmetic of a kernel
-//  is what binds this GPU, and a shuffle tree in all 8 SIMD groups (as CUDA
-//  does it) takes four to five times as long.
-//  tg has 512 entries: consecutive reductions use different halves, so the
-//  stores of the next one cannot overtake the reads of this one.
-inline gsdd gsmBlockSumDD
-(
-    threadgroup float2* tg, const uint slot, const uint lane, const uint simd, const gsdd v
-)
-{
-    threadgroup float2* t = tg + 256*(slot & 1u);
-    t[32*simd + lane] = float2(v.hi, v.lo);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    gsdd s(0.0f, 0.0f);
-    if (simd == 0)
-    {
-        for (uint g = 0; g < 8; g++)
-        {
-            const float2 w = t[lane + 32*g];
-            s = gsmAddLazy(s, gsdd(w.x, w.y));
-        }
-        s = gsmSimdSumLazy(s, lane);
-        s = gsmTwoSum(s.hi, s.lo);
-    }
-    return s;
-}
-
 //- Add a sum to its target: a gsdd if the address is tagged with bit 0
 inline void gsmRedApply(const ulong raw, const gsdd total)
 {
@@ -242,27 +213,65 @@ inline void gsmRedApply(const ulong raw, const gsdd total)
     }
 }
 
-//- Leave a block's sum for gsmReduceFinish
-inline void gsmRedStore(device GsmRedBuf& red, const uint slot, const uint bid, const gsdd b, const ulong target)
+//- What a thread keeps of a value in threadgroup memory: a float, or 48 bits
+inline float gsmPack(const gsReal v) { return v; }
+inline float2 gsmPack(const gsdd v) { return float2(v.hi, v.lo); }
+inline gsdd gsmUnpack(const float w) { return gsdd(w, 0.0f); }
+inline gsdd gsmUnpack(const float2 w) { return gsdd(w.x, w.y); }
+//- A target as gsmRedApply takes it
+inline ulong gsmTarget(device gsReal* p) { return reinterpret_cast<ulong>(p); }
+inline ulong gsmTarget(device gsdd* p) { return reinterpret_cast<ulong>(p) | 1ul; }
+
+//- The sum of 256 values: the 8 of each lane, then the 32 lanes. Valid on lane 0
+template<class W> inline gsdd gsmSumOf(threadgroup const W* t, const uint lane)
 {
-    red.partials[slot*GSM_RED_BLOCKS + bid] = float2(b.hi, b.lo);
-    if (bid == 0) red.targets[slot] = target;
+    gsdd s(0.0f, 0.0f);
+    for (uint g = 0; g < 8; g++) s = gsmAddLazy(s, gsmUnpack(t[32*g + lane]));
+    s = gsmSimdSumLazy(s, lane);
+    return gsmTwoSum(s.hi, s.lo);
 }
 
-inline void gsm_blockAddDetDD
+//- Adds the sum of value j over the 256 threads of a block, in 48 bits, to
+//  acc[idx[j]]; to nothing if idx[j] < 0. One barrier for all N, then SIMD group g
+//  does the sums g, g + 8, ... The arithmetic of a kernel is what binds this GPU, and
+//  a shuffle tree in all 8 SIMD groups (as CUDA does it) takes four to five times as
+//  long. tg has room for N values of each thread.
+//  Measured on kJacobiRes3 (9 sums): addresses instead of indices make it 5 to 30%
+//  slower, and one loop instead of the two below 4%.
+template<int N, class V, class T> inline void gsm_blockSums
 (
     threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
     const uint bid, const uint grid, const uint lane, const uint simd,
-    const gsdd v, const ulong taggedTarget, device gsReal* fallbackTarget
+    thread const V* v, device T* acc, thread const int* idx
 )
 {
-    const uint slot = rslot++;
-    const gsdd b = gsmBlockSumDD(tg, slot, lane, simd, v);
-    if (simd == 0 && lane == 0)
+    typedef decltype(gsmPack(v[0])) W;
+    threadgroup W* t = reinterpret_cast<threadgroup W*>(tg);
+    const uint slot = rslot;
+    rslot += N;
+    // the reads of an earlier reduction
+    if (slot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = 0; j < N; j++) t[256*j + 32*simd + lane] = gsmPack(v[j]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the only block's sum is the total; without room in red every block adds its own
+    if (grid == 1 || grid > GSM_RED_BLOCKS || slot + N > GSM_RED_SLOTS)
     {
-        if (grid == 1) gsmRedApply(taggedTarget, b);     // its sum is the total
-        else if (grid <= GSM_RED_BLOCKS && slot < GSM_RED_SLOTS) gsmRedStore(red, slot, bid, b, taggedTarget);
-        else if (fallbackTarget) atomicAdd(fallbackTarget, float(b));
+        for (int j = simd; j < N; j += 8)
+        {
+            const gsdd s = gsmSumOf(t + 256*j, lane);
+            if (lane == 0 && idx[j] >= 0) gsmRedApply(gsmTarget(acc + idx[j]), s);
+        }
+        return;
+    }
+    // gsmReduceFinish adds up those of several
+    for (int j = simd; j < N; j += 8)
+    {
+        const gsdd s = gsmSumOf(t + 256*j, lane);
+        if (lane == 0)
+        {
+            red.partials[(slot + j)*GSM_RED_BLOCKS + bid] = float2(s.hi, s.lo);
+            if (bid == 0) red.targets[slot + j] = idx[j] < 0 ? 0 : gsmTarget(acc + idx[j]);
+        }
     }
 }
 
@@ -273,8 +282,8 @@ inline void gsm_blockAddDD
     const gsdd v, device gsdd* target
 )
 {
-    gsm_blockAddDetDD(tg, red, rslot, bid, grid, lane, simd, v,
-                      reinterpret_cast<ulong>(target) | 1ul, nullptr);
+    const int i = 0;
+    gsm_blockSums<1>(tg, red, rslot, bid, grid, lane, simd, &v, target, &i);
 }
 
 inline void gsm_blockAddDet
@@ -284,8 +293,8 @@ inline void gsm_blockAddDet
     const gsReal v, device gsReal* target
 )
 {
-    gsm_blockAddDetDD(tg, red, rslot, bid, grid, lane, simd, gsdd(v, 0.0f),
-                      reinterpret_cast<ulong>(target), target);
+    const int i = 0;
+    gsm_blockSums<1>(tg, red, rslot, bid, grid, lane, simd, &v, target, &i);
 }
 
 inline void gsm_blockAdd2
@@ -308,9 +317,7 @@ template<int N> inline void gsm_blockAddN
     for (int j = 0; j < N; j++) gsm_blockAdd(tg, lane, simd, v[j], acc + idx[j]);
 }
 
-//- N sums with one barrier: SIMD group g adds up the sums g, g + 8, ..., each in
-//  the order of gsmBlockSumDD. tg has 128 N entries at least, for N plain values
-//  of each thread.
+//- Value j to acc[idx[j]]
 template<int N> inline void gsm_blockAddNDet
 (
     threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
@@ -318,30 +325,7 @@ template<int N> inline void gsm_blockAddNDet
     thread const gsReal* v, device gsReal* acc, thread const int* idx
 )
 {
-    // one block adds to its targets itself, and two may be the same
-    if (N == 1 || grid == 1 || grid > GSM_RED_BLOCKS || rslot + N > GSM_RED_SLOTS)
-    {
-        for (int j = 0; j < N; j++)
-        {
-            gsm_blockAddDet(tg, red, rslot, bid, grid, lane, simd, v[j], acc + idx[j]);
-        }
-        return;
-    }
-    const uint slot = rslot;
-    rslot += N;
-    // the reads of an earlier reduction
-    if (slot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup float* t = reinterpret_cast<threadgroup float*>(tg);
-    for (int j = 0; j < N; j++) t[256*j + 32*simd + lane] = v[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int j = simd; j < N; j += 8)
-    {
-        gsdd s(0.0f, 0.0f);
-        for (uint g = 0; g < 8; g++) s = gsmAddLazy(s, gsdd(t[256*j + 32*g + lane], 0.0f));
-        s = gsmSimdSumLazy(s, lane);
-        s = gsmTwoSum(s.hi, s.lo);
-        if (lane == 0) gsmRedStore(red, slot + j, bid, s, reinterpret_cast<ulong>(acc + idx[j]));
-    }
+    gsm_blockSums<N>(tg, red, rslot, bid, grid, lane, simd, v, acc, idx);
 }
 
 template<int N> inline void gsm_warpAddNDet

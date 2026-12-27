@@ -134,6 +134,17 @@ class Kernels(unittest.TestCase):      # rules 4 and 7
             _, msl, _ = tr("const int Q = 2; __global__ void kA(double* s) { double v[%s]; blockAddN<%s>(v, s, v); }" % (n, n))
             self.assertIn(f"threadgroup float2 gsm_tg[{size}];", msl)
 
+    def test_sums_share_a_barrier(self):
+        def sums(body):
+            return flat(tr("__global__ void kA(double* s, double* t, const int q)\n{\n    double a = 1;\n    %s\n}" % body)[1])
+        msl = sums("blockAdd(a, &s[q]);\n    blockAdd(2*a, s + 1);\n    if (q) blockAdd(a, &s[2]);")
+        self.assertIn("{ const gsReal gsm_v[2] = {gsReal(a), gsReal(2*a)}; const int gsm_i[2] = {int((&s[q]) - s), int((s + 1) - s)}; "
+                      "gsm_blockAddNDet<2>(gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, gsm_v, s, gsm_i); }", msl)
+        self.assertIn("if (q) gsm_blockAddDet(", msl)
+        # never more than the threadgroup array holds, and only into one array
+        self.assertEqual(re.findall(r"gsm_blockAddNDet<(\d)>", sums(" ".join(f"blockAdd({k}.5, s + {k});" for k in range(6)))), ["4", "2"])
+        self.assertNotIn("gsm_blockAddNDet", sums("blockAdd(a, s); blockAdd(a, t);"))
+
     def test_kufaces_cell_divdevtau(self):
         src = ("__device__ inline void sDotDev2T(const double* S, const double* G, double* o) { o[0] = S[0]*G[0]; }\n"
                "__global__ void kUFaces(const double* Sf, const double* G, double* e) {\n"

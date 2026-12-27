@@ -627,6 +627,38 @@ class Translator:
             i = e + 1
         return out
 
+    def merge_sums(self, toks, item):
+        """blockAdd(a, p); blockAdd(b, p + 1); -> one gsm_blockSums: they share a barrier.
+        At most 4, for which the threadgroup array always has room, of one array."""
+        out, i, last = [], 0, "{"
+        while i < len(toks):
+            sums, base, end, k = [], None, i, i
+            while last in (";", "{", "}") and len(sums) < 4 and toks[k].kind == "id" and toks[k].text == "blockAdd":
+                a = step(toks, k)
+                b = match(toks, a, item.file)
+                v, p = ("".join(" " if x.kind in BLANK else x.text for x in arg).strip() for arg in split_commas(toks[a + 1:b]))
+                array = re.match(r"&?\s*(\w+)", p)
+                if not array or base not in (None, array[1]):
+                    break
+                base = array[1]
+                sums.append((v, p))
+                end = step(toks, b) + 1
+                k = step(toks, end - 1)
+            if len(sums) < 2:
+                if toks[i].kind not in BLANK:
+                    last = toks[i].text
+                out.append(toks[i])
+                i += 1
+                continue
+            n = len(sums)
+            out += lex(
+                f"{{ const double gsm_v[{n}] = {{{', '.join(f'double({v})' for v, _ in sums)}}}; "
+                f"const int gsm_i[{n}] = {{{', '.join(f'int(({p}) - {base})' for _, p in sums)}}}; "
+                f"blockAddN<{n}>(gsm_v, {base}, gsm_i); }}", item.file, toks[i].line)
+            out.append(Tok("ws", newlines(toks[i:end]) or " ", toks[i].line))
+            i, last = end, ";"
+        return out
+
     # MSL pointers carry an address space (device memory, or a thread's own
     # arrays). A kernel's parameters are device memory; everywhere else the
     # compiler deduces it.
@@ -695,12 +727,12 @@ class Translator:
         ps = self.params(ptoks, item)
         used = {t.text for t in body if t.kind == "id"}
         reduces = bool(used & PRELUDE_TG)
-        # room for the values of the largest reduction (gsm_blockAddNDet)
+        # room for the values of the largest reduction (gsm_blockSums)
         size = "512"
         for n in re.findall(r"\b(?:blockAddN|warpAddN)\s*<([^>]+)>", text_of(body)):
             if not (n.isdigit() and 128*int(n) <= 512):
                 size = f"(128*({n}) > {size} ? 128*({n}) : {size})"
-        body, decls = self.expand(self.local_pointers(self.unroll(body, item)), item)
+        body, decls = self.expand(self.local_pointers(self.unroll(self.merge_sums(body, item), item)), item)
         out = []
         red_arg = ", device GsmRedBuf& gsm_red [[buffer(1)]]" if reduces else ""
         for name, values in self.names(item):

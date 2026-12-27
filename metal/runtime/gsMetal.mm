@@ -93,7 +93,7 @@ kernel void gsmReduceFinish
     {
         const ulong next = slot + 8 < GSM_RED_SLOTS ? red.targets[slot + 8] : 0;
         device const float2* p = red.partials + slot*GSM_RED_BLOCKS;
-        // 256 strided sums, 8 on each lane; then as in gsmBlockSumDD
+        // 256 strided sums, 8 on each lane; then as in gsm_blockSums
         gsdd acc[8];
         for (uint g = 0; g < 8; g++) acc[g] = gsdd(0.0f, 0.0f);
         for (uint r = lane; r < A.grid; r += 32*32)
@@ -235,8 +235,9 @@ kernel void kDdCgZ(constant DdCgZ& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
         a = A.r[i] * zi;
         if (A.hasAp) o = A.Ap[i] * zi;
     }
-    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + A.slot);
-    if (A.hasAp) gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, o, A.scalars + 5);
+    const gsdd v[2] = {a, o};
+    const int idx[2] = {A.slot, A.hasAp ? 5 : -1};
+    gsm_blockSums<2>(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, v, A.scalars, idx);
 }
 
 struct DdCgP
@@ -814,6 +815,11 @@ void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args
         if (k.reduces && block != 256)
         {
             throw std::string("gsMetal: the block reductions need blocks of 256 threads: ") + k.name;
+        }
+        // the sums of plain values have a fallback (gsm_blockSums), the solver's own have none
+        if (k.reduces && k.lib == &fillCopyLib && grid > long(kRedBlocks))
+        {
+            throw std::string("gsMetal: the 48-bit solver takes at most 16.7 million rows: ") + k.name;
         }
         if (k.argBytes > kMaxArgs || block > long(op.pso.maxTotalThreadsPerThreadgroup))
         {
@@ -1396,6 +1402,7 @@ gsmKrylovResult gsmBamgSolveGcrDD
 {
     const int n4 = 4 * n;
     const int m = std::max(restart, 1);
+    if (m > int(kRedSlots)) throw std::string("gsMetal: the 48-bit solver keeps at most 32 GCR directions");
     if (!st || st->n != n || st->restart != m)
     {
         gsmBamgFreeDD(st);
