@@ -33,7 +33,9 @@ const size_t kArenaBytes = size_t(256) << 20;
 const size_t kAlign = 256;
 // setBytes: takes at most this much
 const size_t kMaxArgs = 4096;
-// hand finished work to the GPU while the host still encodes
+// hand finished work to the GPU while the host still encodes: little at a time after
+// a wait, when the GPU has nothing to do and the driver starts only at the commit
+const int kCommitFirst = 4;
 const int kCommitEvery = 64;
 const size_t kRedSlots = 32;
 const size_t kRedBlocks = 65536;
@@ -260,7 +262,6 @@ kernel void kDdCgRoll(constant DdCgRoll& A [[buffer(0)]], uint i [[thread_positi
     A.scalars[0] = A.scalars[2];
     A.scalars[1] = gsdd(0.0f);
     A.scalars[2] = gsdd(0.0f);
-    A.scalars[4] = A.scalars[3];
     A.scalars[5] = gsdd(0.0f);
 }
 
@@ -514,7 +515,7 @@ struct Runtime
     id<MTLComputePipelineState> bound;
     std::vector<__strong id<MTLCommandBuffer>> inFlight;
     std::map<uint64_t, Arena> arenas;       // by GPU base address
-    int inEncoder = 0;
+    int inEncoder = 0, commitAt = kCommitFirst;
     gsmGraph* capture = nullptr;
     gsmCounters n = {0, 0, 0, 0};
     std::string failure;                    // of a command buffer; sticky
@@ -603,6 +604,7 @@ struct Runtime
                 }
                 inFlight.clear();
                 last = nil;
+                commitAt = kCommitFirst;
             }
         }
         return failure.empty();
@@ -632,7 +634,11 @@ struct Runtime
             k.threads += double(op.grid)*double(op.block);
             return;
         }
-        if (++inEncoder >= kCommitEvery) commit();
+        if (++inEncoder >= commitAt)
+        {
+            commit();
+            commitAt = std::min(4*commitAt, kCommitEvery);
+        }
     }
 
     static void profTable();
@@ -1229,7 +1235,7 @@ struct gsmAmgDD
     gsddHost *x = nullptr, *r = nullptr, *p = nullptr, *Ap = nullptr, *sc = nullptr;
     float* vcycOut = nullptr;
     cudaGraphExec_t vcycGraph = nullptr;
-    cudaGraphExec_t iterGraph = nullptr;
+    cudaGraphExec_t stepGraph = nullptr, dirGraph = nullptr;
     double r0 = 0, tol = 0;     // of the last solve, for its final check
     bool met = false;           // its CG got below tol
     bool converged(const double rFloat) const { return met && (rFloat <= tol || rFloat < 0.5*r0); }
@@ -1239,7 +1245,8 @@ void gsmAmgFreeDD(gsmAmgDD*& st)
 {
     if (!st) return;
     if (st->vcycGraph) cudaGraphExecDestroy(st->vcycGraph);
-    if (st->iterGraph) cudaGraphExecDestroy(st->iterGraph);
+    if (st->stepGraph) cudaGraphExecDestroy(st->stepGraph);
+    if (st->dirGraph) cudaGraphExecDestroy(st->dirGraph);
     cudaFree(st->x);
     cudaFree(st->r);
     cudaFree(st->p);
@@ -1330,15 +1337,22 @@ gsmKrylovResult gsmAmgSolveDD
     const DdCgZArgs aZ0 = {st->vcycOut, st->r, nullptr, st->p, st->sc, n, 1, 0, 0};
     gsmLaunch(kCgZDD, grid, 256, &aZ0);
 
-    if (!st->iterGraph)
+    // the V-cycle and the direction belong to the next step: a solve that has
+    // converged ends with the step
+    if (!st->stepGraph)
     {
         cudaGraph_t g = nullptr;
-        ckDd(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal), "capture cg iter");
+        ckDd(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal), "capture cg step");
         const DdCgApArgs aAp = {ss, sc, vds, st->p, st->Ap, st->sc, n, 0};
         gsmLaunch(kCgApDD, grid, 256, &aAp);
         ckDd(cudaMemset(st->sc + 3, 0, sizeof(gsddHost)), "zero sc3");
         const DdCgUpdateArgs aUp = {st->p, st->Ap, st->x, st->r, vcycB, st->sc, n, 0};
         gsmLaunch(kCgUpdateDD, grid, 256, &aUp);
+        ckDd(cudaStreamEndCapture(nullptr, &g), "end capture cg step");
+        ckDd(cudaGraphInstantiate(&st->stepGraph, g, 0), "inst cg step");
+        ckDd(cudaGraphDestroy(g), "destroy cg step graph");
+
+        ckDd(cudaStreamBeginCapture(nullptr, cudaStreamCaptureModeThreadLocal), "capture cg direction");
         for (const gsmOp& op : st->vcycGraph->ops) rt().capture->ops.push_back(op);
         const DdCgZArgs aZ = {st->vcycOut, st->r, st->Ap, st->p, st->sc, n, 0, 2, 1};
         gsmLaunch(kCgZDD, grid, 256, &aZ);
@@ -1346,9 +1360,9 @@ gsmKrylovResult gsmAmgSolveDD
         gsmLaunch(kCgPDD, grid, 256, &aP);
         const DdCgRollArgs aRoll = {st->sc};
         gsmLaunch(kCgRollDD, 1, 1, &aRoll);
-        ckDd(cudaStreamEndCapture(nullptr, &g), "end capture cg iter");
-        ckDd(cudaGraphInstantiate(&st->iterGraph, g, 0), "inst cg iter");
-        ckDd(cudaGraphDestroy(g), "destroy cg iter graph");
+        ckDd(cudaStreamEndCapture(nullptr, &g), "end capture cg direction");
+        ckDd(cudaGraphInstantiate(&st->dirGraph, g, 0), "inst cg direction");
+        ckDd(cudaGraphDestroy(g), "destroy cg direction graph");
     }
 
     double rDd = res.r0;
@@ -1357,11 +1371,12 @@ gsmKrylovResult gsmAmgSolveDD
         const int launches = std::max(1, std::min(batch, maxIter - res.iters));
         for (int k = 0; k < launches; k++)
         {
-            ckDd(cudaGraphLaunch(st->iterGraph, nullptr), "launch cg iter");
+            if (res.iters + k > 0) ckDd(cudaGraphLaunch(st->dirGraph, nullptr), "launch cg direction");
+            ckDd(cudaGraphLaunch(st->stepGraph, nullptr), "launch cg step");
         }
         res.iters += launches;
         ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r");
-        rDd = fromDd(hSc[4]);
+        rDd = fromDd(hSc[3]);
         if (!std::isfinite(rDd))
         {
             res.finite = false;
