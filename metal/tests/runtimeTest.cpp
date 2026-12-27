@@ -3,6 +3,7 @@
 #include "gsMetal.h"
 #include "../frontend/gpuSimpleFoam/firstBest.H"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -292,29 +293,48 @@ int main(int argc, char** argv) try
         CK(cudaStreamDestroy(st));
     }
     {
-        // 40 rows in two slices, two entries each: 16-bit columns if all fit
-        const int n = 40;
-        int *ss, *sc;
-        CK(cudaMalloc(&ss, 3*sizeof(int)));
-        gsmHostPtr(ss)[1] = 64; gsmHostPtr(ss)[2] = 128;
+        // 300 rows of 1 to 13 entries: 16-bit columns if all fit, and then every 256 rows
+        // sorted by length if most have the same, with each entry where the map says
+        const int n = 300, nS = 10;
+        for (const bool alike : {true, false})
         for (const int far : {32767, -32768, 40000})
         {
-            CK(cudaMalloc(&sc, 128*sizeof(int)));
-            for (int k = 0; k < 128; k++) gsmHostPtr(sc)[k] = 32*(k/64) + k % 32 + (k % 64 >= 32 ? 3 : k == 69 ? far : 0);
-            int* c = gsmShortCols(sc, ss, n);
-            const bool isShort = reinterpret_cast<uint64_t>(c) & 1;
-            bool ok = isShort == (far >= -32767 && far <= 32767);
-            for (int k = 0; k < 128 && ok; k++)
+            std::vector<int> r(1, 0);
+            for (int i = 0; i < n; i++) r.push_back(r.back() + (alike && i % 4 ? 7 : 1 + (i*7) % 13));
+            int *rowPtr, *ss, *sc, *sm;
+            CK(cudaMalloc(&rowPtr, (n + 1)*4)); CK(cudaMalloc(&ss, (nS + 1)*4)); CK(cudaMalloc(&sm, r[n]*4));
+            std::copy(r.begin(), r.end(), gsmHostPtr(rowPtr));
+            int *s = gsmHostPtr(ss), *m = gsmHostPtr(sm);
+            s[0] = 0;
+            for (int q = 0; q < nS; q++)
             {
-                const int row = 32*(k/64) + k % 32;
-                if (row >= n) continue;
-                const int col = isShort ? row + reinterpret_cast<const short*>(gsmHostPtr(sc))[k] : gsmHostPtr(sc)[k];
-                ok = col == row + (k % 64 >= 32 ? 3 : k == 69 ? far : 0);
+                int w = 0;
+                for (int i = 32*q; i < std::min(n, 32*q + 32); i++) w = std::max(w, r[i + 1] - r[i]);
+                s[q + 1] = s[q] + 32*w;
             }
-            check(ok, "columns up to " + std::to_string(far) + " from the row are kept in " + (isShort ? "16" : "32") + " bits");
-            CK(cudaFree(c));
+            const int before = s[nS];
+            CK(cudaMalloc(&sc, size_t(before)*4));
+            const auto col = [&](const int i, const int j) { return i + (i == 77 && j == 0 ? far : 3*j - 5); };
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < r[i + 1] - r[i]; j++)
+                    gsmHostPtr(sc)[m[r[i] + j] = s[i/32] + 32*j + i % 32] = col(i, j);
+            int* c = gsmShortCols(sc, ss, sm, rowPtr, n);
+            const bool isShort = reinterpret_cast<uint64_t>(c) & 1, sorted = reinterpret_cast<uint64_t>(c) & 2;
+            bool ok = isShort == (far >= -32767 && far <= 32767) && sorted == (isShort && alike) && (sorted ? s[nS] < 0.8*before : s[nS] == before);
+            const unsigned char* const at = reinterpret_cast<const unsigned char*>(gsmHostPtr(sc));
+            const short* const cols = reinterpret_cast<const short*>(at + (sorted ? 512 : 0));      // 300 rows: two times 256 bytes
+            for (int p = n; p < 512 && sorted; p++) ok = ok && at[p] == p % 256;      // read, too, by threads without a row
+            for (int i = 0; i < n && ok; i++)
+                for (int j = 0; j < r[i + 1] - r[i] && ok; j++)
+                {
+                    const int k = m[r[i] + j], q = int(std::upper_bound(s, s + nS + 1, k) - s) - 1;
+                    const int row = sorted ? 256*(q/8) + at[32*q + k % 32] : 32*q + k % 32;
+                    ok = row == i && (k - s[q])/32 == j && (isShort ? i + cols[k] : gsmHostPtr(sc)[k]) == col(i, j);
+                }
+            check(ok, "columns up to " + std::to_string(far) + " from the row are kept in " + (isShort ? "16 bits" : "32 bits") + (sorted ? ", the rows sorted: " : ": ")
+                + std::to_string(before) + " -> " + std::to_string(s[nS]) + " entries");
+            CK(cudaFree(c)); CK(cudaFree(ss)); CK(cudaFree(sm)); CK(cudaFree(rowPtr));
         }
-        CK(cudaFree(ss));
     }
     {
         // reading at a mark waits for what was launched before it, not for the rest

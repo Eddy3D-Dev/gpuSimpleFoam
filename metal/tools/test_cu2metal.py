@@ -353,14 +353,19 @@ class Output(unittest.TestCase):       # rules 8 and 9
         self.assertEqual(msl.count("\n"), tr(src.replace("cfStart[c]", "other[c]"))[1].count("\n"))
 
     def test_row_loop_written_out(self):
-        row = ("#define GSAMG_ROW(i, ss, body) \\\n    { const int s_ = (i) >> 5; const int b_ = ss[s_]; const int w_ = 3; \\\n"
+        row = ("#define GSAMG_ROW(i, ss, body) \\\n    { const int s_ = (i) >> 5; const int b_ = ss[s_] + ((i) & 31); const int w_ = 3; \\\n"
                "        %s \\\n        { const int k = b_ + 32*j_; body } }\n"
-               "__global__ void kA(const int n, const int* p, double* o) { %s GSAMG_ROW(i, p, o[i] += k;) }")
-        _, msl, _ = tr(row % ("for (int j_ = 0; j_ < w_; j_++)", IDX))
+               "__global__ void kA(const int n, const int* p, const int* col, double* o) { %s GSAMG_ROW(i, p, o[i] += k;) blockAdd(1.0, o); }")
+        host, msl, _ = tr(row % ("for (int j_ = 0; j_ < w_; j_++)", IDX))
+        self.assertIn("nullptr, true, offsetof(kA_Args, col)};", host)      # where the launch finds the format
         # once for 16-bit and once for 32-bit columns
         self.assertEqual(re.findall(r"j_ \+ (\d+) <= w_", msl), ["8", "4", "2", "1"]*2)
         self.assertEqual([int(o) for o in re.findall(r"32\*\(j_ \+ (\d+)\)", msl)],
                          [*range(8), *range(4), 0, 1, 0]*2)
+        # the thread at place gsm_p does row i, whose values keep their place in the sums
+        self.assertIn("gsm_p = blockIdx.x*blockDim.x + threadIdx.x, i = gsmRow(gsm_p, col); const uint gsm_at = i & 255;", flat(msl))
+        self.assertIn("const int s_ = gsm_p >> 5; const int b_ = ss[s_] + (gsm_p & 31);", flat(msl))
+        self.assertIn("gsm_simd, 1.0, o, gsm_at);", flat(msl))
         with self.assertRaises(c.Unsupported):
             tr(row % ("for (int j_ = 1; j_ < w_; j_++)", IDX))
 

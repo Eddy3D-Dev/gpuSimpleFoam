@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <numeric>
 #include <map>
 #include <memory>
 #include <string>
@@ -132,12 +133,13 @@ kernel void gsmReduceFinish
         if (j_ + 2 <= w_) { { const int k = b_ + 32*j_; body } { const int k = b_ + 32*(j_ + 1); body } j_ += 2; } \
         if (j_ < w_) { const int k = b_ + 32*j_; body } \
     }
-#define GSM_SELL_ROW(i, ss, sc, body) \
+// row i of n, by the thread at place p (gsmRow)
+#define GSM_SELL_ROW(p, i, n, ss, sc, body) \
     { \
-        const int s_ = (i) >> 5; \
-        const int b_ = ss[s_] + ((i) & 31); \
+        const int s_ = (p) >> 5; \
+        const int b_ = ss[s_] + ((p) & 31); \
         const int w_ = (ss[s_ + 1] - ss[s_]) >> 5; \
-        if (gsmIsShort(sc)) { const gsmCols16 col(sc, i); GSM_SELL_LOOP(body) } \
+        if (gsmFormat & 1) { const gsmCols16 col(sc, i, n); GSM_SELL_LOOP(body) } \
         else { device const int* col = sc; GSM_SELL_LOOP(body) } \
     }
 
@@ -158,17 +160,17 @@ kernel void kDdCgRes(constant DdCgRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
     threadgroup float2 tg[512];
     uint rslot = 0;
-    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int p = int(blockIdx.x * blockDim.x + threadIdx.x), i = gsmRow(p, A.sc);
     gsdd a(0.0f);
     if (i < A.n)
     {
         gsdd s(A.b[i], 0.0f);
-        GSM_SELL_ROW(i, A.ss, A.sc, s -= gsdd(A.v[k]) * A.x[col[k]];)
+        GSM_SELL_ROW(p, i, A.n, A.ss, A.sc, s -= gsdd(A.v[k]) * A.x[col[k]];)
         A.r[i] = s;
         A.f[i] = float(s);
         a = fabs(s);
     }
-    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 3);
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 3, i & 255);
 }
 
 struct DdCgAp
@@ -181,16 +183,16 @@ kernel void kDdCgAp(constant DdCgAp& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
 {
     threadgroup float2 tg[512];
     uint rslot = 0;
-    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int p = int(blockIdx.x * blockDim.x + threadIdx.x), i = gsmRow(p, A.sc);
     gsdd a(0.0f);
     if (i < A.n)
     {
         gsdd s(0.0f);
-        GSM_SELL_ROW(i, A.ss, A.sc, s += gsdd(A.v[k]) * A.p[col[k]];)
+        GSM_SELL_ROW(p, i, A.n, A.ss, A.sc, s += gsdd(A.v[k]) * A.p[col[k]];)
         A.Ap[i] = s;
         a = A.p[i] * s;
     }
-    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 1);
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 1, i & 255);
 }
 
 struct DdCgUpdate
@@ -293,15 +295,15 @@ kernel void kDdWriteRes(constant DdWriteRes& A [[buffer(0)]], GSM_KRYLOV_PARAMS)
     }
     threadgroup float2 tg[512];
     uint rslot = 0;
-    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int p = int(blockIdx.x * blockDim.x + threadIdx.x), i = gsmRow(p, A.sc);
     gsdd a(0.0f);
     if (i < A.n)
     {
         gsdd s(A.b[i], 0.0f);
-        GSM_SELL_ROW(i, A.ss, A.sc, s -= gsmTwoProd(A.v[k], A.xout[col[k]]);)
+        GSM_SELL_ROW(p, i, A.n, A.ss, A.sc, s -= gsmTwoProd(A.v[k], A.xout[col[k]]);)
         a = fabs(s);
     }
-    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 6);
+    gsm_blockAddDD(tg, gsm_red, rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, a, A.scalars + 6, i & 255);
 }
 
 // 4x4 block-CSR GCR kernels in 48-bit gsdd
@@ -482,15 +484,15 @@ gsmKernel redFinish = {&fillCopyLib, "gsmReduceFinish", sizeof(RedFinishArgs), n
 gsmKernel gatherAdd = {&fillCopyLib, "gsmGatherAdd", sizeof(GatherAddArgs), nullptr, false};
 
 gsmKernel kFromF = {&fillCopyLib, "kDdFromF", sizeof(DdFromFArgs), nullptr, false};
-gsmKernel kCgResDD = {&fillCopyLib, "kDdCgRes", sizeof(DdCgResArgs), nullptr, true};
-gsmKernel kCgApDD = {&fillCopyLib, "kDdCgAp", sizeof(DdCgApArgs), nullptr, true};
+gsmKernel kCgResDD = {&fillCopyLib, "kDdCgRes", sizeof(DdCgResArgs), nullptr, true, offsetof(DdCgResArgs, sc)};
+gsmKernel kCgApDD = {&fillCopyLib, "kDdCgAp", sizeof(DdCgApArgs), nullptr, true, offsetof(DdCgApArgs, sc)};
 gsmKernel kCgUpdateDD = {&fillCopyLib, "kDdCgUpdate", sizeof(DdCgUpdateArgs), nullptr, true};
 gsmKernel kCgZDD = {&fillCopyLib, "kDdCgZ", sizeof(DdCgZArgs), nullptr, true};
 gsmKernel kCgPDD = {&fillCopyLib, "kDdCgP", sizeof(DdCgPArgs), nullptr, false};
 gsmKernel kCgRollDD = {&fillCopyLib, "kDdCgRoll", sizeof(DdCgRollArgs), nullptr, false};
 gsmKernel kCgCheckDD = {&fillCopyLib, "kDdCgCheck", sizeof(DdCgCheckArgs), nullptr, false};
-gsmKernel kWriteResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, false};
-gsmKernel kCheckResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, true};
+gsmKernel kWriteResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, false, offsetof(DdWriteResArgs, sc)};
+gsmKernel kCheckResDD = {&fillCopyLib, "kDdWriteRes", sizeof(DdWriteResArgs), nullptr, true, offsetof(DdWriteResArgs, sc)};
 
 gsmKernel kBInitDD = {&fillCopyLib, "kDdBInit", sizeof(DdBInitArgs), nullptr, true};
 gsmKernel kBSpmvDD = {&fillCopyLib, "kDdBSpmv", sizeof(DdBSpmvArgs), nullptr, false};
@@ -722,13 +724,21 @@ id<MTLLibrary> library(gsmLibrary& lib)
     return (__bridge id<MTLLibrary>)lib.impl;
 }
 
-id<MTLComputePipelineState> pipeline(gsmKernel& k)
+id<MTLComputePipelineState> pipeline(gsmKernel& k, const int format)
 {
-    if (!k.impl)
+    void*& impl = format ? k.ofFormat[format - 1] : k.impl;
+    if (!impl)
     {
-        id<MTLFunction> f = [library(*k.lib) newFunctionWithName:@(k.name)];
-        if (!f) throw std::string("gsMetal: no kernel ") + k.name + " in " + k.lib->name;
         NSError* e = nil;
+        id<MTLFunction> f;
+        if (k.cols < 0) f = [library(*k.lib) newFunctionWithName:@(k.name)];
+        else
+        {
+            MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
+            [c setConstantValue:&format type:MTLDataTypeInt atIndex:0];     // gsmFormat
+            f = [library(*k.lib) newFunctionWithName:@(k.name) constantValues:c error:&e];
+        }
+        if (!f) throw std::string("gsMetal: no kernel ") + k.name + " in " + k.lib->name;
         MTLComputePipelineReflection* refl = nil;
         id<MTLComputePipelineState> p =
             [rt().dev newComputePipelineStateWithFunction:f
@@ -758,9 +768,9 @@ id<MTLComputePipelineState> pipeline(gsmKernel& k)
                 }
             }
         }
-        k.impl = (__bridge_retained void*)p;
+        impl = (__bridge_retained void*)p;
     }
-    return (__bridge id<MTLComputePipelineState>)k.impl;
+    return (__bridge id<MTLComputePipelineState>)impl;
 }
 
 const InOrder& inOrderOf(const int* map, const int n, const bool restriction)
@@ -838,7 +848,21 @@ void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args
     @autoreleasepool
     {
         gsmOp op;
-        op.pso = pipeline(k);
+        op.args.assign
+        (
+            static_cast<const char*>(args), static_cast<const char*>(args) + k.argBytes
+        );
+        uint64_t format = 0;
+        if (k.cols >= 0)
+        {
+            // the address of the columns says how they are stored: bits 0 and 1
+            uint64_t a;
+            std::memcpy(&a, &op.args[k.cols], sizeof a);
+            format = a & 3;
+            a -= format;
+            std::memcpy(&op.args[k.cols], &a, sizeof a);
+        }
+        op.pso = pipeline(k, int(format));
         op.grid = grid;
         op.block = block;
         op.name = k.name;
@@ -855,10 +879,6 @@ void gsmLaunch(gsmKernel& k, const long grid, const long block, const void* args
         {
             throw std::string("gsMetal: arguments or block too large for ") + k.name;
         }
-        op.args.assign
-        (
-            static_cast<const char*>(args), static_cast<const char*>(args) + k.argBytes
-        );
         if (rt().capture) rt().capture->ops.push_back(op);
         else rt().dispatch(op);
         // a single block adds its sums to the targets itself
@@ -1004,32 +1024,70 @@ cudaError_t gsmMalloc(void** p, size_t bytes)
 }
 
 
-int* gsmShortCols(int* sc, const int* ss, const int n)
+int* gsmShortCols(int* sc, int* ss, int* sm, const int* rowPtr, const int n)
 {
     rt().sync();
-    int* c = gsmHostPtr(sc);
-    const int *s = gsmHostPtr(ss), nS = (n + 31)/32;
+    int *c = gsmHostPtr(sc), *s = gsmHostPtr(ss), *m = gsmHostPtr(sm);
+    const int *r = gsmHostPtr(rowPtr), nS = (n + 31)/32;
     const char* e = std::getenv("GS_NO_SHORT_COLS");
     if (e && std::atoi(e) != 0) return sc;
-    // entry k of slice q belongs to row 32 q + k % 32; the rows past n have none
-    auto offset = [&](const int q, const int k) { return 32*q + (k & 31) < n ? c[k] - (32*q + (k & 31)) : 0; };
-    for (int q = 0; q < nS; q++)
-        for (int k = s[q]; k < s[q + 1]; k++)
-            if (std::abs(offset(q, k)) > 32767) return sc;
-    // in place: a short is written at or before the int it is read from
-    for (int q = 0; q < nS; q++)
-        for (int k = s[q]; k < s[q + 1]; k++)
+    for (int i = 0; i < n; i++)
+        for (int q = r[i]; q < r[i + 1]; q++)
+            if (std::abs(c[m[q]] - i) > 32767) return sc;
+    // Sorting pays where most rows are of one length and stay together, as those of a mesh
+    // of hexahedra do. Among rows of many lengths, as on the coarse levels, it takes rows
+    // apart whose columns lie side by side, which costs more than the padding.
+    std::vector<int> ofLength;
+    for (int i = 0; i < n; i++)
+    {
+        const size_t w = r[i + 1] - r[i];
+        if (w >= ofLength.size()) ofLength.resize(w + 1);
+        ofLength[w]++;
+    }
+    // In place: sorted slices are no longer than the old ones, and from 256 rows on a byte
+    // per row takes no more than the shorts save
+    const bool sorted = n >= 256 && 2L*(*std::max_element(ofLength.begin(), ofLength.end())) >= n && r[n] < 0.95*s[nS];
+    const std::vector<int> old(c, c + s[nS]);
+    unsigned char* const at = reinterpret_cast<unsigned char*>(c);
+    short* const out = reinterpret_cast<short*>(at + (sorted ? (n + 255) & ~255 : 0));
+    const auto length = [&](const int i) { return r[i + 1] - r[i]; };
+    std::vector<int> row(256);
+    for (int base = 0; base < n; base += 256)
+    {
+        const int count = std::min(256, n - base);
+        std::iota(row.begin(), row.begin() + count, base);
+        if (sorted)
         {
-            const short v = short(offset(q, k));
-            std::memcpy(reinterpret_cast<char*>(c) + 2*size_t(k), &v, 2);
+            std::stable_sort(row.begin(), row.begin() + count, [&](const int a, const int b) { return length(a) > length(b); });
+            for (int p = 0; p < 256; p++) at[base + p] = static_cast<unsigned char>(p < count ? row[p] - base : p);
         }
-    return reinterpret_cast<int*>(reinterpret_cast<uint64_t>(sc) | 1);
+        for (int p = 0; p < count; p += 32)
+        {
+            const int q = (base + p)/32, lanes = std::min(32, count - p);
+            int w = 0;
+            for (int l = 0; l < lanes; l++) w = std::max(w, length(row[p + l]));
+            short* const cols = out + s[q];
+            std::fill(cols, cols + 32*w, short(0));                      // padding: the row itself
+            s[q + 1] = s[q] + 32*w;
+            for (int l = 0; l < lanes; l++)
+            {
+                const int i = row[p + l];
+                for (int j = 0; j < length(i); j++)
+                {
+                    int& k = m[r[i] + j];
+                    cols[32*j + l] = short(old[k] - i);
+                    k = s[q] + 32*j + l;
+                }
+            }
+        }
+    }
+    return reinterpret_cast<int*>(reinterpret_cast<uint64_t>(sc) | (sorted ? 3 : 1));
 }
 
 
 cudaError_t cudaFree(void* p)
 {
-    p = reinterpret_cast<void*>(reinterpret_cast<uint64_t>(p) & ~uint64_t(1));     // gsmShortCols
+    p = reinterpret_cast<void*>(reinterpret_cast<uint64_t>(p) & ~uint64_t(3));     // gsmShortCols
     if (!p) return cudaSuccess;
     Runtime& r = rt();
     Arena* a = r.find(p);

@@ -70,14 +70,24 @@ inline uint atomicCAS(device uint* p, uint expected, const uint v)
     return expected;
 }
 
-// The columns of a SELL row: ints, or, if the address has bit 0 set
-// (gsmShortCols), shorts that hold column - row
-inline bool gsmIsShort(device const int* c) { return reinterpret_cast<ulong>(c) & 1ul; }
+// How the columns of a SELL matrix are stored (gsmShortCols). Bit 0: as shorts that hold
+// column - row, not as ints. Bit 1: the rows of each 256 lie sorted by their length, so
+// that a slice of 32 has little padding: the thread at place p of the launch does row
+// gsmRow(p) of the same 256. A byte per row for that comes before the shorts: found
+// without the slice, it is read at the same time (one read after the other costs every
+// launch 0.6 us). A constant of the pipeline (gsmLaunch), because asking in the kernel
+// costs the many small launches more than the sorting saves.
+constant int gsmFormat [[function_constant(0)]];
+inline int gsmRow(const int p, device const int* sc)
+{
+    return (gsmFormat & 2) ? (p & ~255) + reinterpret_cast<device const uchar*>(sc)[p] : p;
+}
 struct gsmCols16
 {
     device const short* c;
     int row;
-    gsmCols16(device const int* p, const int i) : c(reinterpret_cast<device const short*>(reinterpret_cast<ulong>(p) & ~1ul)), row(i) {}
+    gsmCols16(device const int* sc, const int i, const int n)
+      : c(reinterpret_cast<device const short*>(sc) + ((gsmFormat & 2) ? (n + 255)/256*128 : 0)), row(i) {}
     int operator[](const int k) const thread { return row + c[k]; }
 };
 
@@ -238,11 +248,13 @@ template<class W> inline gsdd gsmSumOf(threadgroup const W* t, const uint lane)
 //  long. tg has room for N values of each thread.
 //  Measured on kJacobiRes3 (9 sums): addresses instead of indices make it 5 to 30%
 //  slower, and one loop instead of the two below 4%.
+//  at: whose place in the sum the values take, if not the thread's own (gsmRow): the
+//  order of the additions, and so the sum, does not depend on which thread does a row.
 template<int N, class V, class T> inline void gsm_blockSums
 (
     threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
     const uint bid, const uint grid, const uint lane, const uint simd,
-    thread const V* v, device T* acc, thread const int* idx
+    thread const V* v, device T* acc, thread const int* idx, const uint at = ~0u
 )
 {
     typedef decltype(gsmPack(v[0])) W;
@@ -251,7 +263,7 @@ template<int N, class V, class T> inline void gsm_blockSums
     rslot += N;
     // the reads of an earlier reduction
     if (slot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int j = 0; j < N; j++) t[256*j + 32*simd + lane] = gsmPack(v[j]);
+    for (int j = 0; j < N; j++) t[256*j + (at == ~0u ? 32*simd + lane : at)] = gsmPack(v[j]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // the only block's sum is the total; without room in red every block adds its own
     if (grid == 1 || grid > GSM_RED_BLOCKS || slot + N > GSM_RED_SLOTS)
@@ -279,22 +291,22 @@ inline void gsm_blockAddDD
 (
     threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
     const uint bid, const uint grid, const uint lane, const uint simd,
-    const gsdd v, device gsdd* target
+    const gsdd v, device gsdd* target, const uint at = ~0u
 )
 {
     const int i = 0;
-    gsm_blockSums<1>(tg, red, rslot, bid, grid, lane, simd, &v, target, &i);
+    gsm_blockSums<1>(tg, red, rslot, bid, grid, lane, simd, &v, target, &i, at);
 }
 
 inline void gsm_blockAddDet
 (
     threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
     const uint bid, const uint grid, const uint lane, const uint simd,
-    const gsReal v, device gsReal* target
+    const gsReal v, device gsReal* target, const uint at = ~0u
 )
 {
     const int i = 0;
-    gsm_blockSums<1>(tg, red, rslot, bid, grid, lane, simd, &v, target, &i);
+    gsm_blockSums<1>(tg, red, rslot, bid, grid, lane, simd, &v, target, &i, at);
 }
 
 inline void gsm_blockAdd2
@@ -322,10 +334,10 @@ template<int N> inline void gsm_blockAddNDet
 (
     threadgroup float2* tg, device GsmRedBuf& red, thread uint& rslot,
     const uint bid, const uint grid, const uint lane, const uint simd,
-    thread const gsReal* v, device gsReal* acc, thread const int* idx
+    thread const gsReal* v, device gsReal* acc, thread const int* idx, const uint at = ~0u
 )
 {
-    gsm_blockSums<N>(tg, red, rslot, bid, grid, lane, simd, v, acc, idx);
+    gsm_blockSums<N>(tg, red, rslot, bid, grid, lane, simd, v, acc, idx, at);
 }
 
 template<int N> inline void gsm_warpAddNDet

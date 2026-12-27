@@ -547,6 +547,7 @@ class Translator:
         threadgroup memory: (new tokens, declarations for the kernel's top)"""
         out, decls, i = [], [], 0
         ends = {}               # index of a closing parenthesis -> text before it
+        rows = any(t.text == "GSAMG_ROW" for t in toks)
         while i < len(toks):
             t = toks[i]
             if i in ends:
@@ -569,6 +570,8 @@ class Translator:
                     out.append(Tok("id", "gsm_" + t.text + "Det", t.line))
                     out += toks[i + 1:a + 1]
                     out.append(Tok("raw", "gsm_tg, gsm_red, gsm_rslot, blockIdx.x, gridDim.x, gsm_lane, gsm_simd, ", t.line))
+                    if rows:            # the row's place in the sum, not the thread's
+                        ends[match(toks, a, item.file)] = ", gsm_at"
                 else:
                     extra = "".join(f", {n}" for n in h.ctx)
                     for ty, nm, size in h.shared:
@@ -750,6 +753,15 @@ class Translator:
                 out.append(f"    {self.device(decl, item).strip()} = gsmA.{pn};\n")
             out.append(f'#line {body[0].line} "{item.file}"\n')
             kbody = self.device(body, item)[1:]
+            if "GSAMG_ROW" in used:
+                # the rows are sorted by length in every block (gsmRow in the prelude)
+                m = re.search(r"GSAMG_ROW\(\s*(\w+)\s*,", kbody)
+                kbody, nrow = re.subn(
+                    rf"const int {m[1]} = (blockIdx\.x\s*\*\s*blockDim\.x\s*\+\s*threadIdx\.x);",
+                    lambda q: f"const int gsm_p = {q[1]}, {m[1]} = gsmRow(gsm_p, col); "
+                              f"const uint gsm_at = {m[1]} & 255;", kbody)
+                if nrow != 1:
+                    self.err(item.file, item.line, "the row of a GSAMG_ROW kernel is not its thread's index")
             if name == "kUFaces":
                 pat = re.compile(
                     r"gsReal\s+sd\[3\];\s*"
@@ -809,7 +821,11 @@ class Translator:
                 row = "{ int j_ = 0; " + written_out(
                     "j_", "w_", lambda o, _: f"{{ const int k = b_ + 32*(j_ + {o}); body }}", UNROLL_ROW) + " }"
                 # every kernel calls its columns col: 16 or 32 bits (gsmShortCols)
-                text = text.replace(ROW_LOOP, "if (gsmIsShort(col)) { const gsmCols16 cols_(col, i); "
+                for a, b in (("(i) >> 5", "gsm_p >> 5"), ("((i) & 31)", "(gsm_p & 31)")):
+                    if text.count(a) != 1:
+                        self.err(item.file, item.line, "the place of a row in GSAMG_ROW changed upstream")
+                    text = text.replace(a, b)
+                text = text.replace(ROW_LOOP, "if (gsmFormat & 1) { const gsmCols16 cols_(col, i, n); "
                                               f"{{ const gsmCols16 col = cols_; {row} }} }} else {row}")
             m = re.match(r"\s*#\s*define\s+\w+(\([^)]*\))?", text)
             body = lex(text[m.end():], item.file, item.line, pp=False)
@@ -957,7 +973,8 @@ class Translator:
 
     def host_kernel(self, item, lib):
         ptoks, body = self.kernel_parts(item)
-        reduces = "true" if ({t.text for t in body if t.kind == "id"} & PRELUDE_TG) else "false"
+        ids_used = {t.text for t in body if t.kind == "id"}
+        reduces = "true" if ids_used & PRELUDE_TG else "false"
         out = []
         for name, _ in self.names(item):
             m, ids = [], []
@@ -967,13 +984,15 @@ class Translator:
                 if default:
                     s += " = " + self.host_tokens(default, item.file, item.name).strip()
                 m.append(s)
+            # where the runtime finds the format of the matrix (gsmFormat)
+            cols = f", offsetof({name}_Args, col)" if "GSAMG_ROW" in ids_used else ""
             # make() converts the arguments as the call of a function does
             out.append(
                 f"struct {name}_Args {{ {' '.join(x + ';' for x in m)} "
                 f"static {name}_Args make({', '.join(m)}) {{ {name}_Args gsmR = {{}}; "
                 f"{' '.join(f'gsmR.{x} = {x};' for x in ids)} return gsmR; }} "
                 f"static gsmKernel& kernel() "
-                f'{{ static gsmKernel k = {{&::{lib}, "{name}", sizeof({name}_Args), nullptr, {reduces}}}; return k; }} }};')
+                f'{{ static gsmKernel k = {{&::{lib}, "{name}", sizeof({name}_Args), nullptr, {reduces}{cols}}}; return k; }} }};')
         return " ".join(out) + newlines(item.toks)
 
     # -------- driver
@@ -1107,7 +1126,7 @@ class Translator:
         if (n1, n2, n3) != (1, 1, 1):
             self.err(file, 1, f"gsAmg mixed-precision hook pattern changed ({n1},{n2},{n3})")
         # 16-bit columns once a level's structure is complete
-        body, n = re.subn(r"GS_LAUNCH\(kSellFill,[^;]*L\.ss, L\.sc, L\.sm\);", r"\g<0> L.sc = gsmShortCols(L.sc, L.ss, L.n);", body)
+        body, n = re.subn(r"GS_LAUNCH\(kSellFill,[^;]*L\.ss, L\.sc, L\.sm\);", r"\g<0> L.sc = gsmShortCols(L.sc, L.ss, L.sm, L.rowPtr, L.n);", body)
         if n != 1:
             self.err(file, 1, "gsAmg column hook pattern changed")
         return body

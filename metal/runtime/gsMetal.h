@@ -35,6 +35,8 @@ struct gsmKernel
     size_t argBytes;
     void* impl;
     bool reduces;
+    int cols = -1;              // where the arguments hold a SELL matrix's columns (gsmShortCols)
+    void* ofFormat[3] = {};     // then impl for each further format of them
 };
 
 //- Queue grid threadgroups of block threads; throws std::string on failure
@@ -180,10 +182,14 @@ cudaError_t gsmReadAtMark(void* host, const void* device, size_t bytes);
 //  failed) and may be called while another thread goes on driving the GPU.
 std::function<bool()> gsmMarkToWaitFor();
 
-//- The columns sc of a SELL-32 matrix (ss: the starts of its slices) as 16-bit
-//  offsets from the row, if they all fit: 6 instead of 8 bytes to read per entry.
-//  Returns sc, with bit 0 set if it now holds shorts; cudaFree takes either.
-int* gsmShortCols(int* sc, const int* ss, int n);
+//- The columns sc of a SELL-32 matrix (ss: the starts of its slices, sm: the place of
+//  each CSR entry) as 16-bit offsets from the row, if they all fit: 6 instead of 8
+//  bytes to read per entry. If most rows are of one length and padding is left to
+//  save, the rows of each 256 are also sorted by their length, longest first: a slice
+//  is as wide as its longest row. ss and sm follow; gsmRow in the prelude finds a
+//  thread's row. Returns sc, with bit 0 set if it now holds shorts and bit 1 if the rows
+//  are sorted; cudaFree takes any.
+int* gsmShortCols(int* sc, int* ss, int* sm, const int* rowPtr, int n);
 
 // Graphs: a recorded list of launches, fills and device copies
 cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode);
