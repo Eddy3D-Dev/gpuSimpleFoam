@@ -1139,6 +1139,18 @@ void gsmMark()
 }
 
 
+std::function<bool()> gsmMarkToWaitFor()
+{
+    gsmMark();
+    const id<MTLCommandBuffer> c = rt().mark;
+    return [c]
+    {
+        [c waitUntilCompleted];
+        return c.error == nil;
+    };
+}
+
+
 cudaError_t gsmReadAtMark(void* host, const void* device, const size_t bytes)
 {
     Runtime& r = rt();

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <mach/mach.h>
 #include <sstream>
 #include <string>
@@ -336,6 +337,15 @@ int main(int argc, char** argv) try
         char line[96];
         std::snprintf(line, sizeof line, "a read at a mark: %.1f ms, the work launched after it: %.1f ms", early, all);
         check(got == 7 && last == 100 && early < 0.5*all, line);
+
+        // the same from another thread, while this one goes on launching
+        GS_LAUNCH(kMulAdd, 1, 256, 0, 256, v, 1, 7);
+        const int* const onHost = gsmHostPtr(v);
+        auto other = std::async(std::launch::async, [onHost, there = gsmMarkToWaitFor()] { return there() ? onHost[255] : -1; });
+        for (int r = 0; r < 100; r++) GS_LAUNCH(kMulAdd, (n + 255)/256, 256, 0, n, w, 1, 1);
+        const bool first = other.wait_for(std::chrono::duration<double, std::milli>(0.5*all)) == std::future_status::ready;
+        CK(cudaMemcpy(&last, w + n - 1, 4, cudaMemcpyDeviceToHost));
+        check(other.get() == 14 && first && last == 200, "another thread waits for a mark while this one launches");
         CK(cudaFree(v));
         CK(cudaFree(w));
     }

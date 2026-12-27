@@ -176,6 +176,10 @@ bool gsmPhaseTiming();
 void gsmMark();
 cudaError_t gsmReadAtMark(void* host, const void* device, size_t bytes);
 
+//- Marks a place too. The function returned waits until the GPU is there (false: it
+//  failed) and may be called while another thread goes on driving the GPU.
+std::function<bool()> gsmMarkToWaitFor();
+
 //- The columns sc of a SELL-32 matrix (ss: the starts of its slices) as 16-bit
 //  offsets from the row, if they all fit: 6 instead of 8 bytes to read per entry.
 //  Returns sc, with bit 0 set if it now holds shorts; cudaFree takes either.
