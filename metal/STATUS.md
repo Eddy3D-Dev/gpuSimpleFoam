@@ -609,13 +609,14 @@ The end-to-end column was not re-measured.
 
 ## Runtime speed work
 
-Eighteen steps in `metal/`, none of which changes results: the 48-bit path stays on and the fields stay
+Twenty steps in `metal/`, none of which changes results: the 48-bit path stays on and the fields stay
 where they are. Upstream's files are untouched, but the build patches a copy of them
 (`tools/kernels.patch`): since step 8 some kernels, since step 12 also the pressure loop in `gpuSimple.cu`,
-in what the host waits for and not in what is computed. Checks on `08c2bcc`:
+in what the host waits for and not in what is computed. Since step 20 the front end has a source file of ours
+besides upstream's. Checks on `d76f166`:
 `python3 tools/test_cu2metal.py` -> 36 tests OK, `build/runtimeTest prelude/gsPrelude.metal` -> all pass,
 `build/amgCheck 64 1.12` -> PASS (with `GS_REPRODUCIBLE=1` too), 18 of 19 MSL libraries compile (`gsGas` fails
-as before), and steps 6 to 18 each give the same bits as the build before them (step 5 says how that is
+as before), and steps 6 to 20 each give the same bits as the build before them (step 5 says how that is
 checked; since step 12 over 500 iterations at 105,446 cells, 40 at 512k, 300 at 1.05M and 60 of the laminar
 cavity of 64^3).
 
@@ -715,8 +716,19 @@ cavity of 64^3).
     ends with, on what follows from the new `p`, which is launched again if the solve goes on.
 18. **Copies (`416389a`, `08c2bcc`).** The finest matrix's values are kept once: upstream's `double` and
     `float` copies are equal here (`28 MB` per million cells, no measurable time). The adapter widens the
-    fields for the CPU straight from shared memory and on all cores: `2.7 .. 4.0` instead of `6.3 ms` per
-    iteration when function objects read them.
+    fields for the CPU straight from shared memory.
+19. **The GPU goes on while the CPU works with the fields (`gsAdapter.cpp`, `c97c743`, `bb5d706`).** The front end
+    reads the fields after an iteration if function objects need them, and the GPU waited until these were done.
+    The next iteration depends on nothing but the solver's own state. So at the first read the GPU copies all that
+    can be read (`42 MB` per million cells, `0.3 ms`) and goes on with the next iteration, which a thread of its own
+    launches; every read is answered from the copy. The iteration begun after the last one of a run is thrown
+    away. A call that changes the solver's state while an iteration is under way is an error (the steady front end
+    makes none).
+20. **A faster `volFieldValue` (`frontend/gpuSimpleFoam/fastFieldValue.C`, `d76f166`).** OpenFOAM's copies each
+    field three times and compares one cell at a time. The front end brings its own under the same type name for
+    minimum, maximum and average over all cells of scalar and vector fields: no copies, eight cells at a time, and
+    only the block of 1024 cells with the best value is read again for its cell. `87 -> 20 ms` per iteration for the
+    four of the Eddy3D case at 1.05M cells. Anything else, such as other operations or a zone, goes to OpenFOAM's.
 
 GPU time per iteration at 1.05M cells (`GS_METAL_PROF=3`) after steps 4, 6, 7, 8 and 9: `71.5`, `63.7`,
 `61`, `57.8`, `54.5 ms`. Steps 10 and 11 save another `0.6` and `1.3 ms` (measured on a busier machine,
@@ -747,8 +759,14 @@ What the Metal compiler and this GPU taught, for whoever goes on:
   work, `0.16 .. 0.35` from the commit to the start on the GPU.
 - Beside the VM the GPU runs into the chip's power limit at 1.05M cells: idle time saved there shows only in
   part (step 14), work saved shows in full.
+- The same loop on the CPU takes 1.5 to 3 times longer while the GPU works. More cores do not help: a parallel
+  search waits for the last core to be free, and values written by all cores take a single one twice as long to
+  read. Reading less does: one pass, no temporary fields.
+- OpenFOAM's `lessOp<scalar>` returns a `scalar`, not a `bool`, which keeps a loop from using the vector unit.
 
-### Speed after all steps (2026-12-27)
+### Speed without function objects (2026-12-27)
+
+Steps 19 and 20 change nothing here: they are about function objects.
 
 `build/prof/bench.sh`, 05:43 to 06:49: the builds of step 2 (`7954f0a`) and step 18 (`08c2bcc`) in turn, 4 runs of
 each, with the cases and iteration counts of the next table. **The machine was not quiet: a VM kept 8 cores busy
@@ -815,36 +833,42 @@ in the same session.
   passes are the rest and grow through the run (one pair of runs: iterations 401-500 take `16.6 ms`
   now and `23.7 ms` with the old library).
 
-### With the case's function objects: three times slower
+### With the case's function objects
 
-Every speed above is with `-noFunctionObjects`. The Eddy3D case has four `volFieldValue` functions
-(largest `|U|`, minimum and maximum of `U p k epsilon nut`, averages of `U` and `p`) and `yPlus` in every
-iteration. They need the fields on the CPU, so upstream's front end copies them back each time, and
-OpenFOAM evaluates them on one core while the GPU waits. 1.05M cells, 40 iterations, iterations 11 to 40,
-two runs each, in turn:
+Every speed above is with `-noFunctionObjects`. The Eddy3D case has four `volFieldValue` functions (largest `|U|`,
+minimum and maximum of `U p k epsilon nut`, averages of `U` and `p`) and `yPlus` in every iteration. They need the
+fields on the CPU, where OpenFOAM evaluates them on one core. Until step 18 the GPU waited for that. Milliseconds per
+iteration from iteration 11 on, step 18's build and the last one in turn, two runs of each, beside the VM
+(`./fotime.sh 2 final1 fo9`, 2026-12-27; without them one run, step 18's build took `10.1`, `32.6` and `50.4`):
 
-| Function objects | ms per iteration |
-|---|---:|
-| none | `59.5`, `60.0` |
-| as Eddy3D writes the case | `173.2`, `177.2` |
-| the four `volFieldValue` functions every 10th iteration | `99.0`, `101.0` |
-| the same, and no `yPlus` | `72.7`, `76.8` |
+| Mesh | with, step 18 | with, now | Change | without, now |
+|---|---:|---:|---:|---:|
+| `105,446` cells, 200 iters | `21.8` (`21.8, 21.7`) | `10.2` (`10.1, 10.3`) | **-53%** | `10.4` |
+| `512,451` cells, 60 iters | `72.4` (`72.0, 72.8`) | `33.9` (`33.8, 34.0`) | **-53%** | `33.0` |
+| `1,049,754` cells, 40 iters | `128.2` (`127.7, 128.8`) | `58.9` (`57.2, 60.5`) | **-54%** | `49.5` |
 
-- Of the `115 ms` extra about `24` are the copy (`unpack()` in `gpuSimpleFoam.C`), `86` the
-  `volFieldValue` functions and `6` `yPlus` (from `sample` on a running solver).
+- **The CPU's part and the GPU's next iteration now take about as long as each other.** At 1.05M cells beside the VM,
+  in ms per iteration, from two runs with timers (`65` per iteration): `8` to widen the fields, `18` for the front
+  end's loops over them and the boundary conditions, `33` for the function objects (`volFieldValue` `20`), in all
+  `59`; the iteration that runs meanwhile takes `62`, of which the GPU works `48`. In a third run everything on the CPU
+  took 1.7 times as long, and the iteration `100`: beside the VM such runs happen (2 of 6 with timers, none of 18
+  others). A quiet machine should do better on both sides, which `quietrun2.sh` will measure.
+- **Same results.** With `GS_REPRODUCIBLE=1` the fields, the log (but for times) and the files of the function objects
+  are those of step 18's build, byte for byte: at 105,446 cells over 500 iterations, at 512k over 40, at 1.05M over
+  150, and in `ends.py`'s ten short runs: every operation of `volFieldValue` at 17 digits, a run that converges, one that writes in
+  between, one without an iteration, a laminar one, one with the coupled solver (only how it ends: that solver does
+  not repeat its digits), and runs ended by `stopAtFile`, `stopAt writeNow`, a lower `endTime` and a fatal error while
+  the next iteration is under way. Without function objects: the bits of the four reference runs.
 - **`yPlus` brings the fields back in every iteration whatever its `writeControl` or `executeControl`
   says**: `functionObjectReads()` in upstream's front end counts it as one that always reads them.
-- Running them less often does not touch the solution: every 10th iteration and none at all give the
-  same bits.
+- Running the function objects less often does not touch the solution: every 10th iteration and none at all give the
+  same bits. Before steps 19 and 20 that took a run at 1.05M cells from `175` to `100 ms`; now there is much less to gain.
 - They also cost `11 s` once, at the start: `inflowProfile`, a sample along a line, builds a search tree
   over all cells on one core (`meshSearch`).
-- That was `b1f11dc`. In `bench.sh`'s runs beside the VM (40 iterations, two of each build, in turn) the case as
-  Eddy3D writes it takes `175 ms` with step 2's build and `138 ms` with step 18's (-21%), and without function
-  objects `88` and `47 ms` (-46%).
 - `foamRun` evaluates them on 8 ranks and copies nothing. With them it was measured only beside the VM (`1.9` and
   `2.1 s` per iteration, 5 to 24% more than without). Against its `475 ms` without them and without the VM, **an
-  Eddy3D run as the case is written today is about 3.4x faster on the GPU, not 8.4x** (runs of 40 iterations;
-  longer ones were not measured with function objects).
+  Eddy3D run as the case is written today is about 8x faster on the GPU** (3.7x with step 18's build in the same
+  session; runs of 40 iterations, longer ones were not measured).
 
 ### Where the time goes now
 
@@ -939,10 +963,10 @@ means: the new runs differ from the old ones no more than the old ones differ fr
 
 In order of what it brings at 1.05M cells:
 
-1. **The function objects** (see above). In the case: `writeInterval 10;` and no `yPlus` during the run,
-   which is the owner's decision. In the code: run the next `gsIterate` in a thread of its own while the
-   function objects work on the fields already copied (a change to upstream's front end), or compute minimum,
-   maximum and average on the GPU.
+1. **The CPU's part with function objects** (see above), if it is still the longer one on a quiet machine. The front
+   end's `unpack()` calls `boundaryFieldRef()` twice for every boundary face and copies `U`, `p`, `k`, `epsilon` and
+   `nut` through arrays of its own: a patch of upstream's front end, or a hint to upstream. Minimum and maximum
+   of a field could come from one pass. In the case, no `yPlus` during the run: the owner's decision.
 2. **A check of the CG after every iteration instead of every second** (`batch = 1` in `gsAmg.cuh`; since step 14
    it costs no wait): `49.1 -> 47.4 ms`, `34.4 -> 33.9` at 512k, `10.8 -> 10.7` at 105,446 cells. It stops the
    solves earlier, so `p` and its iteration counts change within the tolerance: the owner's decision.
@@ -957,8 +981,8 @@ In order of what it brings at 1.05M cells:
    48-bit CG around it corrects the error); the case's `p relTol 0.01` and `consistent no`.
 
 To check a change (`build/prof/` is not in git; it holds the cases, the reference runs `r105_500`, `r512_1`,
-`r1m_300` and `cav_nsums`, and every library measured here in `lib/`, `b1f11dc` as `nsums` and `08c2bcc` as
-`final1`). A change to `kernels.patch` is made in `build/src` after a build, then `python3 build/prof/repatch.py`
+`r1m_300` and `cav_nsums`, and every library measured here in `lib/`, `b1f11dc` as `nsums`, `08c2bcc` as
+`final1` and `d76f166` as `fo9`). A change to `kernels.patch` is made in `build/src` after a build, then `python3 build/prof/repatch.py`
 puts it into the patch, before the next build copies upstream's files again:
 
 ```
@@ -973,6 +997,8 @@ cd build/prof
 python3 busy.py logs/x.log                        # waits and idle time of a run with GS_METAL_PROF=1
 ./final.sh p7954 new                              # ms per iteration on the three meshes, 15 min
 ./bench.sh p7954 new                              # the same, function objects and foamRun, 30 to 70 min
+python3 ends.py final1 new                        # function objects: same log, fields and files in ten runs? 30 s
+./fotime.sh 2 final1 new                          # ms per iteration (mean|median) with them, in turn, 5 min
 ```
 
 Not checked: the two `residualControl` rows and the end-to-end columns of the older tables;
@@ -980,7 +1006,11 @@ converged fields at 512k cells (at iteration 100 that case is still in its start
 initial residual `0.21` on the CPU and `0.44` on the GPU, `U` differing by `5.0e-3` of range `rms`
 between them, with the old and the new library alike); the transient solvers and the turbulent
 coupled cases, which use the same reductions (since step 6 their kernels, and those of the species and
-energy equations, are only compiled); meshes above 1.05M cells; a machine with nothing else running.
+energy equations, are only compiled); meshes above 1.05M cells; a machine with nothing else running; cases with
+several regions that use `volFieldValue`.
 
-The other scripts behind these numbers, in the same place: `cpu.sh`, `stat.py`, `cpustat.py`, `cmp.py`,
+The other scripts behind these numbers, in the same place: `dev.sh` (`run.sh` that waits while a benchmark
+measures and keeps the files of the function objects), `fo.sh` (compares these), `trace.sh` (a build with timers on
+the CPU's part), `profile.sh` (where the main thread is, by `sample`), `quietrun2.sh` (`bench.sh` and the function
+objects as soon as the VM is quiet), `benchsum.py`, `cpu.sh`, `stat.py`, `cpustat.py`, `cmp.py`,
 `fields.py`, `vscpu.py`, `matrix.py`, `kernels.py`; `lib/old` is the library before all this work.
