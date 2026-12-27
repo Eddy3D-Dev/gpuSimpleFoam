@@ -1105,5 +1105,8 @@ With `limitedLinear 1` for k and omega, 3 of 3 runs stop after 313 to 452 iterat
 `foamRun` goes on. There too omega falls to its lower limit in the cells beside the step and then jumps, up to 3e8, in
 436 of the first 600 iterations. Reading (not proven): double precision survives these jumps, single precision overflows.
 
+**Package.** `package.sh` builds and packs the solver for Homebrew. For that the program finds its library beside itself
+(`@loader_path/../lib`), and it runs on macOS 15 (it asked for the macOS of the build machine before).
+
 Not checked: kOmegaSST with `F3`, with the low-Reynolds wall functions or on a wind case; macOS 15 and 26 themselves;
 any Mac but this one.

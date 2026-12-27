@@ -23,4 +23,4 @@ EXE_LIBS = \
     -lmeshTools \
     -latmosphericModels \
     -lfieldFunctionObjects \
-    -L$(FOAM_USER_LIBBIN) -lgpuSimple -Wl,-rpath,$(FOAM_USER_LIBBIN)
+    -L$(FOAM_USER_LIBBIN) -lgpuSimple -Wl,-rpath,@loader_path/../lib
