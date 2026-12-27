@@ -6,6 +6,11 @@ overlapping (see UNROLL in tools/cu2metal.py), so the loops here choose an addre
 or a sign instead; and kResidual and kHbyA go through the faces once, not two and
 three times. The order of the additions is upstream's.
 
+In gpuSimple.cu the pressure corrector waits for the GPU less often: what does not
+depend on a value read back is launched before the read, the solver's final check
+is read with upstream's residual, and a pass that would find nothing to do is not
+started. p, its iteration counts and the printed residuals are the same.
+
 To change it, edit build/src after a build, then in metal/, for each file f here:
   diff -u -L a/$f -L b/$f ../src/gpuSimpleFoam/$f build/src/$f
 
@@ -137,3 +142,124 @@ To change it, edit build/src after a build, then in metal/, for each file f here
      }
      double icS = 0, icAbs = 0, bcS = 0;
      for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+--- a/gpuSimple.cu
++++ b/gpuSimple.cu
+@@ -221,9 +221,23 @@
+         const double* x, const int stride, const int k, const double* b
+     )
+     {
++        residualLaunch(diag, upper, lower, x, stride, k, b);
++        return residualRead();
++    }
++
++    void residualLaunch
++    (
++        const double* diag, const double* upper, const double* lower,
++        const double* x, const int stride, const int k, const double* b
++    )
++    {
+         GS_CUDA(cudaMemsetAsync(racc, 0, 4*sizeof(double)));
+         kSum<<<blocks(m.nC), TPB>>>(m.nC, x, stride, k, racc);
+         kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, racc, racc + 2);
++    }
++
++    double residualRead()
++    {
+         double h[2];
+         GS_CUDA(cudaMemcpy(h, racc + 2, 2*sizeof(double), cudaMemcpyDeviceToHost));
+         const double r = h[0], nf = h[1];
+@@ -1771,7 +1785,8 @@
+ static void gsPressureSolve
+ (
+     gsSolverImpl& s, gsReport* rep, const double r0, const double tol,
+-    const double relTol, const int maxIter, double& r, int& its, double& tSolve, double& tSetup
++    const double relTol, const int maxIter, double& r, int& its, double& tSolve, double& tSetup,
++    const bool started = false      // the hierarchy is refreshed, and amg->start() called
+ )
+ {
+     const DMesh& m = s.m;
+@@ -1807,7 +1822,7 @@
+             s.amg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, s.vals);
+             rep->pSetups++;
+         }
+-        else
++        else if (!started)
+         {
+             s.amg->refresh();
+         }
+@@ -1818,14 +1833,16 @@
+         for (int pass = 0; pass < 5 && r > target && its < maxIt; pass++)
+         {
+             const gsamg::Result res =
+-                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its);
++                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its, true, started && pass == 0);
+             its += res.iters;
+             if (!res.finite)
+             {
+                 throw std::string("the pressure solve diverged (non-finite residual)");
+             }
++            // nothing was done: p is as it was, and so is r
++            if (!res.iters && !res.converged) break;
+             r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
+-            if (!res.converged) break;
++            if (!s.amg->again(res, target*s.lastNf)) break;
+         }
+     };
+ 
+@@ -2141,14 +2158,23 @@
+             );
+             s.sync();
+ 
+-            const double r0 = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
++            // the hierarchy's new values and the solver's first residual need nothing
++            // from the host: one wait for all
++            s.residualLaunch(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
++            const bool started = ctl.pGpuAmg && s.amg;
++            if (started)
++            {
++                s.amg->refresh();
++                s.amg->start(s.pB, s.p);
++            }
++            const double r0 = s.residualRead();
+             if (corr == 0)
+             {
+                 rep->pInitial = r0;
+             }
+             double r = r0;
+             int its = 0;
+-            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup);
++            gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup, started);
+             if (corr == ctl.nNonOrthCorr)
+             {
+                 rep->pFinal = r;
+@@ -2168,10 +2194,10 @@
+         // continuity errors (OpenFOAM's, deltaT 1)
+         s.zeroAcc();
+         kContinuity<<<blocks(m.nC), TPB>>>(m, s.phi, s.phiB, s.acc);
+-        double cl, cg;
+-        s.readAcc(cl, cg);
+-        rep->contLocal = cl/m.totalV;
+-        rep->contGlobal = cg/m.totalV;
++        // only reported: read once the turbulence equations have waited anyway
++        const bool turbulence = ctl.turbulence && !s.deferTurbulence;
++        double cont[2];
++        if (!turbulence) s.readAcc(cont[0], cont[1]);
+ 
+         // ------------------------------------------------ correctors
+         if (ctl.alphaP > 0)
+@@ -2200,11 +2226,14 @@
+         s.sync();
+         const auto t3 = clock::now();
+ 
+-        if (ctl.turbulence && !s.deferTurbulence)
++        if (turbulence)
+         {
+             s.correctTurbulence(rep);
++            for (int i = 0; i < 2; i++) cont[i] = gsmHostPtr(s.acc)[i];
+             s.sync();
+         }
++        rep->contLocal = cont[0]/m.totalV;
++        rep->contGlobal = cont[1]/m.totalV;
+         rep->tTurbulence = sec(t3, clock::now());
+ 
+         // the next iteration's predictor may take these as they are: grad(p)

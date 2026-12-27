@@ -203,13 +203,26 @@ struct gsmKrylovResult
 bool gsmUseFloatKrylov();
 
 void gsmAmgFreeDD(gsmAmgDD*& st);
+//- later: leave the final check of x to gsmAmgAgainDD. started: gsmAmgStartDD was
+//  called for this b and x.
 gsmKrylovResult gsmAmgSolveDD
 (
     gsmAmgDD*& st, int n, const int* ss, const int* sc, const gsReal* vds,
     float* vcycB, float* const* vcycXPtr,
     const gsReal* b, gsReal* x, double tolL1, int maxIter, int batch,
-    void (*runVcycle)(void*), void* ctx
+    void (*runVcycle)(void*), void* ctx, bool later = false, bool started = false
 );
+//- Launches the residual that gsmAmgSolveDD starts from, so that one wait covers it
+//  and whatever was launched before
+void gsmAmgStartDD
+(
+    gsmAmgDD*& st, int n, const int* ss, const int* sc, const gsReal* vds,
+    float* vcycB, const gsReal* b, const gsReal* x
+);
+//- The final check of a solve made with later: did it converge, and would another
+//  solve of the same system, to tolL1, find anything to do? Costs no wait of its own
+//  if the caller has waited for something launched since.
+bool gsmAmgAgainDD(const gsmAmgDD* st, double tolL1);
 
 void gsmBamgFreeDD(gsmBamgDD*& st);
 gsmKrylovResult gsmBamgSolveGcrDD

@@ -1230,6 +1230,9 @@ struct gsmAmgDD
     float* vcycOut = nullptr;
     cudaGraphExec_t vcycGraph = nullptr;
     cudaGraphExec_t iterGraph = nullptr;
+    double r0 = 0, tol = 0;     // of the last solve, for its final check
+    bool met = false;           // its CG got below tol
+    bool converged(const double rFloat) const { return met && (rFloat <= tol || rFloat < 0.5*r0); }
 };
 
 void gsmAmgFreeDD(gsmAmgDD*& st)
@@ -1246,12 +1249,10 @@ void gsmAmgFreeDD(gsmAmgDD*& st)
     st = nullptr;
 }
 
-gsmKrylovResult gsmAmgSolveDD
+void gsmAmgStartDD
 (
     gsmAmgDD*& st, const int n, const int* ss, const int* sc, const gsReal* vds,
-    float* vcycB, float* const* vcycXPtr,
-    const gsReal* b, gsReal* x, const double tolL1, const int maxIter, const int batch,
-    void (*runVcycle)(void*), void* ctx
+    float* vcycB, const gsReal* b, const gsReal* x
 )
 {
     if (!st || st->n != n)
@@ -1272,6 +1273,28 @@ gsmKrylovResult gsmAmgSolveDD
     ckDd(cudaMemset(st->sc, 0, 8*sizeof(gsddHost)), "zero sc");
     const DdCgResArgs aRes = {ss, sc, vds, b, st->x, st->r, vcycB, st->sc, n, 0};
     gsmLaunch(kCgResDD, grid, 256, &aRes);
+}
+
+bool gsmAmgAgainDD(const gsmAmgDD* st, const double tolL1)
+{
+    gsddHost h = {};
+    ckDd(cudaMemcpy(&h, st->sc + 6, sizeof(gsddHost), cudaMemcpyDeviceToHost), "read rFloat");
+    const double rFloat = fromDd(h);
+    if (!std::isfinite(rFloat)) throw std::string("the pressure solve diverged (non-finite residual)");
+    // rFloat is, to the bit, what another solve would start from
+    return st->converged(rFloat) && rFloat > tolL1;
+}
+
+gsmKrylovResult gsmAmgSolveDD
+(
+    gsmAmgDD*& st, const int n, const int* ss, const int* sc, const gsReal* vds,
+    float* vcycB, float* const* vcycXPtr,
+    const gsReal* b, gsReal* x, const double tolL1, const int maxIter, const int batch,
+    void (*runVcycle)(void*), void* ctx, const bool later, const bool started
+)
+{
+    if (!started) gsmAmgStartDD(st, n, ss, sc, vds, vcycB, b, x);
+    const long grid = nbDd(n);
 
     gsddHost hSc[8] = {};
     ckDd(cudaMemcpy(hSc, st->sc, 8*sizeof(gsddHost), cudaMemcpyDeviceToHost), "read r0");
@@ -1355,6 +1378,15 @@ gsmKrylovResult gsmAmgSolveDD
     ckDd(cudaMemset(st->sc + 6, 0, sizeof(gsddHost)), "zero sc6");
     const DdWriteResArgs aC = {ss, sc, vds, b, st->x, x, st->sc, n, 1};
     gsmLaunch(kCheckResDD, grid, 256, &aC);
+    st->r0 = res.r0;
+    st->tol = tolL1;
+    st->met = rDd <= tolL1;
+    if (later)
+    {
+        res.r = rDd;
+        res.converged = st->met;
+        return res;
+    }
     ckDd(cudaMemcpy(hSc + 6, st->sc + 6, sizeof(gsddHost), cudaMemcpyDeviceToHost), "read rFloat");
     const double rFloat = fromDd(hSc[6]);
     res.r = rFloat;
@@ -1363,7 +1395,7 @@ gsmKrylovResult gsmAmgSolveDD
         res.finite = false;
         return res;
     }
-    res.converged = (rDd <= tolL1) && (rFloat <= tolL1 || rFloat < 0.5 * res.r0);
+    res.converged = st->converged(rFloat);
     return res;
 }
 
