@@ -2,5 +2,6 @@
 ../../../src/gpuSimpleFoam/conjugateEnergy.C
 ../../../src/gpuSimpleFoam/multiRegionCase.C
 ../../../src/gpuSimpleFoam/gpuSimpleFoam.C
+fastFieldValue.C
 
 EXE = $(FOAM_USER_APPBIN)/gpuSimpleFoam

@@ -1,6 +1,7 @@
 // runtimeTest: self-test of metal/runtime without OpenFOAM or the translator.
 //   runtimeTest path/to/gsPrelude.metal
 #include "gsMetal.h"
+#include "../frontend/gpuSimpleFoam/firstBest.H"
 
 #include <chrono>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <mach/mach.h>
 #include <sstream>
@@ -360,6 +362,28 @@ int main(int argc, char** argv) try
         float ms; cudaEventElapsedTime(&ms, a, b);
         std::printf("info  launch + synchronise round trip: %.0f us\n", ms*1000/200);
         CK(cudaFree(v));
+    }
+    {
+        // the function objects' search against OpenFOAM's loop: ties, both zeros, NaN, less than 8 cells, several blocks
+        const double values[] = {-2, -1, -0.0, 0.0, 1, 2, 2, NAN};
+        bool same = true;
+        for (int t = 0; t < 20000; t++)
+        {
+            double v[3000];
+            const int n = 1 + std::rand() % (t % 20 ? 40 : 3000);
+            const int kinds = 1 + std::rand() % 8;      // few: the best value may come late or be the only one
+            for (int i = 0; i < n; i++) v[i] = values[std::rand() % 50 ? std::rand() % kinds : std::rand() % 8];
+            int least = 0, greatest = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (v[i] < v[least]) least = i;
+                if (v[i] > v[greatest]) greatest = i;
+            }
+            const auto value = [&](const int i) { return v[i]; };
+            same = same && firstBest(n, value, std::less<double>()) == least
+                && firstBest(n, value, std::greater<double>()) == greatest;
+        }
+        check(same, "firstBest finds the cells that OpenFOAM's loop finds");
     }
     std::printf("%s\n", failures ? "FAILED" : "all runtime tests passed");
     return failures != 0;
