@@ -25,27 +25,34 @@ Time per iteration on an Apple M2 Max at the GPU's full clock, without function 
 You need an Apple silicon Mac with macOS 15 Sequoia or later, and [Homebrew](https://brew.sh).
 
 ```sh
+brew install macfoam/openfoam/openfoam@14 macfoam/openfoam/gpusimplefoam
+```
+
+The first of the two is [macfoam](https://github.com/macfoam/macfoam), OpenFOAM 14 for the Mac.
+
+<details><summary><b>Or build it yourself</b></summary>
+
+```sh
 brew install eigen macfoam/openfoam/openfoam@14
 git clone https://github.com/macfoam/gpuSimpleFoam
 openfoam14 gpuSimpleFoam/metal/Allwmake
 ```
 
-The last line builds the solver in about a minute and puts it into your own OpenFOAM folder, `~/OpenFOAM`.
+This takes about a minute and puts the solver into your own OpenFOAM folder, `~/OpenFOAM`. There it takes precedence over the one from Homebrew.
+</details>
 
 ## Use
 
 Run it in a case folder, in place of `foamRun`:
 
 ```sh
-GS_OF14_DIVDEVTAU=1 openfoam14 gpuSimpleFoam
+openfoam14 gpuSimpleFoam
 ```
-
-> **Do not leave out `GS_OF14_DIVDEVTAU=1` for now.** Without it, one turbulent stress term follows Eddy3D's version of OpenFOAM instead of the app's. In the smallest case above that changes the wind speed at pedestrian height by up to 0.6 m/s. The next version chooses the right form by itself.
 
 To try it, this copies, meshes and solves OpenFOAM's wind-around-buildings tutorial in about a minute:
 
 ```sh
-GS_OF14_DIVDEVTAU=1 openfoam14 bash -c 'mkdir -p $FOAM_RUN && cp -r $FOAM_TUTORIALS/incompressibleFluid/windAroundBuildings $FOAM_RUN/windOnGPU && cd $FOAM_RUN/windOnGPU && sed -i "" s/foamRun/gpuSimpleFoam/ Allrun && ./Allrun'
+openfoam14 bash -c 'mkdir -p $FOAM_RUN && cp -r $FOAM_TUTORIALS/incompressibleFluid/windAroundBuildings $FOAM_RUN/windOnGPU && cd $FOAM_RUN/windOnGPU && sed -i "" s/foamRun/gpuSimpleFoam/ Allrun && ./Allrun'
 ```
 
 The solver takes about 10 s of that. `foamRun` takes 39 s on 8 cores.
@@ -53,7 +60,7 @@ The solver takes about 10 s of that. `foamRun` takes 39 s on 8 cores.
 ## What works
 
 - **Flow:** steady and incompressible, with SIMPLE or SIMPLEC
-- **Turbulence:** laminar, `kEpsilon` and `realizableKE`
+- **Turbulence:** laminar, `kEpsilon`, `realizableKE` and `kOmegaSST`
 - **Wind:** atmospheric boundary layers, rough ground, wall functions and porous trees
 - **Function objects:** as in `foamRun`
 
@@ -61,7 +68,7 @@ Upstream's [support matrix](../README.md#support-matrix) lists every scheme and 
 
 ## What does not work
 
-- **`kOmegaSST`** stops with an error in the first iteration.
+- **`kOmegaSST` with `limitedLinear`** for `k` and `omega` can stop with an error after some hundred iterations where `foamRun` goes on. With `upwind` it follows `foamRun`.
 - **Other physics:** upstream's programs for transient, buoyant, free-surface, species and adjoint cases are not ported, and neither is heat transfer.
 - **Parallel runs:** one GPU computes the whole case, so there is no `-parallel`.
 - **AmgX** (`gpuAMG no;`), which is NVIDIA's.
