@@ -750,21 +750,30 @@ What the Metal compiler and this GPU taught, for whoever goes on:
 
 ### Speed after all steps (2026-12-27)
 
-Milliseconds per iteration of the builds of step 2 (`7954f0a`), step 11 (`b1f11dc`) and step 18 (`08c2bcc`), in
-two comparisons (4 and 2 runs of each build, taken in turn), with the cases and iteration counts of the next
-table. **A VM kept 8 cores busy all the while**: every build is slower than on a quiet machine, and only the
-two numbers in a cell compare. The last two columns apply both ratios to the quiet times of the next table, so
-they are **estimates until `build/prof/bench.sh` has run on a quiet machine.**
+`build/prof/bench.sh`, 05:43 to 06:49: the builds of step 2 (`7954f0a`) and step 18 (`08c2bcc`) in turn, 4 runs of
+each, with the cases and iteration counts of the next table. **The machine was not quiet: a VM kept 8 cores busy
+from start to end** (the script waits an hour for it, then runs all the same).
 
-| Mesh | Steps 4 to 11 | Steps 12 to 18 | Quiet machine, estimated | Speedup over 8-core `foamRun`, estimated |
+| Mesh | ms per iteration | Change (the 4 rounds) | Speedup over 8-core `foamRun`, at least | Quiet machine, estimated |
 |---|---:|---:|---:|---:|
-| `105,446` cells, 500 iters | `21.8 -> 15.7` (-28%) | `15.2 -> 9.2` (**-40%**) | `9.0 ms` | **4.2x** |
-| `512,451` cells, 100 iters | `72.0 -> 50.5` (-30%) | `44.0 -> 34.2` (**-22%**) | `32 ms` | **7.4x** |
-| `1,049,754` cells, 300 iters | `120.4 -> 92.9` (-23%) | `81.6 -> 73.0` (**-11%**) | `57 ms` | **8.4x** |
+| `105,446` cells, 500 iters | `21.3 -> 9.0` | **-58%** (`-57 .. -58%`) | **4.2x** | `8.8 ms`, `4.4x` |
+| `512,451` cells, 100 iters | `62.3 -> 33.6` | **-46%** (`-46 .. -47%`) | **7.1x** | `32 ms`, `7.5x` |
+| `1,049,754` cells, 300 iters | `112.9 -> 77.9` | **-31%** (`-29 .. -32%`) | **6.1x** | `57 ms`, `8.4x` |
 
-Beside the VM a run at 1.05M cells is fast for its first two seconds (`08c2bcc`: `49 ms` per iteration over 40
-iterations) and then slower (`75 .. 80 ms`), in every round alike: the CPU cores and the GPU share the chip's
-power and its memory bandwidth.
+- **`foamRun` from this run is no reference.** Its 8 ranks shared the cores with the VM and took `453`, `1440` and
+  `1760 ms` per iteration, 12, 6 and 4 times their time without it. Both speedups use its fastest runs of
+  2026-12-26, from the next table.
+- "At least": the GPU time measured here, beside the VM, against those runs without it. The VM slows the GPU too:
+  step 2's build took 3, 6 and 37% longer here than on 2026-12-26.
+- "Estimated": the change measured here applied to the time of step 2's build on 2026-12-26. **It stays an
+  estimate until `bench.sh` has run on a quiet machine**, and is least certain at 1.05M cells, where the VM weighs
+  most.
+- By steps, from two earlier comparisons beside the VM: steps 4 to 11 `-28%`, `-30%`, `-23%` (4 runs of each
+  build), steps 12 to 18 `-40%`, `-22%`, `-11%` (2 runs of each).
+
+Beside the VM a run at 1.05M cells is fast for its first two seconds (`08c2bcc`: `47 ms` per iteration over 40
+iterations) and then slower (`76 .. 80 ms` over 300), in every round alike: the CPU cores and the GPU share the
+chip's power and its memory bandwidth.
 
 ### Speed after steps 1 and 2 (M2 Max, 2026-12-26)
 
@@ -829,11 +838,13 @@ two runs each, in turn:
   same bits.
 - They also cost `11 s` once, at the start: `inflowProfile`, a sample along a line, builds a search tree
   over all cells on one core (`meshSearch`).
-- That was `b1f11dc`. Steps 12 to 18 bring the case as Eddy3D writes it from `157` to `142 ms` (two runs
-  each, in turn, beside the VM).
-- `foamRun` evaluates them on 8 ranks and copies nothing. It was not measured with them; without them
-  it takes `475 ms`, so **an Eddy3D run as the case is written today is about 3.3x faster on the GPU, not
-  8.4x** (estimates, as above).
+- That was `b1f11dc`. In `bench.sh`'s runs beside the VM (40 iterations, two of each build, in turn) the case as
+  Eddy3D writes it takes `175 ms` with step 2's build and `138 ms` with step 18's (-21%), and without function
+  objects `88` and `47 ms` (-46%).
+- `foamRun` evaluates them on 8 ranks and copies nothing. With them it was measured only beside the VM (`1.9` and
+  `2.1 s` per iteration, 5 to 24% more than without). Against its `475 ms` without them and without the VM, **an
+  Eddy3D run as the case is written today is about 3.4x faster on the GPU, not 8.4x** (runs of 40 iterations;
+  longer ones were not measured with function objects).
 
 ### Where the time goes now
 
@@ -961,7 +972,7 @@ cd build/prof
 ./variants.sh 2 'kJac|kK1' final1 new             # us per launch of these kernels, in turn
 python3 busy.py logs/x.log                        # waits and idle time of a run with GS_METAL_PROF=1
 ./final.sh p7954 new                              # ms per iteration on the three meshes, 15 min
-./bench.sh p7954 new                              # the same, with function objects and foamRun, 30 min
+./bench.sh p7954 new                              # the same, function objects and foamRun, 30 to 70 min
 ```
 
 Not checked: the two `residualControl` rows and the end-to-end columns of the older tables;
