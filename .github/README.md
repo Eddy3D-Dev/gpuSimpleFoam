@@ -37,13 +37,15 @@ The last line builds the solver in about a minute and puts it into your own Open
 Run it in a case folder, in place of `foamRun`:
 
 ```sh
-openfoam14 gpuSimpleFoam
+GS_OF14_DIVDEVTAU=1 openfoam14 gpuSimpleFoam
 ```
+
+> **Do not leave out `GS_OF14_DIVDEVTAU=1` for now.** Without it, one turbulent stress term follows Eddy3D's version of OpenFOAM instead of the app's. In the smallest case above that changes the wind speed at pedestrian height by up to 0.6 m/s. The next version chooses the right form by itself.
 
 To try it, this copies, meshes and solves OpenFOAM's wind-around-buildings tutorial in about a minute:
 
 ```sh
-openfoam14 bash -c 'mkdir -p $FOAM_RUN && cp -r $FOAM_TUTORIALS/incompressibleFluid/windAroundBuildings $FOAM_RUN/windOnGPU && cd $FOAM_RUN/windOnGPU && sed -i "" s/foamRun/gpuSimpleFoam/ Allrun && ./Allrun'
+GS_OF14_DIVDEVTAU=1 openfoam14 bash -c 'mkdir -p $FOAM_RUN && cp -r $FOAM_TUTORIALS/incompressibleFluid/windAroundBuildings $FOAM_RUN/windOnGPU && cd $FOAM_RUN/windOnGPU && sed -i "" s/foamRun/gpuSimpleFoam/ Allrun && ./Allrun'
 ```
 
 The solver takes about 10 s of that. `foamRun` takes 39 s on 8 cores.
