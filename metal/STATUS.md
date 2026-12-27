@@ -541,6 +541,42 @@ range `0 .. 7.713 m/s`):
 | CPU 8-core vs CPU 1-core (MPI control) | `1.82e-5` | `4.78e-5` | `1.05e-3` | `1.36e-4` |
 | CPU 1-core vs Metal GPU | `6.41e-5` | `8.76e-5` | `4.02e-4` | `5.21e-5` |
 
+### Scaling the Eddy3D Outdoor wind case to 512k and 1.05M cells (WP4.1)
+
+Refining the same urban geometry uniformly (`coreBlockSize = 4.65 m` -> `urban_study_512k`,
+`512,451` cells; `coreBlockSize = 3.55 m` -> `urban_study_1m`, `1,049,754` cells, 268 O-grid side
+patches, `Tree_0` 926 cells, `Tree_1` 840 cells, `Max non-orthogonality = 59.86 deg`). At `1.05M`
+cells, unlimited `Gauss linear` gradients diverge from iteration 28 in 8-core double-precision
+`foamRun` and Metal `gpuSimpleFoam` alike; both solvers were run with Eddy3D's standard limited
+second-order schemes (`cellLimited Gauss linear 1` on `grad(U|k|epsilon)`,
+`Gauss linear limited corrected 0.5` Laplacians, `limited corrected 0.5` `snGrad`), still with
+`nNonOrthogonalCorrectors 2` (3 pressure solves/iter) and `p relTol 0.01`.
+
+| Mesh (`-noFunctionObjects`, no `residualControl`) | `foamRun`, 8 cores (solve ms/iter) | `gpuSimpleFoam` on Metal (steady ms/iter) | **Steady speedup** | End-to-end wall (incl. CPU decompose/reconstruct) |
+|---|---:|---:|---:|---:|
+| `105,446` cells (500 iters) | `65.40 ms` (`32.70 s`) | `26.15 ms` (`13.20 s` Loop / `13.88 s` wall) | **2.50x** | `~35.7 s` vs `13.88 s` (**2.57x**) |
+| `512,451` cells (100 iters) | `324.33 ms` (`32.43 s` + `1.57 s` decomp) | `70.44 ms` (`7.57 s` Loop / `8.44 s` wall) | **4.60x** | `~35.5 s` vs `8.44 s` (**4.21x**) |
+| `1,049,754` cells (300 iters, ASCII write) | `599.93 ms` (`179.98 s` + `7.96 s` decomp + `7.11 s` recon) | `108.90 ms` (`33.46 s` Loop / `37.26 s` wall) | **5.51x** (5.38x Loop) | `195.06 s` vs `37.26 s` (**5.24x**) |
+
+- **1.05M steady GPU breakdown (iterations 11 to 300):** pressure `68.54 ms` across 3 AMG solves
+  (`gpuAMG` `59.67 ms`, mean `12.1` total CG iterations), momentum `20.91 ms`, turbulence `17.47 ms`,
+  correction `1.81 ms`.
+- **Cost of 48-bit `gsdd` outer Krylov at 1.05M cells (100-iteration A/B):** `96.24 ms/iter` steady
+  with `GS_FLOAT_KRYLOV=1` (`LoopTime = 10.76 s`) vs `101.77 ms/iter` with 48-bit `gsdd`
+  (`LoopTime = 11.03 s`) -> **+5.7% overhead**.
+- **Residuals and field agreement at `1,049,754` cells (iteration 300):**
+  - Initial residuals at iteration 300 match closely: `Ux = 3.24e-5` (CPU-8) vs `3.54e-5` (GPU),
+    `Uy = 2.87e-5` vs `2.93e-5`, `Uz = 1.57e-4` vs `1.76e-4`, `p = 2.87e-3` vs `1.88e-3`,
+    `k = 7.47e-4` vs `9.84e-4`, `epsilon = 4.08e-5` vs `3.68e-5` (at iteration 600 on GPU,
+    `Ux = 2.56e-6`, `k = 7.82e-5`, `epsilon = 2.86e-5`, while `p` plateaus near `1.17e-3` in the
+    resolved building wakes).
+  - 3-D volume fields (`1,049,754` cells, CPU-8 vs Metal GPU at iteration 300): `p` `rms/range = 4.19e-4`
+    (`max/range = 7.44e-3`), `U` `rms/range = 1.37e-3` (`max/range = 4.26e-2`), `k` `rms/range = 1.33e-3`,
+    `epsilon` `rms/range = 2.83e-4`, `nut` `rms/range = 6.18e-3`.
+  - 1.75 m pedestrian wind speed `|U|` (`19,999` points, range `0 .. 8.063 m/s`):
+    `MAE = 1.30e-2 m/s` (`1.61e-3` of span), `RMSE = 3.10e-2 m/s` (`3.85e-3` of span),
+    `max |d|U|| = 0.365 m/s` (`4.52e-2` of span).
+
 ### Integration notes found during the Eddy3D run
 
 - **Working directory vs `-case` in upstream `gpuSimpleFoam.C`:** `system/fvModels` (`porosityForce`)
