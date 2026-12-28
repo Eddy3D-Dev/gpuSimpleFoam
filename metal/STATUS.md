@@ -1075,7 +1075,7 @@ what limits it), `benchsum.py`, `cpu.sh`, `stat.py`, `cpustat.py`, `cmp.py`,
 ## Against the released app (2026-12-27)
 
 Everything above was measured against the development OpenFOAM in `/Volumes/OpenFOAM`, whose `linearViscousStress.C`
-carries Eddy3D's change. The released macfoam app (`openfoam14`, 0.14.1) has OpenFOAM 14's own form, and so has upstream.
+carries Eddy3D's change. The released macfoam app (`openfoam14`, 0.14.1) has OpenFOAM 14's own form, and so has upstream. (The app has Eddy3D's form too since 0.14.2, released the same day.)
 
 **Stress term.** The port used Eddy3D's form unless `GS_OF14_DIVDEVTAU=1` was set, also for users of the released app.
 Now `Allwmake` takes the form of the OpenFOAM it builds against, and the variable still overrides it. The 105,446-cell
