@@ -19,6 +19,10 @@ with the whole outer iteration on one NVIDIA GPU.
 The discretisation follows OpenFOAM 14 term by term, so a run gives the same answer as
 `foamRun`. When both solve each linear system tightly, the fields agree to round-off (about 1e-10).
 
+On Windows it comes ready built with [FoamWin](https://stokescfd.com/foamwin/), and
+[Stokes](https://stokescfd.com/) runs it from a graphical interface. On a city block of 1.69 million cells it settled in
+74 s against 206 s on 20 CPU cores: [the run, and what it does not prove](https://stokescfd.com/blog/city-block-gpu-race.html).
+
 ## Support matrix
 
 Anything outside this matrix stops the run at start-up, and the message names the entry (for a
