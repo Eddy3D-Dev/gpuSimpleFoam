@@ -1321,7 +1321,7 @@ int main(int argc, char *argv[])
         }
         if (converged)
         {
-            Info<< nl << "SIMPLE solution converged in " << runTime.userTimeName() << " iterations" << nl << endl;
+            Info<< nl << "SIMPLE solution converged in " << runTime.name() << " iterations" << nl << endl;
             // stops run(), and makes this a write time for the function objects
             runTime.writeAndEnd();
             mv.write(mesh);
