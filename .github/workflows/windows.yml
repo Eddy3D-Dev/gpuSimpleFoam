@@ -9,7 +9,8 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+  # not SOURCE: wmake reads that name as its file list
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 jobs:
   dll:
     runs-on: windows-2022
@@ -19,7 +20,7 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE }}
+          ref: ${{ env.HEAD_SHA }}
       - name: Build gpuSimple.dll
         shell: pwsh
         run: ./windows/build-dll.ps1 -Work "$env:RUNNER_TEMP\gs" -Out "$env:RUNNER_TEMP\gs-out"
@@ -35,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE }}
+          ref: ${{ env.HEAD_SHA }}
       - name: Install MinGW-w64 (win32 thread model) and Eigen
         run: |
           sudo apt-get update -q
@@ -60,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE }}
+          ref: ${{ env.HEAD_SHA }}
       - uses: actions/download-artifact@v4
         with:
           name: gpusimple-of14-win64
