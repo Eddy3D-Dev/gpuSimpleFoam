@@ -129,6 +129,14 @@ struct gsSolverImpl
     //  the last full setup
     int lastPassIters = 0;
     int refPassIters = 0;
+    //- AmgX: one bit per pressure solve, the last ten, set where the lagged
+    //  hierarchy failed a pass and had to be rebuilt
+    unsigned lagFailHist = 0;
+    //- gsIterate: G (grad U) and gp (grad p) hold the gradients of the
+    //  current fields, as the next predictor would compute them; cleared by
+    //  every call that changes a field or a boundary value
+    bool gradUValid = false;
+    bool gradPValid = false;
     bool uploaded;
     //- the coupled p-U state (gsCoupledInit), NULL in SIMPLE mode
     struct gscState* coupled = nullptr;
@@ -158,6 +166,13 @@ struct gsSolverImpl
     int* pStageFaces = nullptr;
     double* pStageVals = nullptr;
     int pPending = 0;
+    //- p's totalPressure faces (gsSetTotalPressure): their boundary-face
+    //  indices, p0, and the value at the start of the iteration (for its
+    //  relaxation)
+    int nPTot = 0;
+    int* pTotFaces = nullptr;
+    double* pTotP0 = nullptr;
+    double* pTotPrev = nullptr;
 
     std::vector<void*> allocs;
 
@@ -1061,6 +1076,22 @@ __global__ void kCBound
             }
             break;
         }
+        case GS_PIOV:
+        {
+            // directionMixed: 1 - sqrt(|valueFraction_jj|) componentwise
+            const double* uc = U + 3*c;
+            double n[3], vf[6];
+            for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+            piovFraction(n, phiB[b], vf);
+            const double dg[3] = {sqrt(fabs(vf[0])), sqrt(fabs(vf[3])), sqrt(fabs(vf[5]))};
+            for (int j = 0; j < 3; j++)
+            {
+                const double vic = 1.0 - dg[j];
+                uic[3*b+j] = vic;
+                ubc[3*b+j] = ub[j] - vic*uc[j];
+            }
+            break;
+        }
         case GS_SYMMETRY:
         {
             // basicSymmetry: 1 - |n| componentwise (the continuity row and
@@ -1516,6 +1547,12 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
         s->G = s->track(dalloc<double>(9*nC));
         s->Gb = s->track(dalloc<double>(9*nB));
         s->gp = s->track(dalloc<double>(3*nC));
+        // totalPressure faces (gsSetTotalPressure), allocated whether used
+        // or not: the device layout, and so the order of the reductions'
+        // atomic sums, is then the same with and without them
+        s->pTotFaces = s->track(dalloc<int>(nB));
+        s->pTotP0 = s->track(dalloc<double>(nB));
+        s->pTotPrev = s->track(dalloc<double>(nB));
 
         s->u.upper = s->track(dalloc<double>(nF));
         s->u.lower = s->track(dalloc<double>(nF));
@@ -1647,6 +1684,7 @@ int gsSetFields
     try
     {
         const DMesh& m = s->m;
+        s->gradUValid = s->gradPValid = false;
         GS_CUDA(cudaMemcpy(s->U, U, 3*size_t(m.nC)*sizeof(double), cudaMemcpyHostToDevice));
         GS_CUDA(cudaMemcpy(s->p, p, size_t(m.nC)*sizeof(double), cudaMemcpyHostToDevice));
         GS_CUDA(cudaMemcpy(s->phi, phi, size_t(m.nF)*sizeof(double), cudaMemcpyHostToDevice));
@@ -1744,11 +1782,24 @@ static void gsPressureSolve
         return std::chrono::duration<double>(b - a).count();
     };
     const auto ts = clock::now();
+    // a non-finite initial residual means the matrix or the right-hand side
+    // already holds a NaN or Inf (from U, k or epsilon); no linear solver
+    // can recover from that, so stop here with the cause rather than in
+    // the solver with a misleading one
+    if (!std::isfinite(r0))
+    {
+        throw std::string
+        (
+            "the pressure equation is non-finite before its solve"
+            " (U, k or epsilon diverged)"
+        );
+    }
     const double target = std::max(tol, relTol*r0);
     r = r0;
     its = 0;
 
-    if (ctl.pGpuAmg)
+    // gpuAMG passes from p as it stands, at most maxIt iterations more
+    auto gpuAmg = [&](const clock::time_point ta, const int maxIt)
     {
         if (!s.amg)
         {
@@ -1760,14 +1811,14 @@ static void gsPressureSolve
         {
             s.amg->refresh();
         }
-        tSetup += sec(ts, clock::now());
+        tSetup += sec(ta, clock::now());
         // gsAmg stops on the L1 norm of b - A x; OpenFOAM's residual
         // divides it by a normFactor that moves with p, so each pass
         // re-checks with OpenFOAM's own and continues if needed
-        for (int pass = 0; pass < 5 && r > target && its < maxIter; pass++)
+        for (int pass = 0; pass < 5 && r > target && its < maxIt; pass++)
         {
             const gsamg::Result res =
-                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIter - its);
+                s.amg->solve(s.pB, s.p, target*s.lastNf, maxIt - its);
             its += res.iters;
             if (!res.finite)
             {
@@ -1776,6 +1827,28 @@ static void gsPressureSolve
             r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
             if (!res.converged) break;
         }
+    };
+
+    // AmgX could not solve this system: back to the last good p and solve
+    // it with gpuAMG, which then takes p for the rest of the run
+    auto fallBack = [&](const char* why, const size_t pBytes)
+    {
+        std::fprintf
+        (
+            stderr,
+            "\nWarning: AmgX %s; p is solved with gpuAMG from here on"
+            " (gpuAMG yes; in the p solver dictionary starts with it)\n\n",
+            why
+        );
+        s.ctl.pGpuAmg = 1;
+        GS_CUDA(cudaMemcpy(s.p, s.pSave, pBytes, cudaMemcpyDeviceToDevice));
+        r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
+        gpuAmg(clock::now(), its + maxIter);
+    };
+
+    if (ctl.pGpuAmg)
+    {
+        gpuAmg(ts, maxIter);
     }
     else
     {
@@ -1852,6 +1925,7 @@ static void gsPressureSolve
     // for a pass and fall on the next, so it only decides when to
     // stop.
     const bool debug = std::getenv("GS_DEBUG") != nullptr;
+    bool lagFailed = false;
     for (int pass = 0; pass < 20 && r > target && its < maxIter; pass++)
     {
         GS_AMGX(AMGX_vector_upload(s.vx, m.nC, 1, s.p));
@@ -1889,27 +1963,54 @@ static void gsPressureSolve
             s.sinceSetup = 0;
             fresh = true;
             rep->pSetups++;
+            lagFailed = true;
         }
-        else if (std::isfinite(rNew))
+        else if (std::isfinite(rNew) && rNew <= target)
         {
-            // the iteration cap with a fresh hierarchy: keep what it
-            // reached if it is better, and stop
-            if (rNew < r)
-            {
-                r = rNew;
-            }
-            else
-            {
-                GS_CUDA(cudaMemcpy(s.p, s.pSave, pBytes, cudaMemcpyDeviceToDevice));
-            }
+            // the iteration cap with a fresh hierarchy, but OpenFOAM's
+            // criterion is met: keep it
+            r = rNew;
             break;
         }
         else
         {
-            throw std::string("the pressure solve diverged (non-finite residual)");
+            // a fresh hierarchy that cannot reduce the residual (or
+            // diverges): AmgX cannot solve this system
+            fallBack
+            (
+                std::isfinite(rNew)
+              ? "did not converge on the pressure equation with a fresh hierarchy"
+              : "diverged on the pressure equation with a fresh hierarchy",
+                pBytes
+            );
+            break;
+        }
+    }
+    // A lagged hierarchy that fails pass after pass (each costing
+    // passMaxIter iterations and a rebuild) is the start of the stalling
+    // that, unchecked, ends with a pass that fails even when fresh and the
+    // run diverging: three such solves in the last ten move p to gpuAMG
+    s.lagFailHist = ((s.lagFailHist << 1) | (lagFailed ? 1u : 0u)) & 0x3FFu;
+    if (!s.ctl.pGpuAmg)
+    {
+        int n = 0;
+        for (unsigned h = s.lagFailHist; h; h &= h - 1) n++;
+        if (n >= 3)
+        {
+            std::fprintf
+            (
+                stderr,
+                "\nWarning: AmgX's lagged hierarchy failed in %d of the last 10"
+                " pressure solves (amgxSetupInterval %d); p is solved with gpuAMG"
+                " from here on (gpuAMG yes; in the p solver dictionary starts"
+                " with it)\n\n",
+                n, ctl.pSetupInterval
+            );
+            s.ctl.pGpuAmg = 1;
         }
     }
     } // AmgX
+    rep->pGpuAmg = s.ctl.pGpuAmg;
     tSolve += sec(ts, clock::now());
 }
 
@@ -1931,12 +2032,24 @@ int gsIterate(gsSolver sp, gsReport* rep)
 
         // p at the start of the iteration, for its relaxation
         GS_CUDA(cudaMemcpyAsync(s.pPrev, s.p, size_t(m.nC)*sizeof(double), cudaMemcpyDeviceToDevice));
+        if (s.nPTot > 0)
+        {
+            kTotalSave<<<blocks(s.nPTot), TPB>>>(s.nPTot, s.pTotFaces, s.pb, s.pTotPrev);
+        }
 
         // ------------------------------------------------ momentum predictor
-        kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
-        if (ctl.gradULimit > 0)
+        // grad(U) and grad(p) as the last iteration left them (kEpsilon's
+        // production term and the momentum corrector computed them from the
+        // same U, p and boundary values, which nothing has touched since)
+        const bool gradUValid = s.gradUValid, gradPValid = s.gradPValid;
+        s.gradUValid = s.gradPValid = false;
+        if (!gradUValid)
         {
-            kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+            kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
+            if (ctl.gradULimit > 0)
+            {
+                kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+            }
         }
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
@@ -1945,7 +2058,10 @@ int gsIterate(gsSolver sp, gsReport* rep)
         (
             m, ctl, s.phi, s.phiB, s.U, s.u, 0, nullptr, 1, 1, 0, nullptr, s.spU
         );
-        kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        if (!gradPValid)
+        {
+            kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+        }
 
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
         if (std::getenv("GS_DEBUG"))
@@ -1997,6 +2113,15 @@ int gsIterate(gsSolver sp, gsReport* rep)
             kConsistentFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.u.rAU, s.rAtU, s.gp, s.p, s.phiHbyA);
             kConsistentBFaces<<<blocks(m.nB), TPB>>>(m, s.u.rAU, s.rAtU, s.p, s.pb, s.phiHbyAB);
             kConsistentHbyA<<<blocks(m.nC), TPB>>>(m.nC, s.u.rAU, s.rAtU, s.gp, s.HbyA);
+        }
+        // totalPressure takes its value when the pressure equation is built
+        // (after the consistent flux, which uses p's boundary as it stood)
+        if (s.nPTot > 0)
+        {
+            kTotalPB<<<blocks(s.nPTot), TPB>>>
+            (
+                s.nPTot, s.pTotFaces, s.pTotP0, s.phiB, s.Ub, s.pic, s.pb, s.pbc
+            );
         }
         kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 
@@ -2052,6 +2177,13 @@ int gsIterate(gsSolver sp, gsReport* rep)
         if (ctl.alphaP > 0)
         {
             kRelaxP<<<blocks(m.nC), TPB>>>(m.nC, ctl.alphaP, s.pPrev, s.p);
+            if (s.nPTot > 0)
+            {
+                kTotalRelax<<<blocks(s.nPTot), TPB>>>
+                (
+                    s.nPTot, s.pTotFaces, ctl.alphaP, s.pTotPrev, s.pb
+                );
+            }
         }
         kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
@@ -2074,6 +2206,13 @@ int gsIterate(gsSolver sp, gsReport* rep)
             s.sync();
         }
         rep->tTurbulence = sec(t3, clock::now());
+
+        // the next iteration's predictor may take these as they are: grad(p)
+        // from the corrector above, grad(U) from kEpsilon's G (the same
+        // kernels on the final U, p and boundary values). Not with deferred
+        // turbulence (the adjoint pass runs in between), not kOmegaSST's.
+        s.gradPValid = !s.deferTurbulence;
+        s.gradUValid = ctl.turbulence && !s.deferTurbulence && !ctl.sst;
 
         rep->tMomentum = sec(t0, t1);
         rep->tPressure = sec(t1, t2);
@@ -2161,6 +2300,7 @@ static int gsSetBoundary(gsSolver sp, int n, const int* faces, const double* v, 
     try
     {
         gsSolverImpl& s = *sp;
+        s.gradUValid = s.gradPValid = false;
         if (n <= 0) return 0;
         if (n > s.m.nB)
         {
@@ -2194,6 +2334,7 @@ int gsSetPBoundary(gsSolver sp, int n, const int* faces, const double* p)
     try
     {
         gsSolverImpl& s = *sp;
+        s.gradUValid = s.gradPValid = false;
         if (n <= 0) return 0;
         if (n > s.m.nB)
         {
@@ -2207,6 +2348,39 @@ int gsSetPBoundary(gsSolver sp, int n, const int* faces, const double* p)
         GS_CUDA(cudaMemcpy(s.pStageFaces, faces, size_t(n)*sizeof(int), cudaMemcpyHostToDevice));
         GS_CUDA(cudaMemcpy(s.pStageVals, p, size_t(n)*sizeof(double), cudaMemcpyHostToDevice));
         s.pPending = n;
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsSetTotalPressure(gsSolver sp, int n, const int* faces, const double* p0)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        s.gradUValid = s.gradPValid = false;
+        if (n < 0 || n > s.m.nB)
+        {
+            throw std::string("gsSetTotalPressure: more faces than boundary faces");
+        }
+        for (int i = 0; i < n; i++)
+        {
+            if (faces[i] < 0 || faces[i] >= s.m.nB)
+            {
+                throw std::string("gsSetTotalPressure: a face index out of range");
+            }
+        }
+        if (n > 0)
+        {
+            GS_CUDA(cudaMemcpy(s.pTotFaces, faces, size_t(n)*sizeof(int), cudaMemcpyHostToDevice));
+            GS_CUDA(cudaMemcpy(s.pTotP0, p0, size_t(n)*sizeof(double), cudaMemcpyHostToDevice));
+        }
+        s.nPTot = n;
         return 0;
     }
     catch (const std::string& e)
@@ -2309,6 +2483,7 @@ int gsCourant(gsSolver sp, double dt, double* maxCo, double* meanCo)
 int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
 {
     gsSolverImpl& s = *sp;
+    s.gradUValid = s.gradPValid = false;
     const DMesh& m = s.m;
     const gsControls& ctl = s.ctl;
     using clock = std::chrono::steady_clock;
@@ -2428,6 +2603,14 @@ int gsStep(gsSolver sp, double dt, double dt0, gsReport* rep)
             kPFaces<<<blocks(m.nF), TPB>>>(m, s.HbyA, s.u.rAU, s.phiHbyA, s.gP);
             kDdtCorr<<<blocks(m.nF), TPB>>>(m, rDeltaT, s.u.rAU, s.U0, s.phi0, s.phiHbyA, cC0, cC00, U00c, phi00c);
             kPBFaces<<<blocks(m.nB), TPB>>>(m, s.HbyA, s.Ub, s.u.rAU, s.pb, s.phiHbyAB, s.pic, s.pbc);
+            // totalPressure, from the previous corrector's flux and U
+            if (s.nPTot > 0)
+            {
+                kTotalPB<<<blocks(s.nPTot), TPB>>>
+                (
+                    s.nPTot, s.pTotFaces, s.pTotP0, s.phiB, s.Ub, s.pic, s.pb, s.pbc
+                );
+            }
             kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
 
             for (int nonOrth = 0; nonOrth <= ctl.nNonOrthCorr; nonOrth++)

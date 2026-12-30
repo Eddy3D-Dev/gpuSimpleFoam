@@ -342,10 +342,11 @@ __global__ void kJacobiResN
         xNew = jr.r[(i + 1) % 3];
     }
     int mode[GS_SP_CHUNK];
+    double mean[GS_SP_CHUNK];
+    jStopBlock<GS_SP_CHUNK>(js, acc, 3*nS, k0, nk, i, m.nC, mode, mean);
     bool idle = true;
     for (int j = 0; j < nk; j++)
     {
-        mode[j] = jStop(js, acc, 3*nS, k0 + j, i);
         idle = idle && mode[j] == 2;
     }
     if (idle) return;
@@ -384,7 +385,7 @@ __global__ void kJacobiResN
             const double d = diag[k*dStride + c];
             const double rs = rowSum[k*dStride + c];
             const double bk = b[k*nC + c];
-            const double xRef = acc[3*nS*i + 3*k + 2]/m.nC;
+            const double xRef = mean[j];
             const double Ax = d*x[k*nC + c] + off[j];
             const double sA = rs*xRef;
             v[3*j] = fabs(bk - Ax);

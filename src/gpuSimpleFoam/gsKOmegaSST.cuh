@@ -583,7 +583,9 @@ __global__ void kJacobiRes1
         x = jr.r[i % 3];
         xNew = jr.r[(i + 1) % 3];
     }
-    const int mode = jStop(js, acc, 3, 0, i);
+    int mode;
+    double xRef;
+    jStopBlock<1>(js, acc, 3, 0, 1, i, m.nC, &mode, &xRef);
     if (mode == 2) return;
     if (mode == 3)
     {
@@ -605,7 +607,6 @@ __global__ void kJacobiRes1
             off += offC[q]*x[m.cfNbr[q]];
         }
         const double d = diag[c];
-        const double xRef = acc[3*i + 2]/m.nC;
         const double Ax = d*x[c] + off;
         const double sA = rowSum[c]*xRef;
         v[0] = fabs(b[c] - Ax);
