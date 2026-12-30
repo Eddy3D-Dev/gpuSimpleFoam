@@ -463,6 +463,9 @@ int main(int argc, char *argv[])
 
     // ------------------------------------------------- OpenFOAM's own set-up
     solver::load(solverName);
+    // externalTemperature, a wall's heat load: the fluid module links it, but
+    // MinGW drops libraries that no symbol needs, so on Windows it is not loaded
+    libs.open("libcoupledThermophysicalTransportModels.so");
     autoPtr<solver> solverPtr(solver::New(solverName, mesh));
 
     volVectorField& U = mesh.lookupObjectRef<volVectorField>("U");
