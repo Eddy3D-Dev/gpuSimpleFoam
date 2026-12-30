@@ -447,8 +447,16 @@ __global__ void kUFaces
     // Interpolating nuEff and dev2(T(grad(U))) separately (OpenFOAM 13/14,
     // OpenFOAM-13#2) pairs one cell's large nuEff with the neighbour's large
     // velocity gradient and blows up realizableKE at facade-ground corners.
+    // ctl.stressSeparate takes that form all the same (gpuFluidFoam, kEpsilon
+    // only, to agree with foamRun).
     double Gnu[9], sd[3];
-    for (int k = 0; k < 9; k++) Gnu[k] = wf*nuO*G[9*o+k] + (1.0 - wf)*nuN*G[9*n+k];
+    for (int k = 0; k < 9; k++)
+    {
+        Gnu[k] =
+            ctl.stressSeparate
+          ? nuf*Gf[k]
+          : wf*nuO*G[9*o+k] + (1.0 - wf)*nuN*G[9*n+k];
+    }
     sDotDev2T(m.Sf + 3*f, Gnu, sd);
     for (int j = 0; j < 3; j++) e[j] += sd[j];
 
@@ -556,7 +564,7 @@ __global__ void kUCells
     const DMesh m, const gsControls ctl, const double* phi, const double* phiB,
     const double* U, UCoeffs u, const double rDeltaT = 0, const double* U0 = nullptr,
     const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr,
-    const double* sp = nullptr
+    const double* sp = nullptr, const double* porRho = nullptr, const double porMu = 0
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -607,15 +615,18 @@ __global__ void kUCells
     }
 
     // porosityForce, DarcyForchheimer, summed over the zones:
-    // Cd = nu D + |U| F; diag += V tr(Cd), source -= V (Cd - I tr(Cd)).U
+    // Cd = nu D + |U| F; diag += V tr(Cd), source -= V (Cd - I tr(Cd)).U;
+    // in the compressible equation (porRho) Cd = mu D + rho |U| F
     if (ctl.porosity && m.porCell[c])
     {
         const double* uc = U + 3*c;
         const double* D9 = m.porD + 9*c;
         const double* F9 = m.porF + 9*c;
-        const double mU = sqrt(uc[0]*uc[0] + uc[1]*uc[1] + uc[2]*uc[2]);
+        const double magU = sqrt(uc[0]*uc[0] + uc[1]*uc[1] + uc[2]*uc[2]);
+        const double mu = porRho ? porMu : ctl.nu;
+        const double mU = porRho ? porRho[c]*magU : magU;
         double Cd[9];
-        for (int k = 0; k < 9; k++) Cd[k] = ctl.nu*D9[k] + mU*F9[k];
+        for (int k = 0; k < 9; k++) Cd[k] = mu*D9[k] + mU*F9[k];
         const double tr = Cd[0] + Cd[4] + Cd[8];
         const double V = m.V[c];
         D0 += V*tr;

@@ -12,6 +12,9 @@
   iteration (momentum, energy, buoyant pressure corrector) runs on the GPU in
   libgpuSimple, and the fields come back to be written by OpenFOAM.
 
+  Steady cases may have openings (flow-rate inlets and outlets, a fixed p_rgh),
+  heat-flux walls, heatSource and porosityForce fvModels and meanVelocityForce.
+
   Anything else is refused by name at start-up.
 
   This file is part of gpuSimpleFoam, GPL-3.0-or-later, like OpenFOAM.
@@ -33,11 +36,20 @@
 #include "thermodynamicConstants.H"
 #include "nearWallDist.H"
 #include "nutWallFunctionFvPatchScalarField.H"
+#include "mixedFvPatchFields.H"
+#include "directionMixedFvPatchFields.H"
+#include "coordinateSystem.H"
+#include "timeControlFunctionObject.H"
+#include "timeIOdictionary.H"
+#include "Function1.H"
+#include "IFstream.H"
 
 #include "gpuSimple.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -99,7 +111,8 @@ bool hasEntries(const Time& runTime, const fileName& dir, const word& name)
 }
 
 //- A patch field's entries, as it writes them
-dictionary patchFieldDict(const fvPatchScalarField& pf)
+template<class Type>
+dictionary patchFieldDict(const fvPatchField<Type>& pf)
 {
     OStringStream os;
     pf.write(os);
@@ -120,6 +133,8 @@ void requireWord(const dictionary& d, const word& key, const word& want, const s
         refuse(where + " " + key + " " + got + " (only " + want + ")");
     }
 }
+
+#include "caseReads.H"
 
 } // namespace
 
@@ -205,7 +220,7 @@ int main(int argc, char *argv[])
             refuse("gradSchemes default " + entryText(d, "default"));
         }
     }
-    bool boundedU = false, boundedH = false, boundedK = false;
+    bool boundedU = false, boundedH = false, boundedK = false, upwindK = false;
     int convectionU = GS_UPWIND;
     {
         const dictionary& d = schemes.subDict("divSchemes");
@@ -246,7 +261,12 @@ int main(int argc, char *argv[])
             div("div(phi,(p|rho))", "Gauss linear", b);
             if (b) refuse("a bounded div(phi,(p|rho))");
         }
-        div("div(phi,K)", "Gauss linear", boundedK);
+        {
+            const string s = entryText(d, "div(phi,K)");
+            upwindK = s == "Gauss upwind" || s == "bounded Gauss upwind";
+            if (upwindK) boundedK = s != "Gauss upwind";
+            else div("div(phi,K)", "Gauss linear", boundedK);
+        }
         bool unused = false;
         div("div(((rho*nuEff)*dev2(T(grad(U)))))", "Gauss linear", unused);
         if (unused) refuse("a bounded viscous stress divergence");
@@ -353,7 +373,7 @@ int main(int argc, char *argv[])
         for (const word f : {"k", "epsilon"})
         {
             const dictionary& sd = mesh.solution().solverDict(sel(f));
-            if (sd.lookupOrDefault<label>("minIter", 0) > 0) refuse(f + " minIter");
+            if (sd.lookupOrDefault<label>("minIter", 0) > 0) notice("ignored", f + " minIter");
         }
     }
     scalar Prt = 1;
@@ -378,13 +398,16 @@ int main(int argc, char *argv[])
             Prt = r.optionalSubDict(model + "Coeffs").lookupOrDefault<scalar>("Prt", 1);
         }
     }
-    if (hasEntries(runTime, runTime.constant(), "fvModels")) refuse("fvModels");
-    if (hasEntries(runTime, runTime.system(), "fvModels")) refuse("fvModels");
-    if (hasEntries(runTime, runTime.system(), "fvConstraints")) refuse("fvConstraints");
     if (hasEntries(runTime, runTime.constant(), "MRFProperties")) refuse("MRF");
     if (isFile(runTime.path()/runTime.constant()/"dynamicMeshDict")) refuse("a moving or changing mesh");
 
-    const dictionary& pimpleDict = mesh.solution().subDict("PIMPLE");
+    // OpenFOAM's pimpleControl takes a steady case's SIMPLE dictionary where
+    // there is no PIMPLE one
+    const dictionary& pimpleDict = mesh.solution().subDict
+    (
+        !transient && !mesh.solution().found("PIMPLE") && mesh.solution().found("SIMPLE")
+      ? "SIMPLE" : "PIMPLE"
+    );
     if (pimpleDict.lookupOrDefault<label>("nOuterCorrectors", 1) != 1) refuse("nOuterCorrectors > 1");
     const label nCorr = pimpleDict.lookupOrDefault<label>("nCorrectors", 1);
     if (!transient && nCorr != 1) refuse("nCorrectors > 1 in a steady run");
@@ -397,9 +420,13 @@ int main(int argc, char *argv[])
     {
         refuse("hydrostaticInitialisation");
     }
+    // steady: OpenFOAM's convergence test on the initial residuals, a field
+    // name or regular expression each
+    dictionary residualControl;
     if (pimpleDict.found("residualControl"))
     {
-        notice("ignored", "PIMPLE residualControl: the run goes to endTime");
+        if (transient) notice("ignored", "PIMPLE residualControl: the run goes to endTime");
+        else residualControl = pimpleDict.subDict("residualControl");
     }
     for (const word f : {"rho", "p"})
     {
@@ -431,7 +458,7 @@ int main(int argc, char *argv[])
     for (const word& f : {word("U"), heName})
     {
         const dictionary& sd = mesh.solution().solverDict(sel(f));
-        if (sd.lookupOrDefault<label>("minIter", 0) > 0) refuse(f + " minIter");
+        if (sd.lookupOrDefault<label>("minIter", 0) > 0) notice("ignored", f + " minIter");
     }
 
     // ------------------------------------------------- OpenFOAM's own set-up
@@ -455,11 +482,81 @@ int main(int argc, char *argv[])
       ? mesh.lookupObject<uniformDimensionedScalarField>("pRef").value()
       : 0;
 
+    // ------------------------------------------------ fvModels, fvConstraints
+    // system/ before constant/, as gpuSimpleFoam reads them
+    std::vector<int> porCell;
+    std::vector<double> porD, porF, heatQ;
+    meanVelocityForces mv;
+    auto readModels = [&](const word& file, const std::function<void(const word&, const dictionary&)>& each)
+    {
+        const bool inSystem = isFile(runTime.path()/runTime.system()/file);
+        if (!inSystem && !isFile(runTime.path()/runTime.constant()/file)) return;
+        const IOdictionary d
+        (
+            IOobject
+            (
+                file, inSystem ? runTime.system() : runTime.constant(),
+                mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false
+            )
+        );
+        forAllConstIter(dictionary, d, iter)
+        {
+            if (!iter().isDict()) continue;
+            if (transient) refuse(file + " in a transient run");
+            each(iter().keyword(), iter().dict());
+        }
+    };
+    readModels("fvModels", [&](const word& name, const dictionary& md)
+    {
+        const word type(md.lookup("type"));
+        if (type == "porosityForce")
+        {
+            readPorosity(mesh, name, md, porCell, porD, porF);
+        }
+        else if (type == "heatSource")
+        {
+            const dictionary& cd = modelCoeffs(md, type);
+            if (cd.isDict("cellZone")) refuse("a dictionary heatSource cellZone (a name or \"all\" only)");
+            const word zone(cd.lookup("cellZone"));
+            const labelList cells(zoneCells(mesh, zone, "heatSource"));
+            scalar V = 0;
+            for (const label c : cells) V += mesh.V()[c];
+            const bool total = cd.found("Q");
+            const scalar v = constantEntry
+            (
+                runTime, cd, total ? "Q" : "q", total ? dimPower : dimPower/dimVolume
+            );
+            if (std::isnan(v)) refuse("the heatSource " + name + " with a rate that is not constant");
+            if (total && !(V > 0)) refuse("the heatSource cellZone " + zone + " (it has no cells)");
+            if (heatQ.empty()) heatQ.assign(mesh.nCells(), 0);
+            for (const label c : cells) heatQ[c] += total ? v*(1/V) : v;
+            Info<< "heatSource " << name << ": zone " << zone << " (" << cells.size()
+                << " cells), " << (total ? v : v*V) << " W" << endl;
+        }
+        else
+        {
+            refuse("the fvModel " + name + " (" + type + "; porosityForce or heatSource)");
+        }
+    });
+    readModels("fvConstraints", [&](const word& name, const dictionary& md)
+    {
+        const word type(md.lookup("type"));
+        if (type != "meanVelocityForce")
+        {
+            refuse("the fvConstraint " + name + " (" + type + "; meanVelocityForce)");
+        }
+        mv.read(mesh, name, md);
+    });
+
     // --------------------------------------------------------- boundaries
     const label nC = mesh.nCells();
     const label nFd = mesh.nInternalFaces();
     const label nB = mesh.nFaces() - nFd;
     std::vector<int> bUType(nB), bPType(nB), bTFixed(nB), bCell(nB);
+    std::vector<double> bTRef(nB, 0);
+    // U's flowRateOutletVelocity patches: their boundary faces and rates
+    std::vector<int> foStart(1, 0), foFaces;
+    std::vector<double> foQ;
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), bD(3*nB), bURef(3*nB);
     std::vector<double> Ub(3*nB), prghB(nB), Tb(nB), hb(nB), pb(nB), rhob(nB), ghB(nB);
     const volVectorField& C = mesh.C();
@@ -484,23 +581,93 @@ int main(int argc, char *argv[])
             refuse("patch " + fvp.name() + " of type " + ptype);
         }
         const word ut = U.boundaryField()[patchi].type();
-        if (ut != "noSlip" && ut != "fixedValue" && ut != "slip")
+        const label b0 = fvp.start() - nFd;
+        if (ut == "flowRateInletVelocity" || ut == "flowRateOutletVelocity")
         {
-            refuse("U " + ut + " on " + fvp.name() + " (noSlip, slip or a constant fixedValue)");
+            const dictionary ud(patchFieldDict(U.boundaryField()[patchi]));
+            const bool out = ut == "flowRateOutletVelocity";
+            if
+            (
+                transient || !ud.found("volumetricFlowRate") || ud.found("meanVelocity")
+             || ud.found("profile")
+            )
+            {
+                refuse("U " + ut + " on " + fvp.name() + " (steady, a volumetricFlowRate, a flat profile)");
+            }
+            const scalar Q = constantEntry(runTime, ud, "volumetricFlowRate", dimVolumetricFlux);
+            if (!(Q > 0)) refuse("U " + ut + " on " + fvp.name() + " with a rate that is not a positive constant");
+            if (out)
+            {
+                forAll(fvp, i) foFaces.push_back(int(b0 + i));
+                foStart.push_back(int(foFaces.size()));
+                foQ.push_back(Q);
+            }
+            else
+            {
+                // OpenFOAM evaluates it when it first assembles the momentum
+                // equation; the file's value may still be a placeholder. The
+                // flux stays as read, as it does in foamRun.
+                U.boundaryFieldRef()[patchi].evaluate();
+            }
+        }
+        else if (ut == "pressureInletOutletVelocity")
+        {
+            if
+            (
+                gMax(mag(refCast<const directionMixedFvPatchVectorField>(U.boundaryField()[patchi]).refValue())())
+             != 0
+            )
+            {
+                refuse("U " + ut + " with a tangentialVelocity on " + fvp.name());
+            }
+        }
+        else if (ut != "noSlip" && ut != "fixedValue" && ut != "slip")
+        {
+            refuse
+            (
+                "U " + ut + " on " + fvp.name() + " (noSlip, slip, a constant fixedValue,"
+                " flowRateInletVelocity, flowRateOutletVelocity or pressureInletOutletVelocity)"
+            );
         }
         // slip: basicSymmetry's coefficients, as the core has them for
         // symmetry, on a wall or a plain patch
-        const int uType = ut == "slip" ? GS_SYMMETRY : GS_FIXED_VALUE;
+        const int uType =
+            ut == "slip" ? GS_SYMMETRY
+          : ut == "pressureInletOutletVelocity" ? GS_PIOV
+          : GS_FIXED_VALUE;
         const word pt = p_rgh.boundaryField()[patchi].type();
-        if (pt != "fixedFluxPressure")
+        if (pt != "fixedFluxPressure" && (pt != "fixedValue" || transient))
         {
-            refuse("p_rgh " + pt + " on " + fvp.name() + " (fixedFluxPressure)");
+            refuse("p_rgh " + pt + " on " + fvp.name() + " (fixedFluxPressure, or in a steady run fixedValue)");
+        }
+        const int pType = pt == "fixedValue" ? GS_FIXED_VALUE : GS_ZERO_GRADIENT;
+        if (ut == "pressureInletOutletVelocity" && pType != GS_FIXED_VALUE)
+        {
+            refuse("pressureInletOutletVelocity without a fixed p_rgh on " + fvp.name());
         }
         const fvPatchScalarField& Tp = T.boundaryField()[patchi];
-        int tFixed = 0;
+        int tFixed = GS_T_ZERO_GRADIENT;
+        scalar tRef = 0;
+        scalarField tRefs;
         if (Tp.type() == "zeroGradient")
+        {}
+        else if (Tp.type() == "inletOutlet" && !transient)
         {
-            tFixed = 0;
+            tFixed = GS_T_INLET_OUTLET;
+            tRefs = refCast<const mixedFvPatchScalarField>(Tp).refValue();
+        }
+        else if (Tp.type() == "externalTemperature" && !transient)
+        {
+            // a given heat load alone: a mixed condition with fraction 0
+            const dictionary td(patchFieldDict(Tp));
+            for (const word k : {"h", "emissivity", "qr", "relaxation"})
+            {
+                if (td.found(k)) refuse("T externalTemperature with " + k + " on " + fvp.name());
+            }
+            tFixed = GS_T_HEAT_FLUX;
+            if (td.found("q")) tRef += constantEntry(runTime, td, "q", dimPower/dimArea);
+            if (td.found("Q")) tRef += constantEntry(runTime, td, "Q", dimPower)/gSum(fvp.magSf());
+            if (std::isnan(tRef)) refuse("T externalTemperature on " + fvp.name() + " with a load that is not constant");
         }
         else if
         (
@@ -508,15 +675,18 @@ int main(int argc, char *argv[])
          && (Tp.type() == "fixedValue" || Tp.type() == "functionalFixedValue")
         )
         {
-            tFixed = 1;
+            tFixed = GS_T_FIXED;
         }
         else
         {
-            refuse("T " + Tp.type() + " on " + fvp.name() + " (a constant fixed value or zeroGradient)");
+            refuse
+            (
+                "T " + Tp.type() + " on " + fvp.name() + " (a constant fixed value, zeroGradient, or in a"
+                " steady run inletOutlet or externalTemperature with Q or q)"
+            );
         }
         const scalarField deltas(fvp.deltaCoeffs());
         const vectorField pCf(fvp.Cf());
-        const label b0 = fvp.start() - nFd;
         if (ras)
         {
             const volScalarField& k = mesh.lookupObject<volScalarField>("k");
@@ -527,13 +697,22 @@ int main(int argc, char *argv[])
             const word et = eps.boundaryField()[patchi].type();
             const word nt = nut.boundaryField()[patchi].type();
             const word at = alphat.boundaryField()[patchi].type();
+            // an opening: k and epsilon fixed or inletOutlet, nut and alphat
+            // calculated from them
+            const auto openS = [](const word& t) { return t == "fixedValue" || t == "inletOutlet"; };
+            const bool opening =
+                ptype == "patch" && openS(kt) && openS(et) && nt == "calculated" && at == "calculated"
+             && !transient;
             if
             (
-                ptype != "wall" || kt != "kqRWallFunction" || et != "epsilonWallFunction"
-             || nt != "nutkWallFunction"
-             || (
-                    at != "compressible::alphatJayatillekeWallFunction"
-                 && at != "compressible::alphatWallFunction"
+                !opening
+             && (
+                    ptype != "wall" || kt != "kqRWallFunction" || et != "epsilonWallFunction"
+                 || nt != "nutkWallFunction"
+                 || (
+                        at != "compressible::alphatJayatillekeWallFunction"
+                     && at != "compressible::alphatWallFunction"
+                    )
                 )
             )
             {
@@ -542,9 +721,35 @@ int main(int argc, char *argv[])
                     "patch " + fvp.name() + " with k " + kt + ", epsilon " + et + ", nut " + nt
                   + ", alphat " + at + " (RAS: walls with kqRWallFunction, epsilonWallFunction,"
                     " nutkWallFunction and compressible::alphatJayatillekeWallFunction"
-                    " or compressible::alphatWallFunction)"
+                    " or compressible::alphatWallFunction; steady openings with k and epsilon"
+                    " fixedValue or inletOutlet, nut and alphat calculated)"
                 );
             }
+            if (opening)
+            {
+                const auto ref = [](const fvPatchScalarField& pf)
+                {
+                    return
+                        pf.type() == "inletOutlet"
+                      ? scalarField(refCast<const mixedFvPatchScalarField>(pf).refValue())
+                      : scalarField(pf);
+                };
+                const scalarField kr(ref(k.boundaryField()[patchi])), er(ref(eps.boundaryField()[patchi]));
+                forAll(fvp, i)
+                {
+                    const label b = b0 + i;
+                    bKType[b] = kt == "inletOutlet" ? GS_INLET_OUTLET : GS_FIXED_VALUE;
+                    bEpsType[b] = et == "inletOutlet" ? GS_INLET_OUTLET : GS_FIXED_VALUE;
+                    bNutType[b] = GS_FIXED_VALUE;
+                    bKRef[b] = kr[i];
+                    bEpsRef[b] = er[i];
+                    kb[b] = k.boundaryField()[patchi][i];
+                    epsb[b] = eps.boundaryField()[patchi][i];
+                    nutb[b] = nut.boundaryField()[patchi][i];
+                }
+            }
+            else
+            {
             const scalar pw =
                 patchFieldDict(alphat.boundaryField()[patchi]).lookupOrDefault<scalar>("Prt", 0.85);
             if (PrtWall > 0 && pw != PrtWall)
@@ -576,14 +781,16 @@ int main(int argc, char *argv[])
                 bEpsRef[b] = epsb[b];
                 nutb[b] = nut.boundaryField()[patchi][i];
             }
+            }
         }
         forAll(fvp, i)
         {
             const label b = b0 + i;
             bCell[b] = fvp.faceCells()[i];
             bUType[b] = uType;
-            bPType[b] = GS_ZERO_GRADIENT;
+            bPType[b] = pType;
             bTFixed[b] = tFixed;
+            bTRef[b] = tRefs.size() ? tRefs[i] : tRef;
             bMagSf[b] = fvp.magSf()[i];
             bDelta[b] = deltas[i];
             prghB[b] = p_rgh.boundaryField()[patchi][i];
@@ -598,6 +805,18 @@ int main(int argc, char *argv[])
                 Ub[3*b+j] = U.boundaryField()[patchi][i][j];
                 bURef[3*b+j] = Ub[3*b+j];
                 bD[3*b+j] = pCf[i][j] - C[bCell[b]][j];
+            }
+        }
+    }
+
+    if (p_rgh.needReference())
+    {
+        forAll(mesh.boundary(), patchi)
+        {
+            const word& ut = U.boundaryField()[patchi].type();
+            if (ut.find("flowRate") == 0)
+            {
+                refuse("flow-rate openings without a fixed p_rgh anywhere");
             }
         }
     }
@@ -650,6 +869,12 @@ int main(int argc, char *argv[])
     gm.bPType = bPType.data();
     gm.bD = bD.data();
     gm.bURef = bURef.data();
+    if (!porCell.empty())
+    {
+        gm.porCell = porCell.data();
+        gm.porD = porD.data();
+        gm.porF = porF.data();
+    }
     if (ras)
     {
         gm.bKType = bKType.data();
@@ -665,6 +890,8 @@ int main(int argc, char *argv[])
     gsControls ctl;
     std::memset(&ctl, 0, sizeof(ctl));
     ctl.nu = 0;
+    ctl.stressSeparate = 1;   // OpenFOAM 14's linearViscousStress
+    ctl.porosity = porCell.empty() ? 0 : 1;
     ctl.convection = convectionU;
     ctl.bounded = boundedU ? 1 : 0;
     ctl.laplacianCorrected = laplacianCorrected;
@@ -772,6 +999,7 @@ int main(int argc, char *argv[])
         !transient && mesh.solution().relaxField("p_rgh") ? mesh.solution().fieldRelaxationFactor("p_rgh") : 1;
     fc.boundedH = boundedH ? 1 : 0;
     fc.boundedK = boundedK ? 1 : 0;
+    fc.upwindK = upwindK ? 1 : 0;
     {
         const dictionary& sh = mesh.solution().solverDict(sel(heName));
         fc.hTolerance = sh.lookup<scalar>("tolerance");
@@ -869,6 +1097,16 @@ int main(int argc, char *argv[])
             rho.primitiveField().cdata(), rhob.data(),
             gh.primitiveField().cdata(), ghB.data(), ghfAll.data(), nfc.data()
         )
+     || gsFluidSetHeat(gs, bTRef.data(), heatQ.empty() ? nullptr : heatQ.data())
+     || (!foQ.empty() && gsSetFlowRateOutlets(gs, int(foQ.size()), foStart.data(), foFaces.data(), foQ.data()))
+     || (
+            !mv.empty()
+         && gsSetMeanVelocityForces
+            (
+                gs, mv.size(), mv.start.data(), mv.cells.data(),
+                mv.Ubar.data(), mv.relax.data(), mv.gradP.data()
+            )
+        )
     )
     {
         FatalErrorInFunction << "GPU set-up failed: " << gsLastError() << exit(FatalError);
@@ -912,14 +1150,24 @@ int main(int argc, char *argv[])
                 fB[i] = phiAll[nFd + b];
             }
             U.boundaryFieldRef()[patchi] == uB;
-            fixedFluxPressureFvPatchScalarField& ffp =
-                refCast<fixedFluxPressureFvPatchScalarField>(p_rgh.boundaryFieldRef()[patchi]);
-            const scalarField pin(ffp.patchInternalField());
-            ffp.gradient() = (prB - pin)*mesh.boundary()[patchi].deltaCoeffs();
-            ffp == prB;
-            if (!T.boundaryField()[patchi].fixesValue())
+            if (p_rgh.boundaryField()[patchi].type() == "fixedFluxPressure")
             {
-                T.boundaryFieldRef()[patchi] == tB;
+                fixedFluxPressureFvPatchScalarField& ffp =
+                    refCast<fixedFluxPressureFvPatchScalarField>(p_rgh.boundaryFieldRef()[patchi]);
+                const scalarField pin(ffp.patchInternalField());
+                ffp.gradient() = (prB - pin)*mesh.boundary()[patchi].deltaCoeffs();
+                ffp == prB;
+            }
+            fvPatchScalarField& Tp = T.boundaryFieldRef()[patchi];
+            if (Tp.type() == "externalTemperature")
+            {
+                mixedFvPatchScalarField& Tm = refCast<mixedFvPatchScalarField>(Tp);
+                Tm.valueFraction() = 0;
+                Tm.refGrad() = (tB - Tm.patchInternalField())*mesh.boundary()[patchi].deltaCoeffs();
+            }
+            if (!Tp.fixesValue() || isA<mixedFvPatchScalarField>(Tp))
+            {
+                Tp == tB;
             }
             p.boundaryFieldRef()[patchi] == pB;
             rho.boundaryFieldRef()[patchi] == rB;
@@ -1019,6 +1267,7 @@ int main(int argc, char *argv[])
         {
             FatalErrorInFunction << "GPU iteration failed: " << gsLastError() << exit(FatalError);
         }
+        mv.report(gs);
         const char* cn[3] = {"Ux", "Uy", "Uz"};
         for (int k = 0; k < 3; k++)
         {
@@ -1046,10 +1295,41 @@ int main(int argc, char *argv[])
                 << (rep.kSolver ? "GPU BiCGStab" : "GPU Jacobi") << ":  Solving for k, Initial residual = " << rep.kInitial
                 << ", Final residual = " << rep.kFinal << ", No Iterations " << rep.kIters << nl;
         }
-        if (runTime.writeTime())
+        // singleRegionConvergenceControl: every controlled field's initial
+        // residual below its target
+        bool converged = false;
+        if (residualControl.size())
+        {
+            const std::vector<std::pair<word, double>> res
+            {
+                {"U", std::max(rep.UInitial[0], std::max(rep.UInitial[1], rep.UInitial[2]))},
+                {heName, frep.hInitial}, {"p_rgh", rep.pInitial},
+                {"k", ras ? rep.kInitial : -1}, {"epsilon", ras ? rep.epsInitial : -1}
+            };
+            bool any = false, all = true;
+            for (const auto& fr : res)
+            {
+                if (fr.second < 0 || !residualControl.found(fr.first)) continue;
+                any = true;
+                all = all && fr.second < residualControl.lookup<scalar>(fr.first);
+            }
+            converged = any && all;
+        }
+        if (converged || runTime.writeTime() || functionObjectsReadFields(runTime))
         {
             download();
+        }
+        if (converged)
+        {
+            Info<< nl << "SIMPLE solution converged in " << runTime.userTimeName() << " iterations" << nl << endl;
+            // stops run(), and makes this a write time for the function objects
+            runTime.writeAndEnd();
+            mv.write(mesh);
+        }
+        else if (runTime.writeTime())
+        {
             runTime.write();
+            mv.write(mesh);
         }
         const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
         Info<< "ExecutionTime = " << el << " s  ClockTime = " << label(el + 0.5) << " s" << nl << endl;

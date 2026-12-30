@@ -163,14 +163,36 @@ __global__ void kFluidK(const int n, const double* U, double* K)
 //  deltaCoeffs*(hs(p_b, T_b) - hs(p_c, T_b)). That is zero unless the energy
 //  depends on p (the Boussinesq enthalpy's p/rho) and p_b differs from p_c,
 //  as on a wall that is not vertical.
+//  mixedEnergy (inletOutlet, externalTemperature): T's own evaluate() first,
+//    T_b = f T_ref + (1 - f)(T_c + g/deltaCoeffs),
+//  then h's mixed coefficients f, hs(p_b, T_ref) (into hb) and
+//    Cp g + deltaCoeffs*(hs(p_b, T_b) - hs(p_c, T_b)).
+//  inletOutlet: f = 1 - pos0(phi), g = 0; a heat flux q: f = 0, g = q/kappaEff
+//  with kappaEff = Cp*alphaEff.  thermo.correct() then takes h from T_b on all
+//  of them, since a mixed condition "fixes" T.
 __global__ void kFluidHBoundary
 (
     const DMesh m, const FluidThermo th, const int* bTFixed, const double* pb,
-    const double* T, double* Tb, double* hb, double* hGradB, const double* p
+    const double* T, double* Tb, double* hb, double* hGradB, const double* p,
+    const double* phiB = nullptr, const double* bTRef = nullptr, const double* aB = nullptr,
+    double* hRefB = nullptr
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
+    if (bTFixed[b] >= GS_T_INLET_OUTLET)
+    {
+        const double Tc = T[m.bCell[b]];
+        const bool flux = bTFixed[b] == GS_T_HEAT_FLUX;
+        const double g = flux ? bTRef[b]/(fCp(th)*aB[b]) : 0.0;
+        const bool in = !flux && phiB[b] < 0;
+        const double Tw = in ? bTRef[b] : Tc + g/m.bDelta[b];
+        Tb[b] = Tw;
+        hRefB[b] = in ? fHs(th, pb[b], bTRef[b]) : 0.0;
+        hGradB[b] =
+            fCp(th)*g + m.bDelta[b]*(fHs(th, pb[b], Tw) - fHs(th, p[m.bCell[b]], Tw));
+        return;
+    }
     if (bTFixed[b])
     {
         hb[b] = fHs(th, pb[b], Tb[b]);
@@ -225,7 +247,8 @@ __global__ void kFluidHFaces
 __global__ void kFluidHBFaces
 (
     const DMesh m, const int* bTFixed, const double* phiB, const double* hb,
-    const double* hGradB, const double* alphaheb, double* ic, double* bc
+    const double* hGradB, const double* alphaheb, double* ic, double* bc,
+    const double* hRefB = nullptr
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -234,7 +257,11 @@ __global__ void kFluidHBFaces
     const double gam = alphaheb[b]*m.bMagSf[b];
     const double dc = m.bDelta[b];
     double vic, vbc, gic, gbc;
-    if (bTFixed[b])
+    if (bTFixed[b] == GS_T_INLET_OUTLET && ph < 0)
+    {
+        vic = 0; vbc = hRefB[b]; gic = -dc; gbc = dc*hRefB[b];
+    }
+    else if (bTFixed[b] == GS_T_FIXED)
     {
         vic = 0; vbc = hb[b]; gic = -dc; gbc = dc*hb[b];
     }
@@ -327,6 +354,14 @@ __global__ void kFluidHCells
     B[c] = S + bcSum;
 }
 
+//- The heatSource fvModels: V*q in the energy equation's source
+__global__ void kFluidHeat(const DMesh m, const double* q, double* B)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    B[c] += m.V[c]*q[c];
+}
+
 //- h on the boundary after the solve: fixed value kept, fixed gradient
 //  h_c + gradient/deltaCoeffs
 __global__ void kFluidHEval
@@ -334,6 +369,7 @@ __global__ void kFluidHEval
     const DMesh m, const int* bTFixed, const double* h, const double* hGradB, double* hb
 )
 {
+    // the mixed conditions are left out: kFluidThermoB sets h on them from T
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
     if (!bTFixed[b])
@@ -399,7 +435,7 @@ __global__ void kFluidPBFaces
     const DMesh m, const double* HbyA, const double* Ub, const double* rho,
     const double* rhob, const double* rAU, const double* ghfB,
     double* phiHbyAB, double* pic, double* pbc, double* rhorAUfB,
-    double* ghGradRhofB, double* pGradB
+    double* ghGradRhofB, double* pGradB, const double* prghB = nullptr
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -416,6 +452,15 @@ __global__ void kFluidPBFaces
     phiHbyAB[b] = ph;
     rhorAUfB[b] = rA;
     ghGradRhofB[b] = gg;
+    if (prghB && m.bPType[b] == GS_FIXED_VALUE)
+    {
+        // a fixed p_rgh (the open outlet): kPBFaces' coefficients with rhorAUf
+        const double gb = rA*m.bMagSf[b]*m.bDelta[b];
+        pGradB[b] = 0;
+        pic[b] = -gb;
+        pbc[b] = -gb*prghB[b];
+        return;
+    }
     const double* ub = Ub + 3*b;
     const double sU = sf[0]*ub[0] + sf[1]*ub[1] + sf[2]*ub[2];
     const double grad = (ph - rhob[b]*sU)/(m.bMagSf[b]*rA);
@@ -424,11 +469,12 @@ __global__ void kFluidPBFaces
     pbc[b] = -(rA*m.bMagSf[b])*grad;
 }
 
-//- p_rgh on fixedFluxPressure faces after the solve: p_c + gradient/deltaCoeffs
+//- p_rgh on fixedFluxPressure faces after the solve: p_c + gradient/deltaCoeffs;
+//  a fixed value stays
 __global__ void kFluidPEval(const DMesh m, const double* p, const double* pGradB, double* pb)
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
-    if (b >= m.nB) return;
+    if (b >= m.nB || m.bPType[b] == GS_FIXED_VALUE) return;
     pb[b] = p[m.bCell[b]] + pGradB[b]/m.bDelta[b];
 }
 

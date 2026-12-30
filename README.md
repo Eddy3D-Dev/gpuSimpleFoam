@@ -673,13 +673,44 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
 | Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst` with `sensibleEnthalpy` (steady, or transient with `Boussinesq`: the enthalpy equation's `-dpdt`, unless the thermo has `dpdt no`), or `eConst` with `sensibleInternalEnergy` (Boussinesq; with the pressure work `div(phi,(p|rho))`, `Gauss linear`), `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
 | Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
-| Schemes | `Gauss linear` gradients; `Gauss upwind` or `Gauss linearUpwind grad(U)` for U, `Gauss upwind` for h (or e), `Gauss linear` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
+| Schemes | `Gauss linear` gradients; `Gauss upwind` or `Gauss linearUpwind grad(U)` for U, `Gauss upwind` for h (or e), `Gauss linear` or `Gauss upwind` for K, bounded or not; `Gauss upwind` for k and epsilon, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
 | Boundaries | walls and patches: U `noSlip`, `slip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
+| Boundaries, steady runs only | openings: U `flowRateInletVelocity` or `flowRateOutletVelocity` with a constant `volumetricFlowRate`, or `pressureInletOutletVelocity`; `p_rgh` `fixedValue`; T `inletOutlet`; k and epsilon `fixedValue` or `inletOutlet` with nut and alphat `calculated`. Walls: T `externalTemperature` (`externalWallHeatFluxTemperature`) with a constant `Q` or `q` and nothing else |
+| fvModels, fvConstraints, steady runs only | `heatSource` (constant `Q` or `q`), `porosityForce` with `DarcyForchheimer`, `meanVelocityForce`; `system/` is read before `constant/` |
+| Convergence | a steady run stops when every field in `residualControl` (`SIMPLE`, or `PIMPLE`) starts an iteration below its target, as `foamRun` does |
 | Pressure solver | gpuAMG (the default for `Euler`) or AmgX (`gpuAMG no;` in `p_rgh`; the default for steady runs) |
 
-Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, other equations of
-state, other time schemes, a `backward` restart from `*_0` fields, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
-moving meshes among them. `residualControl` is read and ignored (the run goes to `endTime`).
+Anything else is refused by name at start-up: other RAS models and wall functions, other inlets and outlets, other equations of
+state, other time schemes, a `backward` restart from `*_0` fields, `transonic`, `consistent`, other `fvModels` and `fvConstraints`, MRF and
+moving meshes among them. `residualControl` is read and ignored in a transient run.
+
+The viscous stress on a face is OpenFOAM 14's `interpolate(nuEff)` times
+`interpolate(dev2(T(grad(U))))` here (`gsControls.stressSeparate`); gpuSimpleFoam keeps
+OpenFOAM 12's cell product.
+
+**A ventilated room.** A 6 x 4 x 3 m room (13,300 to 13,700 snappyHexMesh cells, perfectGas,
+`kEpsilon`, first-order upwind) with a supply of 200 L/s at 291 K, an open outlet and walls
+at 296 K, solved in the CPU build of `tests/cpu`, not on a card. Tolerances 1e-13, five
+iterations from rest, largest difference from `foamRun` in any field `foamRun` writes, over
+the field's range:
+
+| Added to the room | U | p_rgh | T | k | epsilon | nut |
+|---|---|---|---|---|---|---|
+| nothing | 1.8e-12 | 2.5e-12 | 8.1e-13 | 4.2e-12 | 3.6e-12 | 1.3e-11 |
+| `heatSource`, 300 W | 1.8e-12 | 2.4e-12 | 7.6e-13 | 4.2e-12 | 3.6e-12 | 1.3e-11 |
+| `porosityForce` | 1.8e-12 | 2.6e-12 | 8.1e-13 | 4.2e-12 | 3.6e-12 | 1.3e-11 |
+| `meanVelocityForce` | 1.3e-12 | 2.0e-12 | 5.9e-13 | 2.3e-12 | 2.0e-12 | 6.9e-12 |
+| walls `externalTemperature`, `Q` 200 W | 1.8e-12 | 2.6e-12 | 8.0e-13 | 4.1e-12 | 3.6e-12 | 1.3e-11 |
+| `flowRateOutletVelocity`, 80 L/s | 1.8e-12 | 2.3e-12 | 6.3e-13 | 3.2e-12 | 2.3e-12 | 1.4e-11 |
+| all of them, `q` 5 W/m2 | 1.8e-12 | 2.3e-12 | 6.2e-13 | 3.2e-12 | 2.4e-12 | 1.4e-11 |
+
+Each addition moves `foamRun`'s own T by 2e-3 to 8e-2 of its range.
+
+**Linear tolerances matter in a slowly converging room.** With `relTol` 0.1 on U, h, k and
+epsilon, that room with all additions is 5 % (rms of U) from `foamRun` at iteration 500 and
+1 % at 1500, still closing. `foamRun` with a `GaussSeidel` smoother in place of
+`PBiCGStab` is 1.8 % off at 500: a sweep that only just meets the target leaves more error
+behind. `relTol 0.01` (four sweeps instead of two) brings it to 0.27 % at 500.
 
 **Validation.** OpenFOAM's `hotRoomBoussinesqSteady` tutorial, made laminar with
 `mu 0.05` (at the tutorial's `mu` a laminar run diverges in `foamRun` too), with every

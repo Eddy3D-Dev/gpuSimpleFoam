@@ -217,6 +217,10 @@ typedef struct
     int snGradPCorrected;         /* snGrad(p) of the consistent flux:
                                      0 uncorrected, 1 corrected, 2 limited */
     double snGradPLimit;          /* limited coefficient (0..1) */
+    int stressSeparate;           /* the dev2(T(grad(U))) stress on a face:
+                                     0: interpolate(nuEff*grad(U)), OpenFOAM
+                                     12's form; 1: interpolate(nuEff) times
+                                     interpolate(grad(U)), OpenFOAM 14's */
 } gsControls;
 
 typedef struct
@@ -610,6 +614,7 @@ typedef struct
                                      thermo's dpdt (yes by default): the
                                      enthalpy equation takes -dpdt, dpdt =
                                      fvc::ddt(p) after each corrector */
+    int upwindK;                  /* fvc::div(phi,K) Gauss upwind (0: linear) */
 } gsFluidControls;
 
 typedef struct
@@ -628,8 +633,20 @@ typedef struct
 #define GS_FLUID_MAX_CORR 8
 
 /* Cells (nCells), boundary faces (nBoundaryFaces), ghf on every face
-   (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: 1 where T
-   is fixed. p, pb: absolute pressure; prghB: p_rgh on the boundary. */
+   (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: a gsFluidT
+   per face. p, pb: absolute pressure; prghB: p_rgh on the boundary.
+
+   A p_rgh face is fixedFluxPressure, or a fixed value where gsMesh.bPType is
+   GS_FIXED_VALUE. */
+enum gsFluidT
+{
+    GS_T_ZERO_GRADIENT = 0,
+    GS_T_FIXED = 1,
+    GS_T_INLET_OUTLET = 2,        /* the reference T where phi < 0, else zero
+                                     gradient (gsFluidSetHeat) */
+    GS_T_HEAT_FLUX = 3            /* externalTemperature with Q or q alone: the
+                                     reference is the flux into the air, W/m2 */
+};
 GS_API int gsFluidInit
 (
     gsSolver s, const gsFluidControls* c, const int* bTFixed,
@@ -638,6 +655,12 @@ GS_API int gsFluidInit
     const double* rho, const double* rhob,
     const double* gh, const double* ghB, const double* ghf, const double* netForce
 );
+
+/* After gsFluidInit: the reference of the GS_T_INLET_OUTLET and
+   GS_T_HEAT_FLUX faces (nBoundaryFaces, unused elsewhere), and the heatSource
+   fvModels' W/m3 per cell (NULL: none).  Steady runs take gsSetFlowRateOutlets
+   and gsSetMeanVelocityForces too, the latter's gradient then in Pa/m. */
+GS_API int gsFluidSetHeat(gsSolver s, const double* bTRef, const double* q);
 
 /* One SIMPLE iteration: momentum, energy, buoyant pressure corrector */
 GS_API int gsFluidIterate(gsSolver s, gsReport* report, gsFluidReport* fluid);
