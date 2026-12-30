@@ -9,7 +9,12 @@ permissions:
   contents: read
 jobs:
   metal:
-    runs-on: macos-15
+    # Two runner generations: GitHub's Mac queue is sometimes full for one of them.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +28,12 @@ jobs:
         run: metal/build/mslCompile metal/build/all/*.msl
       - name: Ventilated room
         run: openfoam14 tests/ventilatedRoom/run.sh "$RUNNER_TEMP/room" single
+      - name: Package
+        run: openfoam14 metal/package.sh "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpuSimpleFoam-${{ matrix.os }}
+          path: ${{ runner.temp }}/package/gpuSimpleFoam-mac.zip
       - name: Logs
         if: failure()
         run: tail -n 60 "$RUNNER_TEMP"/room/log.* || true
