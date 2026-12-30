@@ -41,14 +41,14 @@ cases.
 | Laplacians | `Gauss linear corrected`, `uncorrected` or `limited [corrected] <coefficient>`; the same for U and p (and k and epsilon) |
 | Interpolation | `linear` |
 | `fvModels` | one or more `porosityForce` with `DarcyForchheimer` (non-negative `d` and `f`, any uniform coordinate system); coefficients in `porosityForce`, `porosityForceCoeffs` or the model dictionary |
-| `fvConstraints` | one `limitMag` on `U` (`max`; `cellZone all` or a named cellZone) |
+| `fvConstraints` | one `limitMag` on `U` (`max`; `cellZone all` or a named cellZone); steady segregated runs also any number of `meanVelocityForce` ([below](#flowrateoutletvelocity-and-meanvelocityforce)), listed before `limitMag` |
 | Function objects | loaded and executed as in `foamRun`, on fields copied back every iteration; tested with `residuals`, `volFieldValue` and `yPlus` (see [Run](#run)) |
 
 **Boundary conditions**, per field:
 
 | Field | Supported |
 | --- | --- |
-| `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity`; `flowRateInletVelocity` (its value, as a fixed value); `pressureInletOutletVelocity` without a `tangentialVelocity` (OpenFOAM's `directionMixed` form: on inflow the normal part of the cell's velocity) |
+| `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity`; `flowRateInletVelocity` (a fixed value, worked out from the rate at start-up); `flowRateOutletVelocity` with a constant `volumetricFlowRate` (steady segregated runs, [below](#flowrateoutletvelocity-and-meanvelocityforce)); `pressureInletOutletVelocity` without a `tangentialVelocity` (OpenFOAM's `directionMixed` form: on inflow the normal part of the cell's velocity) |
 | `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `totalPressure` (segregated SIMPLE and gpuPimpleFoam; `p0` uniform or non-uniform, `U` and `phi` named `U` and `phi`; see [below](#totalpressure)); in a `foamMultiRun` fluid, `p_rgh` in its place: fixed-value patches stay fixed, every other (`fixedFluxPressure`) becomes zero-gradient |
 | `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `turbulentKineticEnergy` (its value from the start velocity), `kqRWallFunction`, `kLowReWallFunction` (kOmegaSST) |
 | `epsilon` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentEpsilon`, `turbulentEpsilon` (its value from the start velocity), `epsilonWallFunction` |
@@ -58,6 +58,27 @@ cases.
 A wall-function patch needs the k, epsilon (or omega) and nut wall functions together, and every
 `nutkWallFunction`-type patch the same `Cmu`, `kappa` and `E`. `Gauss linear limited` applies the
 limiter to the internal-face non-orthogonal correction; boundary faces keep the corrected treatment.
+
+### flowRateOutletVelocity and meanVelocityForce
+
+`flowRateOutletVelocity` takes its velocity from the cells: the tangential part as it is, the normal
+part without reverse flow and scaled to the rate. It is set where OpenFOAM sets it, when the
+momentum matrix is built and when U is corrected. `meanVelocityForce` adds its pressure gradient to
+the relaxed momentum matrix and corrects U after the predictor and after the corrector, as OpenFOAM's
+`constrain` functions do; the gradient is printed every iteration, and written to and restarted from
+`uniform/<name>Properties`.
+
+A 7,705-cell snappyHexMesh room (supply, `totalPressure` outlet, ceiling return of 0.15 m3/s;
+the second case with a `meanVelocityForce` in a zone as well), laminar (`nu 2e-3`), every tolerance
+1e-13 and `relTol 0`, five iterations from a developed `foamRun` field, `nCorrectors 1`, U and p
+relative to their range:
+
+| Case | U | p | Pressure gradient |
+|---|---|---|---|
+| return | 9.0e-14 | 1.0e-12 | |
+| return and force | 2.1e-13 | 4.1e-13 | 13 digits |
+
+These ran in the CPU build of `tests/cpu` (see [Tests without a GPU](#tests-without-a-gpu)), not on a card.
 
 `slip` for U has the coefficients of a symmetry patch (both are `basicSymmetryFvPatchField`), but
 not its `grad(U)`: on a `symmetry` or `symmetryPlane` patch the gradient field has the constraint's
@@ -1708,6 +1729,16 @@ the p solver (`default` leaves the case's choice: gpuAMG for gpuSimpleFoam since
 steady default, so timings of gpuSimpleFoam cases taken before then are AmgX timings):
 
     python3 tests/bench/bench.py --cases windAroundBuildings --refine 1 --steps 400 --no-cpu --repeat 3 --gpu-amg no
+
+### Tests without a GPU
+
+`tests/cpu/build.sh OUT` builds `libgpuSimple.so` for the CPU from the same sources: `cu2cpp.py` rewrites
+the kernel launches as calls, `include/` supplies the CUDA and Thrust calls the library makes, and
+`cushim.cpp` runs each block's threads as coroutines, so `__syncthreads` and the warp shuffles behave
+as on a card. x86-64 Linux, g++, no CUDA toolkit. Put OUT first in `LD_LIBRARY_PATH` and any of the
+front ends uses it. It is for checking numbers (a 14,000-cell room takes about 0.5 s an iteration on
+four cores): it cannot show races, a card's rounding, speed or memory limits, and AmgX is
+absent, so `p` needs `gpuAMG yes`.
 
 ### Comparing fields
 

@@ -174,6 +174,20 @@ struct gsSolverImpl
     double* pTotP0 = nullptr;
     double* pTotPrev = nullptr;
 
+    //- U's flowRateOutletVelocity patches (gsSetFlowRateOutlets)
+    struct FlowOut { int n; const int* faces; double Q, area; };
+    std::vector<FlowOut> flowOuts;
+    int* flowOutFaces = nullptr;
+    //- meanVelocityForce constraints (gsSetMeanVelocityForces): the members
+    //  of OpenFOAM's class, and the average before the last correction
+    struct MeanForce
+    {
+        int n; const int* cells;
+        double dir[3], Ubar, relax, V, gradP0, dGradP, ave;
+    };
+    std::vector<MeanForce> meanForces;
+    int* meanForceCells = nullptr;
+
     std::vector<void*> allocs;
 
     template<class T>
@@ -211,6 +225,59 @@ struct gsSolverImpl
     void zeroAcc()
     {
         GS_CUDA(cudaMemsetAsync(acc, 0, 2*sizeof(double)));
+    }
+
+    //- flowRateOutletVelocityFvPatchVectorField::updateValues
+    void updateFlowOuts()
+    {
+        for (const FlowOut& o : flowOuts)
+        {
+            zeroAcc();
+            kFlowOutSum<<<blocks(o.n), TPB>>>(m, o.n, o.faces, U, acc);
+            double est, unused;
+            readAcc(est, unused);
+            const bool scale = est/o.Q > 0.5;
+            kFlowOutSet<<<blocks(o.n), TPB>>>
+            (
+                m, o.n, o.faces, U, scale ? o.Q/est : 1.0, scale ? 0.0 : (o.Q - est)/o.area, Ub
+            );
+        }
+    }
+
+    //- meanVelocityForce::constrain(eqn), after the matrix is relaxed
+    void forceMatrix()
+    {
+        for (MeanForce& f : meanForces)
+        {
+            f.gradP0 += f.dGradP;
+            f.dGradP = 0;
+            kForceSource<<<blocks(f.n), TPB>>>
+            (
+                m, f.n, f.cells, f.dir[0]*f.gradP0, f.dir[1]*f.gradP0, f.dir[2]*f.gradP0, u.B
+            );
+        }
+    }
+
+    //- meanVelocityForce::constrain(U), after U is solved and corrected
+    void forceU()
+    {
+        for (MeanForce& f : meanForces)
+        {
+            zeroAcc();
+            kForceSums<<<blocks(f.n), TPB>>>
+            (
+                m, f.n, f.cells, u.rAU, U, f.dir[0], f.dir[1], f.dir[2], acc
+            );
+            double rAUave;
+            readAcc(rAUave, f.ave);
+            rAUave /= f.V;
+            f.ave /= f.V;
+            f.dGradP = f.relax*(f.Ubar - f.ave)/rAUave;
+            kForceAdd<<<blocks(f.n), TPB>>>
+            (
+                f.n, f.cells, u.rAU, f.dir[0]*f.dGradP, f.dir[1]*f.dGradP, f.dir[2]*f.dGradP, U
+            );
+        }
     }
 
     //- OpenFOAM's normalised residual of diag/upper/lower x = b (sum(x)
@@ -2041,8 +2108,13 @@ int gsIterate(gsSolver sp, gsReport* rep)
         // grad(U) and grad(p) as the last iteration left them (kEpsilon's
         // production term and the momentum corrector computed them from the
         // same U, p and boundary values, which nothing has touched since)
-        const bool gradUValid = s.gradUValid, gradPValid = s.gradPValid;
+        // (a force moved U after its boundary was evaluated: the matrix takes the
+        // flow-rate outlets from U as it stands, and grad(U) follows them)
+        const bool gradUValid =
+            s.gradUValid && (s.meanForces.empty() || s.flowOuts.empty());
+        const bool gradPValid = s.gradPValid;
         s.gradUValid = s.gradPValid = false;
+        s.updateFlowOuts();
         if (!gradUValid)
         {
             kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
@@ -2058,6 +2130,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
         (
             m, ctl, s.phi, s.phiB, s.U, s.u, 0, nullptr, 1, 1, 0, nullptr, s.spU
         );
+        s.forceMatrix();
         if (!gradPValid)
         {
             kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
@@ -2080,6 +2153,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
         // back once per solve, and each component's accepted iterate is
         // copied out exactly.
         gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
+        s.forceU();
         if (ctl.limitMag)
         {
             kLimitMagCells<<<blocks(m.nC), TPB>>>(m.nC, m.limCell, ctl.limitMagMax, s.U);
@@ -2189,6 +2263,8 @@ int gsIterate(gsSolver sp, gsReport* rep)
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
         kUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, rA, s.gp, s.U);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        s.updateFlowOuts();
+        s.forceU();
         if (ctl.limitMag)
         {
             kLimitMagCells<<<blocks(m.nC), TPB>>>(m.nC, m.limCell, ctl.limitMagMax, s.U);
@@ -2388,6 +2464,103 @@ int gsSetTotalPressure(gsSolver sp, int n, const int* faces, const double* p0)
         lastError_ = e;
         return 1;
     }
+}
+
+
+//- The index ranges start[0..n] over a list into 0 .. limit-1, or an error
+static void gsCheckRanges(const char* who, const int n, const int* start, const int* list, const int limit)
+{
+    if (n < 0) throw std::string(who) + ": a negative count";
+    for (int i = 0; i < n; i++)
+    {
+        if (start[0] != 0 || start[i + 1] <= start[i]) throw std::string(who) + ": an empty range";
+        for (int k = start[i]; k < start[i + 1]; k++)
+        {
+            if (list[k] < 0 || list[k] >= limit) throw std::string(who) + ": an index out of range";
+        }
+    }
+}
+
+int gsSetFlowRateOutlets(gsSolver sp, int n, const int* start, const int* faces, const double* Q)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        gsCheckRanges("gsSetFlowRateOutlets", n, start, faces, s.m.nB);
+        s.gradUValid = s.gradPValid = false;
+        s.flowOuts.clear();
+        if (n > 0)
+        {
+            std::vector<double> magSf(s.m.nB);
+            GS_CUDA(cudaMemcpy(magSf.data(), s.m.bMagSf, size_t(s.m.nB)*sizeof(double), cudaMemcpyDeviceToHost));
+            s.flowOutFaces = s.track(dcopy(faces, start[n]));
+            for (int i = 0; i < n; i++)
+            {
+                if (!(Q[i] > 0)) throw std::string("gsSetFlowRateOutlets: a rate that is not positive");
+                double area = 0;
+                for (int k = start[i]; k < start[i + 1]; k++) area += magSf[faces[k]];
+                s.flowOuts.push_back({start[i + 1] - start[i], s.flowOutFaces + start[i], Q[i], area});
+            }
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsSetMeanVelocityForces
+(
+    gsSolver sp, int n, const int* start, const int* cells,
+    const double* Ubar, const double* relaxation, const double* gradP
+)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        gsCheckRanges("gsSetMeanVelocityForces", n, start, cells, s.m.nC);
+        s.gradUValid = s.gradPValid = false;
+        s.meanForces.clear();
+        if (n > 0)
+        {
+            std::vector<double> V(s.m.nC);
+            GS_CUDA(cudaMemcpy(V.data(), s.m.V, size_t(s.m.nC)*sizeof(double), cudaMemcpyDeviceToHost));
+            s.meanForceCells = s.track(dcopy(cells, start[n]));
+            for (int i = 0; i < n; i++)
+            {
+                const double* u = Ubar + 3*i;
+                const double mag = std::sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]);
+                if (!(mag > 0)) throw std::string("gsSetMeanVelocityForces: a zero Ubar");
+                double Vz = 0;
+                for (int k = start[i]; k < start[i + 1]; k++) Vz += V[cells[k]];
+                s.meanForces.push_back
+                ({
+                    start[i + 1] - start[i], s.meanForceCells + start[i],
+                    {u[0]/mag, u[1]/mag, u[2]/mag}, mag, relaxation[i], Vz, gradP[i], 0, 0
+                });
+            }
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsGetMeanVelocityForces(gsSolver s, double* UbarAve, double* gradP)
+{
+    for (size_t i = 0; i < s->meanForces.size(); i++)
+    {
+        UbarAve[i] = s->meanForces[i].ave;
+        gradP[i] = s->meanForces[i].gradP0 + s->meanForces[i].dGradP;
+    }
+    return 0;
 }
 
 

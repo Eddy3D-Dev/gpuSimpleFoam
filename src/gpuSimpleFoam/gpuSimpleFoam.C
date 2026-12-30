@@ -42,6 +42,9 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "timeIOdictionary.H"
+#include "IFstream.H"
+#include "Function1.H"
 #include "argList.H"
 #include "Time.H"
 #include "fvMesh.H"
@@ -367,7 +370,8 @@ void energyCheck
 }
 
 //- A patch field's entries as it writes them (beta1, blended, Ceps2, ...)
-dictionary patchFieldDict(const fvPatchScalarField& pf)
+template<class Type>
+dictionary patchFieldDict(const fvPatchField<Type>& pf)
 {
     OStringStream os;
     pf.write(os);
@@ -487,6 +491,12 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
     // is constant); a pressure inlet-outlet is OpenFOAM's directionMixed
     // form (the normal part of the cell's velocity on inflow)
     if (vector && type == "flowRateInletVelocity")
+    {
+        return GS_FIXED_VALUE;
+    }
+    // its value is set on the GPU from the cells' velocity
+    // (gsSetFlowRateOutlets), a fixed value to every matrix
+    if (vector && type == "flowRateOutletVelocity")
     {
         return GS_FIXED_VALUE;
     }
@@ -1067,6 +1077,10 @@ void solveRegion
     }
 
     std::vector<int> limCell;
+    // meanVelocityForce constraints, in the file's order
+    std::vector<word> mvNames;
+    std::vector<int> mvStart(1, 0), mvCells;
+    std::vector<double> mvUbar, mvRelax, mvGradP;
     {
         const bool inSystem = isFile(runTime.system()/"fvConstraints");
         if (inSystem || isFile(runTime.constant()/"fvConstraints"))
@@ -1084,9 +1098,67 @@ void solveRegion
                 if (!iter().isDict()) continue;
                 const dictionary& md = iter().dict();
                 const word type(md.lookup("type"));
+                if (type == "meanVelocityForce")
+                {
+                    const dictionary& cd =
+                        md.found(type) ? md.subDict(type)
+                      : md.found(type + "Coeffs") ? md.subDict(type + "Coeffs")
+                      : md;
+                    if (transient || mesh.solution().found("COUPLED") || mr.active)
+                    {
+                        refuse("meanVelocityForce outside a steady SIMPLE solve");
+                    }
+                    if (ctl.limitMag)
+                    {
+                        refuse("limitMag before meanVelocityForce in fvConstraints (the force is applied first)");
+                    }
+                    if (cd.lookupOrDefault<word>("U", "U") != "U")
+                    {
+                        refuse("meanVelocityForce on a field other than U");
+                    }
+                    if (cd.isDict("cellZone"))
+                    {
+                        refuse("a dictionary meanVelocityForce cellZone (a name or \"all\" only)");
+                    }
+                    const word zone(cd.lookup("cellZone"));
+                    if (zone == "all")
+                    {
+                        forAll(mesh.C(), c) mvCells.push_back(int(c));
+                    }
+                    else
+                    {
+                        const label zi = mesh.cellZones().findIndex(zone);
+                        if (zi < 0)
+                        {
+                            refuse("the meanVelocityForce cellZone " + zone + " (not found)");
+                        }
+                        for (const label c : mesh.cellZones()[zi]) mvCells.push_back(int(c));
+                    }
+                    if (int(mvCells.size()) == mvStart.back())
+                    {
+                        refuse("the meanVelocityForce cellZone " + zone + " (it has no cells)");
+                    }
+                    mvStart.push_back(int(mvCells.size()));
+                    const vector Ubar(cd.lookup<vector>("Ubar"));
+                    for (direction j = 0; j < 3; j++) mvUbar.push_back(Ubar[j]);
+                    mvRelax.push_back(cd.lookupOrDefault<scalar>("relaxation", 1));
+                    // the gradient a restart continues from, as OpenFOAM reads it
+                    scalar gradP = 0;
+                    IFstream props(runTime.timePath()/"uniform"/(iter().keyword() + "Properties"));
+                    if (props.good())
+                    {
+                        dictionary(dictionary::null, props).lookup("gradient") >> gradP;
+                    }
+                    mvGradP.push_back(gradP);
+                    mvNames.push_back(iter().keyword());
+                    Info<< "meanVelocityForce " << iter().keyword() << ": zone " << zone << " ("
+                        << mvStart.back() - mvStart[mvStart.size() - 2] << " cells), Ubar " << Ubar
+                        << ", initial pressure gradient " << gradP << endl;
+                    continue;
+                }
                 if (type != "limitMag")
                 {
-                    refuse("the fvConstraint " + iter().keyword() + " (" + type + "; limitMag only)");
+                    refuse("the fvConstraint " + iter().keyword() + " (" + type + "; limitMag or meanVelocityForce)");
                 }
                 if (ctl.limitMag)
                 {
@@ -1871,6 +1943,17 @@ void solveRegion
         U.correctBoundaryConditions();
         phi = fvc::flux(U);
     }
+    // OpenFOAM works out a flow-rate condition's velocity when it first builds
+    // the momentum matrix, whatever `value` the file holds (often 0); the flux
+    // stays as read until the first pressure solve
+    forAll(U.boundaryField(), patchi)
+    {
+        const word& type = U.boundaryField()[patchi].type();
+        if (!mr.thermoFluid && (type == "flowRateInletVelocity" || type == "flowRateOutletVelocity"))
+        {
+            U.boundaryFieldRef()[patchi].evaluate();
+        }
+    }
 
     // kEpsilon: OpenFOAM's own model gives the initial k, epsilon and nut
     // (validate()), the wall distances and the wall-function constants
@@ -1933,6 +2016,9 @@ void solveRegion
     std::vector<int> bCell(nB), bUType(nB), bPType(nB), bUSlip(nB, 0);
     // patches whose fixed value changes with time (gpuPimpleFoam)
     DynamicList<label> uVarying, pVarying;
+    // U's flowRateOutletVelocity patches: their boundary faces and rates
+    std::vector<int> foStart(1, 0), foFaces;
+    std::vector<double> foQ;
     // p's totalPressure faces (boundary-face index) and their p0
     std::vector<int> ptFaces;
     std::vector<double> ptP0;
@@ -1992,6 +2078,32 @@ void solveRegion
             refuse("the patch type " + fvp.type() + " (" + fvp.name() + ")");
         }
         const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true, fvp.name());
+        if (U.boundaryField()[patchi].type() == "flowRateOutletVelocity")
+        {
+            if (transient || coupledMode)
+            {
+                refuse("flowRateOutletVelocity (patch " + fvp.name() + ") outside a steady SIMPLE solve");
+            }
+            const dictionary ud(patchFieldDict(U.boundaryField()[patchi]));
+            if (!ud.found("volumetricFlowRate"))
+            {
+                refuse("flowRateOutletVelocity without a volumetricFlowRate (patch " + fvp.name() + ")");
+            }
+            const autoPtr<Function1<scalar>> Q
+            (
+                Function1<scalar>::New
+                (
+                    "volumetricFlowRate", runTime.userUnits(), dimVolumetricFlux, ud
+                )
+            );
+            if (!Q->constant() || Q->value(0) <= 0)
+            {
+                refuse("flowRateOutletVelocity with a rate that is not a positive constant (patch " + fvp.name() + ")");
+            }
+            forAll(fvp, i) foFaces.push_back(int(fvp.start() - nF + i));
+            foStart.push_back(int(foFaces.size()));
+            foQ.push_back(Q->value(0));
+        }
         // totalPressure: a fixed value to every kernel, set on the GPU when
         // the pressure equation is built (gsSetTotalPressure)
         const bool pTotal = p.boundaryField()[patchi].type() == "totalPressure";
@@ -2421,6 +2533,21 @@ void solveRegion
     (
         !ptFaces.empty()
      && gsSetTotalPressure(gs, int(ptFaces.size()), ptFaces.data(), ptP0.data())
+    )
+    {
+        FatalErrorInFunction << gsLastError() << exit(FatalError);
+    }
+    if
+    (
+        (!foQ.empty() && gsSetFlowRateOutlets(gs, int(foQ.size()), foStart.data(), foFaces.data(), foQ.data()))
+     || (
+            !mvNames.empty()
+         && gsSetMeanVelocityForces
+            (
+                gs, int(mvNames.size()), mvStart.data(), mvCells.data(),
+                mvUbar.data(), mvRelax.data(), mvGradP.data()
+            )
+        )
     )
     {
         FatalErrorInFunction << gsLastError() << exit(FatalError);
@@ -3710,6 +3837,16 @@ void solveRegion
             );
         }
 
+        if (!mvNames.empty())
+        {
+            std::vector<double> ave(mvNames.size());
+            gsGetMeanVelocityForces(gs, ave.data(), mvGradP.data());
+            for (size_t i = 0; i < mvNames.size(); i++)
+            {
+                Info<< "Pressure gradient source " << mvNames[i] << ": uncorrected Ubar = " << ave[i]
+                    << ", pressure gradient = " << mvGradP[i] << endl;
+            }
+        }
         for (int k = 0; k < 3; k++)
         {
             Info<< "GPUJacobi:  Solving for " << cmpt[k]
@@ -3785,6 +3922,23 @@ void solveRegion
         else if (runTime.writeTime())
         {
             runTime.write();
+        }
+        if (last || runTime.writeTime())
+        {
+            // as OpenFOAM's meanVelocityForce writes it, for a restart
+            for (size_t i = 0; i < mvNames.size(); i++)
+            {
+                timeIOdictionary props
+                (
+                    IOobject
+                    (
+                        mvNames[i] + "Properties", runTime.name(), "uniform", mesh,
+                        IOobject::NO_READ, IOobject::NO_WRITE
+                    )
+                );
+                props.add("gradient", mvGradP[i]);
+                props.regIOobject::write();
+            }
         }
         if (converged)
         {

@@ -314,6 +314,32 @@ GS_API int gsSetPBoundary(gsSolver s, int n, const int* faces, const double* p);
    after gsSetFields; n 0 removes them. */
 GS_API int gsSetTotalPressure(gsSolver s, int n, const int* faces, const double* p0);
 
+/* U's flowRateOutletVelocity patches (constant volumetric rate): n patches,
+   patch i's faces being faces[start[i]] .. faces[start[i+1]-1] (indices among
+   the boundary faces, each GS_FIXED_VALUE in gsMesh.bUType) and its rate
+   Q[i] > 0 out of the domain.  gsIterate sets their value where OpenFOAM's
+   patch field updates itself, when the momentum matrix is built and when U is
+   corrected: the cell's velocity, its normal part clipped at 0 and scaled (or,
+   below half the rate, shifted) to give Q.  Steady SIMPLE only.  Call once
+   after gsSetFields; n 0 removes them. */
+GS_API int gsSetFlowRateOutlets(gsSolver s, int n, const int* start, const int* faces, const double* Q);
+
+/* meanVelocityForce fvConstraints on U: n forces, force i on the cells
+   cells[start[i]] .. cells[start[i+1]-1], pinning their volume-averaged
+   velocity along Ubar[3i..] to |Ubar| with a pressure gradient (gradP[i] at
+   the start) that gsIterate adjusts as OpenFOAM does; relaxation as in the
+   dictionary.  Applied in the given order, before limitMag.  Steady SIMPLE
+   only.  Call once after gsSetFields; n 0 removes them. */
+GS_API int gsSetMeanVelocityForces
+(
+    gsSolver s, int n, const int* start, const int* cells,
+    const double* Ubar, const double* relaxation, const double* gradP
+);
+
+/* After gsIterate: each force's average velocity before the last correction,
+   and its pressure gradient (what meanVelocityForce prints and writes). */
+GS_API int gsGetMeanVelocityForces(gsSolver s, double* UbarAve, double* gradP);
+
 /* The old time level (for writing U_0, phi_0); 1 if there is none yet. */
 GS_API int gsGetOldFields(gsSolver s, double* U0, double* phi0);
 

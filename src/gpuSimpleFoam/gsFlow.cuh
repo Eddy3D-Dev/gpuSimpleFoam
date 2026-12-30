@@ -1381,6 +1381,91 @@ __global__ void kPseudoTime
     }
 }
 
+//- flowRateOutletVelocity::updateValues: acc[0] += |Sf| max(n.U, 0) over the
+//  n faces of a patch, U the cell's
+__global__ void kFlowOutSum
+(
+    const DMesh m, const int n, const int* faces, const double* U, double* acc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double q = 0;
+    if (i < n)
+    {
+        const int b = faces[i];
+        const double* Sf = m.bSf + 3*b;
+        const double* u = U + 3*m.bCell[b];
+        q = fmax(Sf[0]*u[0] + Sf[1]*u[1] + Sf[2]*u[2], 0.0);
+    }
+    blockAdd2(q, 0.0, acc);
+}
+
+//- ... and the value: the cell's U with the normal part mult max(n.U, 0) + add
+__global__ void kFlowOutSet
+(
+    const DMesh m, const int n, const int* faces, const double* U,
+    const double mult, const double add, double* Ub
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    const double* u = U + 3*m.bCell[b];
+    double nf[3];
+    for (int j = 0; j < 3; j++) nf[j] = m.bSf[3*b+j]/m.bMagSf[b];
+    const double un = nf[0]*u[0] + nf[1]*u[1] + nf[2]*u[2];
+    const double unNew = fmax(un, 0.0)*mult + add;
+    for (int j = 0; j < 3; j++) Ub[3*b+j] = u[j] - un*nf[j] + unNew*nf[j];
+}
+
+//- meanVelocityForce::constrain(eqn): the source V gradP dir in its cells
+__global__ void kForceSource
+(
+    const DMesh m, const int n, const int* cells, const double gx,
+    const double gy, const double gz, double* B
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = cells[i];
+    B[3*c] += m.V[c]*gx;
+    B[3*c+1] += m.V[c]*gy;
+    B[3*c+2] += m.V[c]*gz;
+}
+
+//- meanVelocityForce::constrain(U): acc[0] += V rAU, acc[1] += V dir.U
+__global__ void kForceSums
+(
+    const DMesh m, const int n, const int* cells, const double* rAU,
+    const double* U, const double dx, const double dy, const double dz, double* acc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double a = 0, u = 0;
+    if (i < n)
+    {
+        const int c = cells[i];
+        a = m.V[c]*rAU[c];
+        u = m.V[c]*(dx*U[3*c] + dy*U[3*c+1] + dz*U[3*c+2]);
+    }
+    blockAdd2(a, u, acc);
+}
+
+//- ... and the correction: U += dir rAU dGradP
+__global__ void kForceAdd
+(
+    const int n, const int* cells, const double* rAU, const double gx,
+    const double gy, const double gz, double* U
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = cells[i];
+    U[3*c] += rAU[c]*gx;
+    U[3*c+1] += rAU[c]*gy;
+    U[3*c+2] += rAU[c]*gz;
+}
+
 __global__ void kLimitMagCells
 (
     const int n, const int* lim, const double maxU, double* U
