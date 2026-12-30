@@ -1,0 +1,13 @@
+FoamFile { format ascii; class dictionary; object controlDict; }
+
+solver          fluid;
+startFrom       startTime;
+startTime       0;
+stopAt          endTime;
+endTime         5;
+deltaT          1;
+writeControl    timeStep;
+writeInterval   5;
+writeFormat     ascii;
+writePrecision  16;
+runTimeModifiable no;

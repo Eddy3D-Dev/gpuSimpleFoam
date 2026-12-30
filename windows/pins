@@ -1,0 +1,14 @@
+# What the Windows build is made with; the solver itself is this checkout. Read by build-dll.ps1 (the CUDA
+# half, Windows) and build-exe.sh (the OpenFOAM half, Linux); KEY=VALUE only.
+FOAMWIN_TAG=v14.0.0-win.22
+FOAMWIN_ZIP_SHA256=0c74a4ccc4a309f595c859bf29084fbab11792fe3a5ed53e10af5926980967fc
+AMGX_COMMIT=cc1cebdbb32b14d33762d4ddabcb2e23c1669f47
+CUDA_ARCHS=75 80 86 89 120
+CUDA_NVCC_ZIP=cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive.zip
+CUDA_NVCC_SHA256=227b109663b5e57d2718bcabb24a4ba0d9d4e52d958e327dc476f7c28691be85
+CUDA_CUDART_ZIP=cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip
+CUDA_CUDART_SHA256=179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8
+CUDA_CCCL_ZIP=cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip
+CUDA_CCCL_SHA256=17aaa7c6b8f94a417d8f3261780b7e34b9cbdfab7513bce86768623b06aa28b5
+# The CUDA 12.8 runtime AmgX loads (load.ps1): path=SHA-256, all on one line
+CUDA_RUNTIME=libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip=57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa libcusparse/windows-x86_64/libcusparse-windows-x86_64-12.5.8.93-archive.zip=f13b243912d8b07cc0136ad3760cd351553c74c1b54b7a6dbedb1dcc98ee8eb5 libcusolver/windows-x86_64/libcusolver-windows-x86_64-11.7.3.90-archive.zip=c71e33208740f6bce9f1da8fc7e9fa679ddfc831b5368a121f9c1ada3fa3d980 libnvjitlink/windows-x86_64/libnvjitlink-windows-x86_64-12.8.93-archive.zip=5680b0a42ddf20f11705ca9c365d002f032ab876d3fe44382eeba633b558ccc0 cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip=4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b

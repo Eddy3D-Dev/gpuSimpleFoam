@@ -1,0 +1,70 @@
+# The Windows build for FoamWin, in two halves as FoamWin builds it: the CUDA library with nvcc + MSVC,
+# then the OpenFOAM front ends with MinGW. No runner has an NVIDIA card: the last job only shows that the
+# programs load, read a case, and stop at the missing card.
+name: Windows
+on:
+  pull_request:
+    paths: ['src/**', 'windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+jobs:
+  dll:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      # build-exe.sh compares gpuSimple.cu and gpuSimple.h byte for byte with its own checkout
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+      - name: Build gpuSimple.dll
+        shell: pwsh
+        run: ./windows/build-dll.ps1 -Work "$env:RUNNER_TEMP\gs" -Out "$env:RUNNER_TEMP\gs-out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpusimple-dll
+          path: ${{ runner.temp }}/gs-out
+          retention-days: 7
+  exe:
+    needs: dll
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+      - name: Install MinGW-w64 (win32 thread model) and Eigen
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            g++-mingw-w64-x86-64-win32 libz-mingw-w64-dev libeigen3-dev flex libfl-dev curl unzip git python3
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-win32
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-win32
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpusimple-dll
+          path: gpusimple-dll
+      - name: Cross-build the solvers and package them
+        run: GPU_DLL_DIR="$PWD/gpusimple-dll" OUT_DIR="$PWD/dist" bash windows/build-exe.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpusimple-of14-win64
+          path: dist/*.zip
+  load:
+    needs: exe
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpusimple-of14-win64
+          path: overlay
+      - name: Load the solvers and read a case
+        shell: pwsh
+        run: ./windows/load.ps1 -Overlay (Get-Item overlay\*.zip).FullName -Work "$env:RUNNER_TEMP\load"
