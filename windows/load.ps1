@@ -37,6 +37,13 @@ foreach ($s in 'gpuSimpleFoam', 'gpuPimpleFoam', 'gpuFluidFoam') {
     if ($LASTEXITCODE -ne 0) { Get-Content "log.$s"; throw "$s -help ended with $LASTEXITCODE" }
     "$s loads"
 }
+# foamRun itself does not find a wall's heat load in this FoamWin; a case has to name the library.
+$plain = & foamRun 2>&1 | Out-String
+"foamRun as written: exit $LASTEXITCODE, unknown type: $($plain -match 'Unknown patchField type externalTemperature')"
+$named = & foamRun -libs '("libcoupledThermophysicalTransportModels.so")' 2>&1 | Out-String
+"foamRun with the library named: exit $LASTEXITCODE"
+if ($LASTEXITCODE -ne 0) { $named }
+Get-ChildItem -Directory | Where-Object Name -match '^[1-9]' | Remove-Item -Recurse
 $log = & "$bin\gpuFluidFoam.exe" 2>&1 | Out-String
 $log
 if ($log -notmatch 'GPU set-up failed') { throw 'gpuFluidFoam did not get as far as the card' }
