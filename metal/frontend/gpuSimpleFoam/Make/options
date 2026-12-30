@@ -1,0 +1,26 @@
+# gpuSimpleFoam's unmodified front end against the Metal libgpuSimple, and
+# fastFieldValue.C, which is ours and needs OpenFOAM's field functions.
+# Against upstream's Make/options: no AmgX (HAVE_AMGX is not set, so the
+# conjugate energy solve of foamMultiRun cases has only its Eigen fallback),
+# and no -fopenmp (Apple's clang has none; the pragmas are ignored).
+EIGEN_INC ?= -I/opt/homebrew/include/eigen3
+
+EXE_INC = \
+    -I$(LIB_SRC)/MomentumTransportModels/momentumTransportModels/lnInclude \
+    -I$(LIB_SRC)/MomentumTransportModels/incompressible/lnInclude \
+    -I$(LIB_SRC)/physicalProperties/lnInclude \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude \
+    -I$(LIB_SRC)/atmosphericModels/lnInclude \
+    -I$(LIB_SRC)/functionObjects/field/lnInclude \
+    $(EIGEN_INC)
+
+EXE_LIBS = \
+    -lmomentumTransportModels \
+    -lincompressibleMomentumTransportModels \
+    -lphysicalProperties \
+    -lfiniteVolume \
+    -lmeshTools \
+    -latmosphericModels \
+    -lfieldFunctionObjects \
+    -L$(FOAM_USER_LIBBIN) -lgpuSimple -Wl,-rpath,@loader_path/../lib

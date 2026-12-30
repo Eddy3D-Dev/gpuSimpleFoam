@@ -1,0 +1,13 @@
+FoamFile { format ascii; class volScalarField; object k; }
+
+dimensions      [0 2 -2 0 0 0 0];
+internalField   uniform 0.1;
+
+boundaryField
+{
+    // no inletOutlet on the return: where its velocity is clipped to 0 the flux is +-1e-20,
+    // and OpenFOAM takes inflow or outflow from the sign of that round-off
+    "(supply|return)" { type fixedValue; value uniform 0.1; }
+    outlet        { type inletOutlet; inletValue uniform 0.1; value uniform 0.1; }
+    "wall.*"      { type kqRWallFunction; value uniform 0.1; }
+}
