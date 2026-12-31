@@ -6,7 +6,7 @@ GS_LIBDIR ?= $(FOAM_USER_LIBBIN)
 GS_RPATH ?= -Wl,-rpath,$(GS_LIBDIR)
 AMGX_RPATH ?= -Wl,-rpath,$(AMGX_DIR)/lib
 #   GS_CELL_DIVDEVTAU  1 for an OpenFOAM 14 whose linearViscousStress is patched
-#              to OpenFOAM 12's cell product (Eddy3D's image and Linux install),
+#              to OpenFOAM 12's cell product (Eddy3D's image, Linux install and FoamWin overlay),
 #              0 for the original
 GS_CELL_DIVDEVTAU ?= 0
 

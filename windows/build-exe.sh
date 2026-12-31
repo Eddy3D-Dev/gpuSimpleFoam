@@ -60,8 +60,9 @@ OF14_SOURCE="$SDK/OpenFOAM-14" FOAM_BUILD_JOBS="$(nproc)" GPUSIMPLE_SOURCE="$WOR
     GPUSIMPLE_BUILD_ROOT="$WORK_DIR/build" GPUSIMPLE_WINDOWS_BUILD="$GPU_DLL_DIR" \
     AMGX_WINDOWS_BUILD="$GPU_DLL_DIR" AMGX_INCLUDE="$GPU_DLL_DIR/amgx-include" \
     bash "$SDK/scripts/build-gpusimple.sh"
-# FoamWin's script does not know gpuFluidFoam. Built as it builds gpuPimpleFoam.
-FOAM_USER_APPBIN="$FOAM_APPBIN/amgx" GS_LIBDIR="$WORK_DIR/build/lib" GS_RPATH="" \
+# FoamWin's script does not know gpuFluidFoam. Built as it builds gpuPimpleFoam. GS_CELL_DIVDEVTAU=1: Eddy3D runs
+# foamRun with its own momentum transport DLLs first on the PATH, which carry OpenFOAM 12's cell product.
+GS_CELL_DIVDEVTAU=1 FOAM_USER_APPBIN="$FOAM_APPBIN/amgx" GS_LIBDIR="$WORK_DIR/build/lib" GS_RPATH="" \
     AMGX_DIR="$WORK_DIR/build/amgx-prefix" AMGX_RPATH="" EIGEN_INC=-I/usr/include/eigen3 \
     wmake -j"$(nproc)" "$WORK_DIR/build/src/gpuFluidFoam"
 
