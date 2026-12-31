@@ -63,9 +63,12 @@ enum gsBc
                                   roughness Ks and constant Cs per face) */
     GS_KLOWRE = 8,          /* k: kLowReWallFunction (a fixed value set
                                from the wall cell's yPlus) */
-    GS_LOWRE_WALL_FUNCTION = 9 /* nut: nutLowReWallFunction (0 at the wall;
+    GS_LOWRE_WALL_FUNCTION = 9, /* nut: nutLowReWallFunction (0 at the wall;
                                   its constants still serve omega's wall
                                   function) */
+    GS_PIOV = 10            /* U: pressureInletOutletVelocity without a
+                               tangential velocity (directionMixed,
+                               valueFraction neg(phi) (I - n n), refValue 0) */
 };
 
 /* Convection scheme of div(phi,U) */
@@ -214,6 +217,10 @@ typedef struct
     int snGradPCorrected;         /* snGrad(p) of the consistent flux:
                                      0 uncorrected, 1 corrected, 2 limited */
     double snGradPLimit;          /* limited coefficient (0..1) */
+    int stressSeparate;           /* the dev2(T(grad(U))) stress on a face:
+                                     0: interpolate(nuEff*grad(U)), OpenFOAM
+                                     12's form; 1: interpolate(nuEff) times
+                                     interpolate(grad(U)), OpenFOAM 14's */
 } gsControls;
 
 typedef struct
@@ -231,6 +238,10 @@ typedef struct
     int kIters, epsIters;
     int kSolver, epsSolver;       /* 0 Jacobi, 1 BiCGStab (where Jacobi diverges) */
     double tTurbulence;
+    int pGpuAmg;                  /* p was solved with gpuAMG (1) or AmgX (0);
+                                     AmgX hands p to gpuAMG for the rest of
+                                     the run where it fails (a warning on
+                                     stderr says why) */
 } gsReport;
 
 /* The name of a k, epsilon or omega solve's solver for the log */
@@ -295,6 +306,43 @@ GS_API int gsSetOldFields(gsSolver s, const double* U0, const double* phi0);
    predictor's grad(p) sees the previous step's values as foamRun's does. */
 GS_API int gsSetUBoundary(gsSolver s, int n, const int* faces, const double* U);
 GS_API int gsSetPBoundary(gsSolver s, int n, const int* faces, const double* p);
+
+/* p's totalPressure faces (kinematic p): n faces, their indices among the
+   boundary faces (each GS_FIXED_VALUE in gsMesh.bPType), and p0 per face.
+   Their value is set where OpenFOAM's totalPressureFvPatchScalarField sets
+   it, when the pressure equation is built (each corrector in gsStep):
+       p_b = p0 - 0.5 neg(phi_b) |U_b|^2
+   with the flux of the previous corrector or iteration and U's boundary
+   value after the momentum predictor.  gsIterate relaxes it with p, as
+   p.relax() relaxes the patch value; gsStep does not relax p.  Call once
+   after gsSetFields; n 0 removes them. */
+GS_API int gsSetTotalPressure(gsSolver s, int n, const int* faces, const double* p0);
+
+/* U's flowRateOutletVelocity patches (constant volumetric rate): n patches,
+   patch i's faces being faces[start[i]] .. faces[start[i+1]-1] (indices among
+   the boundary faces, each GS_FIXED_VALUE in gsMesh.bUType) and its rate
+   Q[i] > 0 out of the domain.  gsIterate sets their value where OpenFOAM's
+   patch field updates itself, when the momentum matrix is built and when U is
+   corrected: the cell's velocity, its normal part clipped at 0 and scaled (or,
+   below half the rate, shifted) to give Q.  Steady SIMPLE only.  Call once
+   after gsSetFields; n 0 removes them. */
+GS_API int gsSetFlowRateOutlets(gsSolver s, int n, const int* start, const int* faces, const double* Q);
+
+/* meanVelocityForce fvConstraints on U: n forces, force i on the cells
+   cells[start[i]] .. cells[start[i+1]-1], pinning their volume-averaged
+   velocity along Ubar[3i..] to |Ubar| with a pressure gradient (gradP[i] at
+   the start) that gsIterate adjusts as OpenFOAM does; relaxation as in the
+   dictionary.  Applied in the given order, before limitMag.  Steady SIMPLE
+   only.  Call once after gsSetFields; n 0 removes them. */
+GS_API int gsSetMeanVelocityForces
+(
+    gsSolver s, int n, const int* start, const int* cells,
+    const double* Ubar, const double* relaxation, const double* gradP
+);
+
+/* After gsIterate: each force's average velocity before the last correction,
+   and its pressure gradient (what meanVelocityForce prints and writes). */
+GS_API int gsGetMeanVelocityForces(gsSolver s, double* UbarAve, double* gradP);
 
 /* The old time level (for writing U_0, phi_0); 1 if there is none yet. */
 GS_API int gsGetOldFields(gsSolver s, double* U0, double* phi0);
@@ -566,6 +614,7 @@ typedef struct
                                      thermo's dpdt (yes by default): the
                                      enthalpy equation takes -dpdt, dpdt =
                                      fvc::ddt(p) after each corrector */
+    int upwindK;                  /* fvc::div(phi,K) Gauss upwind (0: linear) */
 } gsFluidControls;
 
 typedef struct
@@ -584,8 +633,20 @@ typedef struct
 #define GS_FLUID_MAX_CORR 8
 
 /* Cells (nCells), boundary faces (nBoundaryFaces), ghf on every face
-   (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: 1 where T
-   is fixed. p, pb: absolute pressure; prghB: p_rgh on the boundary. */
+   (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: a gsFluidT
+   per face. p, pb: absolute pressure; prghB: p_rgh on the boundary.
+
+   A p_rgh face is fixedFluxPressure, or a fixed value where gsMesh.bPType is
+   GS_FIXED_VALUE. */
+enum gsFluidT
+{
+    GS_T_ZERO_GRADIENT = 0,
+    GS_T_FIXED = 1,
+    GS_T_INLET_OUTLET = 2,        /* the reference T where phi < 0, else zero
+                                     gradient (gsFluidSetHeat) */
+    GS_T_HEAT_FLUX = 3            /* externalTemperature with Q or q alone: the
+                                     reference is the flux into the air, W/m2 */
+};
 GS_API int gsFluidInit
 (
     gsSolver s, const gsFluidControls* c, const int* bTFixed,
@@ -594,6 +655,12 @@ GS_API int gsFluidInit
     const double* rho, const double* rhob,
     const double* gh, const double* ghB, const double* ghf, const double* netForce
 );
+
+/* After gsFluidInit: the reference of the GS_T_INLET_OUTLET and
+   GS_T_HEAT_FLUX faces (nBoundaryFaces, unused elsewhere), and the heatSource
+   fvModels' W/m3 per cell (NULL: none).  Steady runs take gsSetFlowRateOutlets
+   and gsSetMeanVelocityForces too, the latter's gradient then in Pa/m. */
+GS_API int gsFluidSetHeat(gsSolver s, const double* bTRef, const double* q);
 
 /* One SIMPLE iteration: momentum, energy, buoyant pressure corrector */
 GS_API int gsFluidIterate(gsSolver s, gsReport* report, gsFluidReport* fluid);
@@ -779,8 +846,9 @@ enum
     GS_VOF_FIXED_VALUE = 2     /* the value in bRef */
 };
 
-/* U's pressureInletOutletVelocity in gsMesh.bUType (gpuVoFFoam only) */
-#define GS_VOF_PIOV 10
+/* U's pressureInletOutletVelocity in gsMesh.bUType (GS_PIOV, the same
+   condition in gpuSimpleFoam, gpuPimpleFoam, gpuVoFFoam and gpuSpeciesFoam) */
+#define GS_VOF_PIOV GS_PIOV
 
 typedef struct
 {

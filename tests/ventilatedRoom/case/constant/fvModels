@@ -1,0 +1,21 @@
+FoamFile { format ascii; class dictionary; object fvModels; }
+
+heatSource
+{
+    type            heatSource;
+    cellZone        people;
+    Q               300;
+}
+
+resistance
+{
+    type            porosityForce;
+    porosityForceCoeffs
+    {
+        cellZone    shelf;
+        type        DarcyForchheimer;
+        d           (2000 2000 2000);
+        f           (20 20 20);
+        coordinateSystem { type cartesian; origin (0 0 0); coordinateRotation { type axesRotation; e1 (1 0 0); e2 (0 1 0); } }
+    }
+}

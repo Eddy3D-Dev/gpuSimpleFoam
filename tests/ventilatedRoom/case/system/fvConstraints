@@ -1,0 +1,9 @@
+FoamFile { format ascii; class dictionary; object fvConstraints; }
+
+fan
+{
+    type            meanVelocityForce;
+    cellZone        fan;
+    Ubar            (0.3 0 0);
+    relaxation      1;
+}

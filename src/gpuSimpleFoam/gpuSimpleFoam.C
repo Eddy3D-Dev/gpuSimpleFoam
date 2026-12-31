@@ -42,6 +42,9 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "timeIOdictionary.H"
+#include "IFstream.H"
+#include "Function1.H"
 #include "argList.H"
 #include "Time.H"
 #include "fvMesh.H"
@@ -54,6 +57,7 @@ Description
 #include "OStringStream.H"
 #include "Switch.H"
 #include "mixedFvPatchFields.H"
+#include "directionMixedFvPatchFields.H"
 #include "coordinateSystem.H"
 #include "viscosityModel.H"
 #include "timeControlFunctionObject.H"
@@ -124,6 +128,19 @@ void refuse(const string& what)
         << exit(FatalError);
 }
 
+//- AmgX failed on the pressure equation (gsReport.pGpuAmg turned on); the
+//  library has printed why on stderr
+void amgxFallbackWarning(const Time& runTime)
+{
+    WarningInFunction
+        << "AmgX failed on the pressure equation at time "
+        << runTime.userTimeName() << " (the reason is on stderr);" << nl
+        << "    p is solved with gpuAMG from here on. gpuAMG yes; in the p"
+        << " solver dictionary" << nl
+        << "    starts with it, or amgxSetupInterval 1; keeps AmgX with a"
+        << " fresh hierarchy every solve." << endl;
+}
+
 //- A start-up notice: the case asked for something gpuSimpleFoam does
 //  differently from foamRun.  [approximated]: related but not the same;
 //  [ignored]: read and not acted on; [unread]: never read at all.
@@ -132,107 +149,7 @@ void notice(const char* tag, const string& what)
     Info<< "[" << tag << "] " << what.c_str() << endl;
 }
 
-//- What a function object reads of the fields the GPU holds
-enum class hostReads
-{
-    never,    //!< nothing
-    write,    //!< in write() only; its execute() does nothing
-    always    //!< in execute() or write(), or the type is not listed below
-};
-
-//- From the OpenFOAM 14 sources.  A type goes in here only after reading its
-//  execute() and write(), and only if it does not use old-time fields (those
-//  would need the copy of the iteration before as well).
-hostReads functionObjectReads(const word& type)
-{
-    for (const char* t : {"stopAtFile", "stopAtClockTime", "stopAtTimeStep",
-        "residuals", "time", "timeStep", "userTimeStep"})
-    {
-        if (type == t) return hostReads::never;
-    }
-    for (const char* t : {"volFieldValue", "surfaceFieldValue", "probes",
-        "patchProbes", "sets", "surfaces", "forces", "forceCoeffs"})
-    {
-        if (type == t) return hostReads::write;
-    }
-    return hostReads::always;
-}
-
-//- May this control fire at the current time?  Asked without calling
-//  timeControl::execute(), which advances its state.  True for every control
-//  whose answer is not certain.
-bool controlMayFire
-(
-    const Foam::timeControl& control,
-    const dictionary& dict,
-    const word& prefix,
-    const Time& runTime
-)
-{
-    if (!control.active())
-    {
-        return false;
-    }
-    switch (control.control())
-    {
-        case Foam::timeControl::timeControls::timeStep:
-        {
-            if (prefix == "write" && dict.found("outputControl"))
-            {
-                return true;    // the deprecated names
-            }
-            const label n = dict.lookupOrDefault<label>(prefix + "Interval", 0);
-            return n <= 1 || runTime.timeIndex() % n == 0;
-        }
-        case Foam::timeControl::timeControls::writeTime:
-        case Foam::timeControl::timeControls::outputTime:
-        {
-            return
-                runTime.writeTime()
-             || runTime.timeIndex() == runTime.startTimeIndex();
-        }
-        case Foam::timeControl::timeControls::none:
-        {
-            return false;
-        }
-        default:
-        {
-            return true;
-        }
-    }
-}
-
-//- Does any function object read the fields when the list executes at the
-//  current time?
-bool functionObjectsReadFields(const Time& runTime)
-{
-    const functionObjectList& fos = runTime.functionObjects();
-    for (label i = 0; i < fos.size(); i++)
-    {
-        const functionObject& fo = fos[i];
-        if (!isA<functionObjects::timeControl>(fo))
-        {
-            // no control: execute() and write() run every iteration
-            if (functionObjectReads(fo.type()) != hostReads::never) return true;
-            continue;
-        }
-        const functionObjects::timeControl& tc =
-            refCast<const functionObjects::timeControl>(fo);
-        const hostReads reads = functionObjectReads(tc.filter().type());
-        if (reads == hostReads::never) continue;
-        if
-        (
-            reads == hostReads::always
-         || functionObject::postProcess
-         || !fos.isDict(fo.name())
-         || controlMayFire(tc.writeControl(), fos.subDict(fo.name()), "write", runTime)
-        )
-        {
-            return true;
-        }
-    }
-    return false;
-}
+#include "caseReads.H"
 
 //- Has a dictionary changed on disk?  Time::run() re-reads it just before it
 //  executes the function objects, which can add one or change its controls.
@@ -353,7 +270,8 @@ void energyCheck
 }
 
 //- A patch field's entries as it writes them (beta1, blended, Ceps2, ...)
-dictionary patchFieldDict(const fvPatchScalarField& pf)
+template<class Type>
+dictionary patchFieldDict(const fvPatchField<Type>& pf)
 {
     OStringStream os;
     pf.write(os);
@@ -469,16 +387,22 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
     {
         return GS_INLET_OUTLET;
     }
-    // foamMultiRun inlets and outlets: the velocity of a flow-rate inlet is a
-    // fixed value (rho is constant), and a pressure inlet-outlet takes the
-    // inletOutlet form, zero velocity on inflow (see the notice it prints)
+    // the velocity of a flow-rate inlet (foamMultiRun) is a fixed value (rho
+    // is constant); a pressure inlet-outlet is OpenFOAM's directionMixed
+    // form (the normal part of the cell's velocity on inflow)
     if (vector && type == "flowRateInletVelocity")
+    {
+        return GS_FIXED_VALUE;
+    }
+    // its value is set on the GPU from the cells' velocity
+    // (gsSetFlowRateOutlets), a fixed value to every matrix
+    if (vector && type == "flowRateOutletVelocity")
     {
         return GS_FIXED_VALUE;
     }
     if (vector && type == "pressureInletOutletVelocity")
     {
-        return GS_INLET_OUTLET;
+        return GS_PIOV;
     }
     refuse(string("the boundary condition ") + type + " on " + field + " at patch " + patch);
     return -1;
@@ -1053,6 +977,8 @@ void solveRegion
     }
 
     std::vector<int> limCell;
+    // meanVelocityForce constraints, in the file's order
+    meanVelocityForces mv;
     {
         const bool inSystem = isFile(runTime.system()/"fvConstraints");
         if (inSystem || isFile(runTime.constant()/"fvConstraints"))
@@ -1070,9 +996,22 @@ void solveRegion
                 if (!iter().isDict()) continue;
                 const dictionary& md = iter().dict();
                 const word type(md.lookup("type"));
+                if (type == "meanVelocityForce")
+                {
+                    if (transient || mesh.solution().found("COUPLED") || mr.active)
+                    {
+                        refuse("meanVelocityForce outside a steady SIMPLE solve");
+                    }
+                    if (ctl.limitMag)
+                    {
+                        refuse("limitMag before meanVelocityForce in fvConstraints (the force is applied first)");
+                    }
+                    mv.read(mesh, iter().keyword(), md);
+                    continue;
+                }
                 if (type != "limitMag")
                 {
-                    refuse("the fvConstraint " + iter().keyword() + " (" + type + "; limitMag only)");
+                    refuse("the fvConstraint " + iter().keyword() + " (" + type + "; limitMag or meanVelocityForce)");
                 }
                 if (ctl.limitMag)
                 {
@@ -1134,61 +1073,8 @@ void solveRegion
                 {
                     refuse("the fvModel " + iter().keyword() + " (" + type + "; only porosityForce)");
                 }
-                // OpenFOAM's fvModel::coeffs(): <type> or <type>Coeffs, else
-                // the fvModel dictionary itself
-                const dictionary& pd =
-                    md.found("porosityForce") ? md.subDict("porosityForce")
-                  : md.found("porosityForceCoeffs") ? md.subDict("porosityForceCoeffs")
-                  : md;
-                const word ptype(pd.lookup("type"));
-                if (ptype != "DarcyForchheimer")
-                {
-                    refuse("the porosity model " + ptype);
-                }
-                const dictionary& cd = pd.optionalSubDict(ptype + "Coeffs");
-                const vector dXYZ =
-                    dimensionedVector("d", dimless/sqr(dimLength), cd).value();
-                const vector fXYZ =
-                    dimensionedVector("f", dimless/dimLength, cd).value();
-                if (cmptMin(dXYZ) < 0 || cmptMin(fXYZ) < 0)
-                {
-                    refuse("negative porosity coefficients");
-                }
-                autoPtr<coordinateSystem> cs(coordinateSystem::New(mesh, cd));
-                if (!cs->R().uniform())
-                {
-                    refuse("a non-uniform porosity coordinate system");
-                }
-                tensor D(Zero), F(Zero);
-                D.xx() = dXYZ.x(); D.yy() = dXYZ.y(); D.zz() = dXYZ.z();
-                F.xx() = 0.5*fXYZ.x(); F.yy() = 0.5*fXYZ.y(); F.zz() = 0.5*fXYZ.z();
-                D = cs->R().transform(Zero, D);
-                F = cs->R().transform(Zero, F);
-                const word zone(pd.lookup("cellZone"));
-                const label zi = mesh.cellZones().findIndex(zone);
-                if (zi < 0)
-                {
-                    refuse("the porous cellZone " + zone + " (not found)");
-                }
-                if (porD.empty())
-                {
-                    porD.assign(9*mesh.nCells(), 0);
-                    porF.assign(9*mesh.nCells(), 0);
-                    porCell.assign(mesh.nCells(), 0);
-                }
-                for (const label c : mesh.cellZones()[zi])
-                {
-                    porCell[c] = 1;
-                    for (direction k = 0; k < 9; k++)
-                    {
-                        porD[9*c + k] += D[k];
-                        porF[9*c + k] += F[k];
-                    }
-                }
+                readPorosity(mesh, iter().keyword(), md, porCell, porD, porF);
                 ctl.porosity = 1;
-                Info<< "porosityForce " << iter().keyword() << ": zone " << zone
-                    << " (" << mesh.cellZones()[zi].size() << " cells), D " << D
-                    << ", F " << F << endl;
             }
         }
     }
@@ -1447,9 +1333,10 @@ void solveRegion
         ctl.pResetup = sp.lookupOrDefault<Switch>("amgxResetup", false);
         ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
         ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
-        // gpuAMG by default for transient runs (far fewer kernel launches and
-        // host synchronisations per solve than AmgX's passes); AmgX for SIMPLE
-        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", transient);
+        // gpuAMG by default (far fewer kernel launches and host
+        // synchronisations per solve than AmgX's passes, and no lagged
+        // hierarchy to go stale); gpuAMG no; keeps AmgX
+        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", true);
         if (transient)
         {
             const dictionary& spf = mesh.solution().solverDict("pFinal");
@@ -1856,6 +1743,17 @@ void solveRegion
         U.correctBoundaryConditions();
         phi = fvc::flux(U);
     }
+    // OpenFOAM works out a flow-rate condition's velocity when it first builds
+    // the momentum matrix, whatever `value` the file holds (often 0); the flux
+    // stays as read until the first pressure solve
+    forAll(U.boundaryField(), patchi)
+    {
+        const word& type = U.boundaryField()[patchi].type();
+        if (!mr.thermoFluid && (type == "flowRateInletVelocity" || type == "flowRateOutletVelocity"))
+        {
+            U.boundaryFieldRef()[patchi].evaluate();
+        }
+    }
 
     // kEpsilon: OpenFOAM's own model gives the initial k, epsilon and nut
     // (validate()), the wall distances and the wall-function constants
@@ -1918,6 +1816,12 @@ void solveRegion
     std::vector<int> bCell(nB), bUType(nB), bPType(nB), bUSlip(nB, 0);
     // patches whose fixed value changes with time (gpuPimpleFoam)
     DynamicList<label> uVarying, pVarying;
+    // U's flowRateOutletVelocity patches: their boundary faces and rates
+    std::vector<int> foStart(1, 0), foFaces;
+    std::vector<double> foQ;
+    // p's totalPressure faces (boundary-face index) and their p0
+    std::vector<int> ptFaces;
+    std::vector<double> ptP0;
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
     std::vector<double> bURef(3*nB), bD(3*nB);
     const atmosphericBoundaryLayer* abl = nullptr;
@@ -1974,7 +1878,76 @@ void solveRegion
             refuse("the patch type " + fvp.type() + " (" + fvp.name() + ")");
         }
         const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true, fvp.name());
-        const int pType = bcCode(p.boundaryField()[patchi].type(), "p", false, fvp.name());
+        if (U.boundaryField()[patchi].type() == "flowRateOutletVelocity")
+        {
+            if (transient || coupledMode)
+            {
+                refuse("flowRateOutletVelocity (patch " + fvp.name() + ") outside a steady SIMPLE solve");
+            }
+            const dictionary ud(patchFieldDict(U.boundaryField()[patchi]));
+            if (!ud.found("volumetricFlowRate"))
+            {
+                refuse("flowRateOutletVelocity without a volumetricFlowRate (patch " + fvp.name() + ")");
+            }
+            const autoPtr<Function1<scalar>> Q
+            (
+                Function1<scalar>::New
+                (
+                    "volumetricFlowRate", runTime.userUnits(), dimVolumetricFlux, ud
+                )
+            );
+            if (!Q->constant() || Q->value(0) <= 0)
+            {
+                refuse("flowRateOutletVelocity with a rate that is not a positive constant (patch " + fvp.name() + ")");
+            }
+            forAll(fvp, i) foFaces.push_back(int(fvp.start() - nF + i));
+            foStart.push_back(int(foFaces.size()));
+            foQ.push_back(Q->value(0));
+        }
+        // totalPressure: a fixed value to every kernel, set on the GPU when
+        // the pressure equation is built (gsSetTotalPressure)
+        const bool pTotal = p.boundaryField()[patchi].type() == "totalPressure";
+        const int pType =
+            pTotal
+          ? int(GS_FIXED_VALUE)
+          : bcCode(p.boundaryField()[patchi].type(), "p", false, fvp.name());
+        if (pTotal)
+        {
+            if (coupledMode)
+            {
+                refuse("totalPressure on p (patch " + fvp.name() + ") with the COUPLED p-U solve");
+            }
+            const dictionary pd(patchFieldDict(p.boundaryField()[patchi]));
+            if
+            (
+                pd.lookupOrDefault<word>("U", "U") != "U"
+             || pd.lookupOrDefault<word>("phi", "phi") != "phi"
+            )
+            {
+                refuse("totalPressure on " + fvp.name() + " with U or phi other than U and phi");
+            }
+            if
+            (
+                pd.lookupOrDefault<word>("rho", "rho") != "rho"
+             || pd.lookupOrDefault<word>("psi", "none") != "none"
+             || pd.lookupOrDefault<scalar>("gamma", 1) != 1
+            )
+            {
+                notice
+                (
+                    "ignored",
+                    "totalPressure at " + fvp.name()
+                  + ": rho, psi and gamma (p is kinematic; p_b = p0 - 0.5 neg(phi) |U|^2)"
+                );
+            }
+            const scalarField p0("p0", p.dimensions(), pd, fvp.size());
+            const label b0 = fvp.start() - nF;
+            forAll(fvp, i)
+            {
+                ptFaces.push_back(int(b0 + i));
+                ptP0.push_back(p0[i]);
+            }
+        }
         // One log line per patch with the conditions as the case names them,
         // so a run shows which inlet, wall-function and roughness conditions
         // it took on.
@@ -1988,18 +1961,27 @@ void solveRegion
             Info<< bcLine.c_str() << endl;
         }
         vectorField URef(U.boundaryField()[patchi]);
-        if (U.boundaryField()[patchi].type() == "pressureInletOutletVelocity")
+        if (uType == GS_PIOV)
         {
-            // zero velocity on inflow; OpenFOAM's condition keeps the normal
-            // component of an inflow (directionMixed), so this differs only
-            // where the patch has backflow
-            URef = Zero;
-            notice
+            // directionMixed with refValue zero: a tangentialVelocity would
+            // give a non-zero refValue (and a term in totalPressure)
+            if
             (
-                "approximated",
-                "U pressureInletOutletVelocity at " + fvp.name()
-              + ": inletOutlet with zero inflow velocity"
-            );
+                gMax
+                (
+                    mag
+                    (
+                        refCast<const directionMixedFvPatchVectorField>
+                        (
+                            U.boundaryField()[patchi]
+                        ).refValue()
+                    )
+                ) != 0
+            )
+            {
+                refuse("pressureInletOutletVelocity with a tangentialVelocity (patch " + fvp.name() + ")");
+            }
+            URef = Zero;
         }
         else if (uType == GS_INLET_OUTLET)
         {
@@ -2344,6 +2326,29 @@ void solveRegion
 
     pack();
     if (gsSetFields(gs, hU.data(), hp.data(), hphi.data(), Ub.data(), pb.data()))
+    {
+        FatalErrorInFunction << gsLastError() << exit(FatalError);
+    }
+    if
+    (
+        !ptFaces.empty()
+     && gsSetTotalPressure(gs, int(ptFaces.size()), ptFaces.data(), ptP0.data())
+    )
+    {
+        FatalErrorInFunction << gsLastError() << exit(FatalError);
+    }
+    if
+    (
+        (!foQ.empty() && gsSetFlowRateOutlets(gs, int(foQ.size()), foStart.data(), foFaces.data(), foQ.data()))
+     || (
+            !mv.empty()
+         && gsSetMeanVelocityForces
+            (
+                gs, mv.size(), mv.start.data(), mv.cells.data(),
+                mv.Ubar.data(), mv.relax.data(), mv.gradP.data()
+            )
+        )
+    )
     {
         FatalErrorInFunction << gsLastError() << exit(FatalError);
     }
@@ -3450,7 +3455,7 @@ void solveRegion
 
         Info<< "\nStarting time loop\n" << endl;
         const char* cmptT[3] = {"Ux", "Uy", "Uz"};
-        const word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
+        word pName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
         const auto tStartT = std::chrono::steady_clock::now();
         label steps = 0;
         runTime.functionObjects().start();
@@ -3479,6 +3484,12 @@ void solveRegion
             if (gsStep(gs, runTime.deltaTValue(), runTime.deltaT0Value(), &rep))
             {
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            if (rep.pGpuAmg && !ctl.pGpuAmg)
+            {
+                ctl.pGpuAmg = 1;
+                pName = "gpuAMG";
+                amgxFallbackWarning(runTime);
             }
             if (tcs.momentumPredictor)
             {
@@ -3568,7 +3579,7 @@ void solveRegion
     Info<< "\nStarting time loop\n" << endl;
     const char* cmpt[3] = {"Ux", "Uy", "Uz"};
     label iter = 0;
-    const word pSolverName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
+    word pSolverName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
     bool converged = false;
     const auto tStart = std::chrono::steady_clock::now();
 
@@ -3583,6 +3594,12 @@ void solveRegion
         if (gsIterate(gs, &rep))
         {
             FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+        if (rep.pGpuAmg && !ctl.pGpuAmg)
+        {
+            ctl.pGpuAmg = 1;
+            pSolverName = "gpuAMG";
+            amgxFallbackWarning(runTime);
         }
 
         // OpenFOAM's per-time-step store, which the `residuals` function
@@ -3620,6 +3637,7 @@ void solveRegion
             );
         }
 
+        mv.report(gs);
         for (int k = 0; k < 3; k++)
         {
             Info<< "GPUJacobi:  Solving for " << cmpt[k]
@@ -3695,6 +3713,11 @@ void solveRegion
         else if (runTime.writeTime())
         {
             runTime.write();
+        }
+        if (last || runTime.writeTime())
+        {
+            // as OpenFOAM's meanVelocityForce writes it, for a restart
+            mv.write(mesh);
         }
         if (converged)
         {

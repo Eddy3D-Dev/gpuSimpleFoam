@@ -1,0 +1,23 @@
+FoamFile { format ascii; class dictionary; object fvSolution; }
+
+// run.sh sets these two
+pTol            1e-13;
+relTolerance    0;
+
+solvers
+{
+    p_rgh { solver PCG; preconditioner DIC; gpuAMG yes; tolerance $pTol; relTol $relTolerance; maxIter 1000; }
+    "(U|h|k|epsilon)" { solver PBiCGStab; preconditioner DILU; tolerance $pTol; relTol $relTolerance; }
+}
+
+SIMPLE
+{
+    nNonOrthogonalCorrectors 0;
+    consistent      no;
+}
+
+relaxationFactors
+{
+    fields      { p_rgh 0.7; rho 1; }
+    equations   { U 0.3; h 0.3; "(k|epsilon)" 0.7; }
+}

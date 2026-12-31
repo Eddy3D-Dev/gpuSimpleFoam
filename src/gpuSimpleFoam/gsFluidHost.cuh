@@ -34,6 +34,9 @@ struct State
     gsFluidControls c;
     FluidThermo th;
     int* bTFixed = nullptr;
+    // gsFluidSetHeat: inletOutlet and heat-flux faces' reference, their h, and
+    // the heatSource fvModels' W/m3
+    double *bTRef = nullptr, *hRefB = nullptr, *qSrc = nullptr;
     // cells / boundary faces
     double *T, *Tb, *h, *hb, *pA, *pAb;
     double *rho, *rhob, *rhoT, *rhoTb, *mu, *mub, *ahe, *aheb, *zero;
@@ -231,6 +234,7 @@ int gsFluidInit
         gsf::State* f = new gsf::State();
         s.fluid = f;
         f->c = *c;
+        f->upwindK = c->upwindK ? 1 : 0;
         f->th = FluidThermo
         {
             c->Cp, c->Tref, c->hsRef, c->rho0, c->T0, c->beta, c->mu, c->rPr,
@@ -467,12 +471,22 @@ int gsFluidAdvance
             kFluidMuEff<<<blocks(m.nC), TPB>>>(m.nC, f.rho, f.mu, f.rhoT, s.u.nuC);
             kFluidMuEff<<<blocks(m.nB), TPB>>>(m.nB, f.rhob, f.mub, f.rhoTb, s.u.nuB);
         }
+        if (tr && (!s.flowOuts.empty() || !s.meanForces.empty()))
+        {
+            throw std::string("flow-rate outlets and mean velocity forces are for steady runs");
+        }
+        s.updateFlowOuts();
         kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
         // slip is on walls and plain patches here: no symmetry reflection
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb, 0);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
-        kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
+        kUCells<<<blocks(m.nC), TPB>>>
+        (
+            m, ctl, s.phi, s.phiB, s.U, s.u, 0, nullptr, 1, 1, 0, nullptr, nullptr,
+            f.rho, f.c.mu
+        );
+        s.forceMatrix();
         if (tr)
         {
             kFluidDdtU<<<blocks(m.nC), TPB>>>
@@ -484,6 +498,7 @@ int gsFluidAdvance
         kCellCoeffs<<<blocks(m.nC), TPB>>>(m, s.u.Dk, s.u.upper, s.u.lower, s.offC, s.rowSum);
         gsMomentumSolve(s, rep, ctl.UTolerance, ctl.URelTol);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        s.forceU();
         kFluidK<<<blocks(m.nC), TPB>>>(m.nC, s.U, f.K);
         kFluidK<<<blocks(m.nB), TPB>>>(m.nB, s.Ub, f.Kb);
         if (tr && !f.stepped)
@@ -509,14 +524,18 @@ int gsFluidAdvance
         }
         else
         {
-        kFluidHBoundary<<<blocks(m.nB), TPB>>>(m, f.th, f.bTFixed, f.pAb, f.T, f.Tb, f.hb, f.hGradB, f.pA);
+        kFluidHBoundary<<<blocks(m.nB), TPB>>>
+        (
+            m, f.th, f.bTFixed, f.pAb, f.T, f.Tb, f.hb, f.hGradB, f.pA,
+            s.phiB, f.bTRef, aB, f.hRefB
+        );
         }
         if (corrected)
         {
             kGradSca<<<blocks(m.nC), TPB>>>(m, f.h, f.hb, f.gradH);
         }
         kFluidHFaces<<<blocks(m.nF), TPB>>>(m, corrected, s.phi, aC, f.gradH, f.hLower, f.hUpper, f.hE);
-        kFluidHBFaces<<<blocks(m.nB), TPB>>>(m, f.bTFixed, s.phiB, f.hb, f.hGradB, aB, f.hIc, f.hBc);
+        kFluidHBFaces<<<blocks(m.nB), TPB>>>(m, f.bTFixed, s.phiB, f.hb, f.hGradB, aB, f.hIc, f.hBc, f.hRefB);
         kFluidHCells<<<blocks(m.nC), TPB>>>
         (
             m, f.c.alphaH, f.c.boundedH, f.c.boundedK, s.phi, s.phiB,
@@ -532,6 +551,10 @@ int gsFluidAdvance
                 s.phi, s.phiB, f.pA, f.pAb, f.rhob, f.hDiag, f.hRowSum, f.hRhs,
                 f.dcA, f.rho00, f.h00, f.K00, f.upwindWork, tr ? f.dpdt : nullptr
             );
+        }
+        if (f.qSrc)
+        {
+            kFluidHeat<<<blocks(m.nC), TPB>>>(m, f.qSrc, f.hRhs);
         }
         gsFluidSolveH(s, f, frep->hInitial, frep->hFinal, frep->hIters);
         kFluidHEval<<<blocks(m.nB), TPB>>>(m, f.bTFixed, f.h, f.hGradB, f.hb);
@@ -581,7 +604,7 @@ int gsFluidAdvance
         kFluidPBFaces<<<blocks(m.nB), TPB>>>
         (
             m, s.HbyA, s.Ub, f.rho, f.rhob, s.u.rAU, f.ghfB,
-            s.phiHbyAB, s.pic, s.pbc, f.rhorAUfB, f.ghGradRhofB, f.pGradB
+            s.phiHbyAB, s.pic, s.pbc, f.rhorAUfB, f.ghGradRhofB, f.pGradB, s.pb
         );
         if (tr)
         {
@@ -668,6 +691,8 @@ int gsFluidAdvance
         );
         kFluidUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, f.netForce, s.U);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        s.updateFlowOuts();
+        s.forceU();
         kFluidK<<<blocks(m.nC), TPB>>>(m.nC, s.U, f.K);
         kFluidK<<<blocks(m.nB), TPB>>>(m.nB, s.Ub, f.Kb);
         if (tr)
@@ -772,6 +797,39 @@ int gsFluidAdvance
 } // namespace
 
 extern "C" {
+
+int gsFluidSetHeat(gsSolver sp, const double* bTRef, const double* q)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (!s.fluid || s.fluid->sp)
+        {
+            throw std::string("gsFluidSetHeat needs gsFluidInit, without species");
+        }
+        gsf::State& f = *s.fluid;
+        const size_t nB = s.m.nB, nC = s.m.nC;
+        if (!f.bTRef) f.bTRef = s.track(dalloc<double>(nB));
+        if (!f.hRefB) f.hRefB = s.track(dalloc<double>(nB));
+        GS_CUDA(cudaMemcpy(f.bTRef, bTRef, nB*sizeof(double), cudaMemcpyHostToDevice));
+        GS_CUDA(cudaMemset(f.hRefB, 0, nB*sizeof(double)));
+        if (q)
+        {
+            if (!f.qSrc) f.qSrc = s.track(dalloc<double>(nC));
+            GS_CUDA(cudaMemcpy(f.qSrc, q, nC*sizeof(double), cudaMemcpyHostToDevice));
+        }
+        else
+        {
+            f.qSrc = nullptr;
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
 
 int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
 {

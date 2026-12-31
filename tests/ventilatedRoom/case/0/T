@@ -1,0 +1,12 @@
+FoamFile { format ascii; class volScalarField; object T; }
+
+dimensions      [0 0 0 1 0 0 0];
+internalField   uniform 295;
+
+boundaryField
+{
+    supply        { type fixedValue; value uniform 291; }
+    "(return|outlet)" { type inletOutlet; inletValue uniform 293; value uniform 293; }
+    wall          { type fixedValue; value uniform 296; }
+    wallHeated    { type externalTemperature; Q 200; value uniform 295; }
+}

@@ -22,6 +22,15 @@ PATH:
 
 The work directory (default ./bench-work) holds one case directory per run;
 --keep leaves them, otherwise each is removed after it is timed.
+
+windAroundBuildings is meshed as the tutorial meshes it (snappyHexMesh, 185k
+cells) and not refined. For gpuSimpleFoam the CSV also has the mean seconds
+per iteration of each phase (momentum, pressure, correct, turbulence).
+--repeat 3 times three GPU runs after one discarded warm-up and reports the
+median; --gpu-amg yes|no picks the p solver of the GPU runs:
+
+    python3 bench.py --cases windAroundBuildings --refine 1 --steps 400 \\
+        --no-cpu --repeat 3 --gpu-amg yes --out wind.csv
 """
 
 import argparse
@@ -49,6 +58,20 @@ CASES = {
         setup=[
             ("system/fvSolution", "SIMPLE/consistent", "no"),
             ("system/fvSolution", "relaxationFactors", "{ fields { p 0.3; } equations { U 0.7; \".*\" 0.7; } }"),
+        ],
+    ),
+    # the 185k-cell snappyHexMesh case (no refinement: --refine 1 only);
+    # residualControl off so every run makes --steps iterations
+    "windAroundBuildings": dict(
+        tutorial="incompressibleFluid/windAroundBuildings",
+        gpu="gpuSimpleFoam",
+        transient=False,
+        blockMesh=None,
+        mesh=[["surfaceFeatures"], ["blockMesh"], ["snappyHexMesh", "-overwrite"]],
+        dt=None,
+        p="p",
+        setup=[
+            ("system/fvSolution", "SIMPLE/residualControl", None),
         ],
     ),
     "hotRoom": dict(
@@ -107,12 +130,22 @@ def prepare(name, spec, k, steps, case):
     tut = Path(os.environ["FOAM_TUTORIALS"])
     shutil.rmtree(case, ignore_errors=True)
     shutil.copytree(tut/spec["tutorial"], case)
-    src = tut/spec["blockMesh"] if spec["blockMesh"] else case/"system/blockMeshDict"
-    (case/"system/blockMeshDict").write_text(refine(src.read_text(), k))
-    run(["blockMesh"], case, "log.blockMesh")
+    if spec.get("mesh"):
+        # the tutorial's own meshing, unrefined
+        if k != 1:
+            raise RuntimeError(f"{name} is not refined (--refine 1)")
+        for cmd in spec["mesh"]:
+            run(cmd, case, "log." + cmd[0])
+    else:
+        src = tut/spec["blockMesh"] if spec["blockMesh"] else case/"system/blockMeshDict"
+        (case/"system/blockMeshDict").write_text(refine(src.read_text(), k))
+        run(["blockMesh"], case, "log.blockMesh")
     cd = "system/controlDict"
     for f, entry, value in spec.get("setup", []):
-        foam_dict(case, f, entry, value)
+        if value is None:
+            foam_dict(case, f, entry, remove=True)
+        else:
+            foam_dict(case, f, entry, value)
     foam_dict(case, cd, "adjustTimeStep", "no")
     if spec["dt"]:
         foam_dict(case, cd, "deltaT", spec["dt"](k))
@@ -150,6 +183,21 @@ def times(log):
     return t[0], (t[-2] - t[1])/(len(t) - 3), len(t)
 
 
+PHASE = re.compile(
+    r"^gpuSimple timing: momentum ([0-9.eE+-]+) s, pressure ([0-9.eE+-]+) s .*?"
+    r"correct ([0-9.eE+-]+) s(?:, turbulence ([0-9.eE+-]+) s)?", re.M)
+
+
+def phases(log):
+    """gpuSimpleFoam's mean seconds per iteration in momentum, pressure,
+    correct and turbulence (the same iterations as times()), or None."""
+    rows = PHASE.findall(Path(log).read_text())
+    if len(rows) < 4:
+        return None
+    rows = rows[1:-1]
+    return [sum(float(r[i] or 0) for r in rows)/len(rows) for i in range(4)]
+
+
 def hardware():
     gpu = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
                          capture_output=True, text=True).stdout.strip().splitlines()
@@ -173,6 +221,11 @@ def main():
     ap.add_argument("--work", default="bench-work")
     ap.add_argument("--out", default="bench.csv")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="GPU runs: time this many after one discarded warm-up run (when above 1) "
+                         "and report the median")
+    ap.add_argument("--gpu-amg", choices=["default", "yes", "no"], default="default",
+                    help="the GPU runs' p solver: gpuAMG yes/no in the p dictionary, or the solver's default")
     a = ap.parse_args()
     if "FOAM_TUTORIALS" not in os.environ:
         sys.exit("source OpenFOAM 14 first")
@@ -181,7 +234,8 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     cores = [1] + [int(c) for c in a.cores.split(",") if int(c) > 1]
     fields = ["case", "solver", "k", "cells", "mode", "cores", "steps", "first_step_s",
-              "per_step_s", "pressure_solver", "gpu", "cpu"]
+              "per_step_s", "pressure_solver", "gpu", "cpu",
+              "momentum_s", "pressure_s", "correct_s", "turbulence_s"]
     new = not Path(a.out).exists()
     with open(a.out, "a", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
@@ -194,9 +248,26 @@ def main():
                 for mode, n in runs:
                     case = work/f"{name}-k{k}-{mode}{n}"
                     cells = prepare(name, spec, k, a.steps, case)
+                    ph = None
                     if mode == "gpu":
                         solver, psolver = spec["gpu"], "gpu default"
-                        run([solver], case, "log.run")
+                        if a.gpu_amg != "default":
+                            foam_dict(case, "system/fvSolution", f"solvers/{spec['p']}/gpuAMG", a.gpu_amg)
+                            psolver = "gpuAMG" if a.gpu_amg == "yes" else "AmgX"
+                        if a.repeat > 1:
+                            run([solver], case, "log.warm")
+                        timed = []
+                        for i in range(max(a.repeat, 1)):
+                            for d in case.iterdir():
+                                # drop the time directories a run wrote
+                                if d.is_dir() and d.name != "0" and re.fullmatch(r"[0-9.eE+-]+", d.name):
+                                    shutil.rmtree(d)
+                            run([solver], case, f"log.run.{i}")
+                            timed.append((times(case/f"log.run.{i}")[1], i))
+                        # the median run's log is the one reported below
+                        timed.sort()
+                        shutil.copy(case/f"log.run.{timed[len(timed)//2][1]}", case/"log.run")
+                        ph = phases(case/"log.run")
                     else:
                         solver, psolver = "foamRun", "GAMG"
                         cpu_pressure(case, spec["p"])
@@ -212,6 +283,8 @@ def main():
                     row = dict(case=name, solver=solver, k=k, cells=cells, mode=mode, cores=n,
                                steps=nst, first_step_s=f"{first:.4g}", per_step_s=f"{per:.4g}",
                                pressure_solver=psolver, gpu=gpu if mode == "gpu" else "", cpu=cpu)
+                    if ph:
+                        row.update(zip(fields[-4:], (f"{x:.4g}" for x in ph)))
                     w.writerow(row)
                     fh.flush()
                     print(f"{name} k={k} cells={cells} {mode}{n}: {per:.4g} s/step", flush=True)

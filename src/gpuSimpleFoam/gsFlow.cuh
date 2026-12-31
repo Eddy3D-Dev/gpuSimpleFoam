@@ -16,9 +16,33 @@ namespace
 
 // ---------------------------------------------------------------- kernels
 
+//- U's boundary: pressureInletOutletVelocity (no tangential velocity) is
+//  directionMixed with valueFraction neg(phi) (I - n n), refValue 0
+__device__ inline void piovFraction(const double* n, const double ph, double* vf)
+{
+    const double ng = ph < 0 ? 1.0 : 0.0;
+    // symmTensor I - sqr(n), times neg(phi): xx xy xz yy yz zz
+    vf[0] = ng*(1.0 - n[0]*n[0]); vf[1] = ng*(0.0 - n[0]*n[1]); vf[2] = ng*(0.0 - n[0]*n[2]);
+    vf[3] = ng*(1.0 - n[1]*n[1]); vf[4] = ng*(0.0 - n[1]*n[2]); vf[5] = ng*(1.0 - n[2]*n[2]);
+}
+
+//- transform(I - vf, U): (I - vf) & U
+__device__ inline void piovValue(const double* vf, const double* u, double* out)
+{
+    const double t[9] =
+    {
+        1.0 - vf[0], 0.0 - vf[1], 0.0 - vf[2],
+        0.0 - vf[1], 1.0 - vf[3], 0.0 - vf[4],
+        0.0 - vf[2], 0.0 - vf[4], 1.0 - vf[5]
+    };
+    for (int i = 0; i < 3; i++) out[i] = t[3*i]*u[0] + t[3*i+1]*u[1] + t[3*i+2]*u[2];
+}
+
 //- U.correctBoundaryConditions(): zero-gradient faces take the cell value,
-//  inletOutlet faces refValue where phi < 0 (else the cell value), symmetry
-//  faces the tangential part of the cell value.  initial: leave inletOutlet
+//  inletOutlet faces refValue where phi < 0 (else the cell value),
+//  pressureInletOutletVelocity faces the normal part of the cell value where
+//  phi < 0 (else the cell value), symmetry faces the tangential part of the
+//  cell value.  initial: leave inletOutlet and pressureInletOutletVelocity
 //  faces at the values read.
 __global__ void kEvalU
 (
@@ -28,7 +52,7 @@ __global__ void kEvalU
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
     if (b >= m.nB) return;
     const int t = m.bUType[b];
-    if (t == GS_FIXED_VALUE || (initial && t == GS_INLET_OUTLET)) return;
+    if (t == GS_FIXED_VALUE || (initial && (t == GS_INLET_OUTLET || t == GS_PIOV))) return;
     const int c = m.bCell[b];
     const double* Uc = U + 3*c;
     if (t == GS_ZERO_GRADIENT)
@@ -39,6 +63,14 @@ __global__ void kEvalU
     {
         const double vf = phiB[b] < 0 ? 1.0 : 0.0;
         for (int j = 0; j < 3; j++) Ub[3*b+j] = vf*m.bURef[3*b+j] + (1.0 - vf)*Uc[j];
+    }
+    else if (t == GS_PIOV)
+    {
+        double n[3], vf[6], val[3];
+        for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+        piovFraction(n, phiB[b], vf);
+        piovValue(vf, Uc, val);
+        for (int j = 0; j < 3; j++) Ub[3*b+j] = 0.0 + val[j];
     }
     else
     {
@@ -59,9 +91,19 @@ __device__ inline void limitFace
 )
 {
     // cellLimitedGrad::limitFaceCmpt with minmod: r = maxDelta/extrapolate
-    // where extrapolate > small (minDelta where < -small), limiter min(r, 1)
-    if (ext > 2.220446049250313e-16) lim = fmin(lim, fmin(mx/ext, 1.0));
-    else if (ext < -2.220446049250313e-16) lim = fmin(lim, fmin(mn/ext, 1.0));
+    // where extrapolate > small (minDelta where < -small), limiter min(r, 1).
+    // r >= 1 exactly when maxDelta >= extrapolate (minDelta <= extrapolate),
+    // and lim never exceeds 1, so the FP64 division (slow on cards with
+    // reduced double rate) is made only where it can lower lim; a NaN
+    // leaves lim alone either way, as fmin does
+    if (ext > 2.220446049250313e-16)
+    {
+        if (mx < ext) lim = fmin(lim, fmin(mx/ext, 1.0));
+    }
+    else if (ext < -2.220446049250313e-16)
+    {
+        if (mn > ext) lim = fmin(lim, fmin(mn/ext, 1.0));
+    }
 }
 
 __global__ void kLimitGradVec
@@ -405,8 +447,16 @@ __global__ void kUFaces
     // Interpolating nuEff and dev2(T(grad(U))) separately (OpenFOAM 13/14,
     // OpenFOAM-13#2) pairs one cell's large nuEff with the neighbour's large
     // velocity gradient and blows up realizableKE at facade-ground corners.
+    // ctl.stressSeparate takes that form all the same (gpuFluidFoam, kEpsilon
+    // only, to agree with foamRun).
     double Gnu[9], sd[3];
-    for (int k = 0; k < 9; k++) Gnu[k] = wf*nuO*G[9*o+k] + (1.0 - wf)*nuN*G[9*n+k];
+    for (int k = 0; k < 9; k++)
+    {
+        Gnu[k] =
+            ctl.stressSeparate
+          ? nuf*Gf[k]
+          : wf*nuO*G[9*o+k] + (1.0 - wf)*nuN*G[9*n+k];
+    }
     sDotDev2T(m.Sf + 3*f, Gnu, sd);
     for (int j = 0; j < 3; j++) e[j] += sd[j];
 
@@ -451,6 +501,28 @@ __global__ void kUBFaces
             }
             break;
         }
+        case GS_PIOV:
+        {
+            // directionMixed (transformFvPatchField): diag = sqrt(|vf_ii|);
+            // vic = 1 - diag, vbc = Ub - vic Uc, gic = -dc diag,
+            // gbc = snGrad() - gic Uc, snGrad() = ((I - vf) & Uc - Uc) dc
+            const int c = m.bCell[b];
+            const double* uc = U + 3*c;
+            double n[3], vf[6], val[3];
+            for (int i = 0; i < 3; i++) n[i] = m.bSf[3*b+i]/m.bMagSf[b];
+            piovFraction(n, ph, vf);
+            piovValue(vf, uc, val);
+            const double dg[3] = {sqrt(fabs(vf[0])), sqrt(fabs(vf[3])), sqrt(fabs(vf[5]))};
+            for (int j = 0; j < 3; j++)
+            {
+                vic[j] = 1.0 - dg[j];
+                vbc[j] = ub[j] - vic[j]*uc[j];
+                gic[j] = -dc*dg[j];
+                const double sn = ((0.0 + val[j]) - uc[j])*dc;
+                gbc[j] = sn - gic[j]*uc[j];
+            }
+            break;
+        }
         case GS_SYMMETRY:
         {
             // basicSymmetry: snGradTransformDiag = |n| componentwise
@@ -492,7 +564,7 @@ __global__ void kUCells
     const DMesh m, const gsControls ctl, const double* phi, const double* phiB,
     const double* U, UCoeffs u, const double rDeltaT = 0, const double* U0 = nullptr,
     const double cT = 1, const double cT0 = 1, const double cT00 = 0, const double* U00 = nullptr,
-    const double* sp = nullptr
+    const double* sp = nullptr, const double* porRho = nullptr, const double porMu = 0
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -543,15 +615,18 @@ __global__ void kUCells
     }
 
     // porosityForce, DarcyForchheimer, summed over the zones:
-    // Cd = nu D + |U| F; diag += V tr(Cd), source -= V (Cd - I tr(Cd)).U
+    // Cd = nu D + |U| F; diag += V tr(Cd), source -= V (Cd - I tr(Cd)).U;
+    // in the compressible equation (porRho) Cd = mu D + rho |U| F
     if (ctl.porosity && m.porCell[c])
     {
         const double* uc = U + 3*c;
         const double* D9 = m.porD + 9*c;
         const double* F9 = m.porF + 9*c;
-        const double mU = sqrt(uc[0]*uc[0] + uc[1]*uc[1] + uc[2]*uc[2]);
+        const double magU = sqrt(uc[0]*uc[0] + uc[1]*uc[1] + uc[2]*uc[2]);
+        const double mu = porRho ? porMu : ctl.nu;
+        const double mU = porRho ? porRho[c]*magU : magU;
         double Cd[9];
-        for (int k = 0; k < 9; k++) Cd[k] = ctl.nu*D9[k] + mU*F9[k];
+        for (int k = 0; k < 9; k++) Cd[k] = mu*D9[k] + mU*F9[k];
         const double tr = Cd[0] + Cd[4] + Cd[8];
         const double V = m.V[c];
         D0 += V*tr;
@@ -773,7 +848,8 @@ __global__ void kJacobiRes3
         xNew = jr.r[(i + 1) % 3];
     }
     int mode[3];
-    for (int k = 0; k < 3; k++) mode[k] = jStop(js, acc, 9, k, i);
+    double mean[3];
+    jStopBlock<3>(js, acc, 9, 0, 3, i, m.nC, mode, mean);
     if (mode[0] == 2 && mode[1] == 2 && mode[2] == 2) return;
     if (c == 0)
     {
@@ -805,7 +881,7 @@ __global__ void kJacobiRes3
             const double d = diag[3*c + k];
             const double rs = rowSum[3*c + k];
             const double bk = b[k*m.nC + c];
-            const double xRef = acc[9*i + 3*k + 2]/m.nC;
+            const double xRef = mean[k];
             const double Ax = d*x[3*c + k] + off[k];
             const double sA = rs*xRef;
             v[3*k] = fabs(bk - Ax);
@@ -1177,6 +1253,47 @@ __global__ void kBFlux
     phiB[b] = phiHbyAB[b] - (pic[b]*p[m.bCell[b]] - pbc[b]);
 }
 
+//- p's totalPressure faces (kinematic p), OpenFOAM's
+//  totalPressureFvPatchScalarField::updateCoeffs on building the pressure
+//  equation: p0 + K0mKp with K0mKp = -0.5 neg(phi) |U_b|^2 (neg strict);
+//  then the Laplacian's boundary coefficient of the new value, as kPBFaces
+//  sets it for a fixed value (pbc = -gb p_b, pic = -gb)
+__global__ void kTotalPB
+(
+    const int n, const int* faces, const double* p0, const double* phiB,
+    const double* Ub, const double* pic, double* pb, double* pbc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    const double* u = Ub + 3*b;
+    const double ng = phiB[b] < 0 ? 1.0 : 0.0;
+    const double mU = u[0]*u[0] + u[1]*u[1] + u[2]*u[2];
+    const double v = p0[i] + (-0.5*ng)*mU;
+    pb[b] = v;
+    pbc[b] = pic[b]*v;
+}
+
+//- The totalPressure values at the start of the iteration (prevIter)
+__global__ void kTotalSave(const int n, const int* faces, const double* pb, double* prev)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) prev[i] = pb[faces[i]];
+}
+
+//- p.relax() on the totalPressure faces: p_b = prev + alpha (p_b - prev)
+__global__ void kTotalRelax
+(
+    const int n, const int* faces, const double alpha, const double* prev, double* pb
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    pb[b] = prev[i] + alpha*(pb[b] - prev[i]);
+}
+
 //- p = pPrev + alpha (p - pPrev)
 __global__ void kRelaxP(const int n, const double alpha, const double* pPrev, double* p)
 {
@@ -1273,6 +1390,91 @@ __global__ void kPseudoTime
         Dk[3*c+j] += add;
         B[3*c+j] += add*u[j];
     }
+}
+
+//- flowRateOutletVelocity::updateValues: acc[0] += |Sf| max(n.U, 0) over the
+//  n faces of a patch, U the cell's
+__global__ void kFlowOutSum
+(
+    const DMesh m, const int n, const int* faces, const double* U, double* acc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double q = 0;
+    if (i < n)
+    {
+        const int b = faces[i];
+        const double* Sf = m.bSf + 3*b;
+        const double* u = U + 3*m.bCell[b];
+        q = fmax(Sf[0]*u[0] + Sf[1]*u[1] + Sf[2]*u[2], 0.0);
+    }
+    blockAdd2(q, 0.0, acc);
+}
+
+//- ... and the value: the cell's U with the normal part mult max(n.U, 0) + add
+__global__ void kFlowOutSet
+(
+    const DMesh m, const int n, const int* faces, const double* U,
+    const double mult, const double add, double* Ub
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int b = faces[i];
+    const double* u = U + 3*m.bCell[b];
+    double nf[3];
+    for (int j = 0; j < 3; j++) nf[j] = m.bSf[3*b+j]/m.bMagSf[b];
+    const double un = nf[0]*u[0] + nf[1]*u[1] + nf[2]*u[2];
+    const double unNew = fmax(un, 0.0)*mult + add;
+    for (int j = 0; j < 3; j++) Ub[3*b+j] = u[j] - un*nf[j] + unNew*nf[j];
+}
+
+//- meanVelocityForce::constrain(eqn): the source V gradP dir in its cells
+__global__ void kForceSource
+(
+    const DMesh m, const int n, const int* cells, const double gx,
+    const double gy, const double gz, double* B
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = cells[i];
+    B[3*c] += m.V[c]*gx;
+    B[3*c+1] += m.V[c]*gy;
+    B[3*c+2] += m.V[c]*gz;
+}
+
+//- meanVelocityForce::constrain(U): acc[0] += V rAU, acc[1] += V dir.U
+__global__ void kForceSums
+(
+    const DMesh m, const int n, const int* cells, const double* rAU,
+    const double* U, const double dx, const double dy, const double dz, double* acc
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double a = 0, u = 0;
+    if (i < n)
+    {
+        const int c = cells[i];
+        a = m.V[c]*rAU[c];
+        u = m.V[c]*(dx*U[3*c] + dy*U[3*c+1] + dz*U[3*c+2]);
+    }
+    blockAdd2(a, u, acc);
+}
+
+//- ... and the correction: U += dir rAU dGradP
+__global__ void kForceAdd
+(
+    const int n, const int* cells, const double* rAU, const double gx,
+    const double gy, const double gz, double* U
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = cells[i];
+    U[3*c] += rAU[c]*gx;
+    U[3*c+1] += rAU[c]*gy;
+    U[3*c+2] += rAU[c]*gz;
 }
 
 __global__ void kLimitMagCells
