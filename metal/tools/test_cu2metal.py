@@ -151,7 +151,8 @@ class Kernels(unittest.TestCase):      # rules 4 and 7
                "  e[threadIdx.x] = ctl.stressSeparate ? a[0] : a[1];\n"
                "}\n")
         _, msl, _ = tr(src, "gsFlow.cuh")
-        self.assertIn("(ctl.stressSeparate || !GSM_CELL_DIVDEVTAU)", msl)
+        self.assertIn("(!GSM_CELL_DIVDEVTAU)", msl)
+        self.assertNotIn("ctl.stressSeparate ?", msl)
         with self.assertRaises(c.Unsupported):
             tr(src.replace("stressSeparate", "other"), "gsFlow.cuh")
 

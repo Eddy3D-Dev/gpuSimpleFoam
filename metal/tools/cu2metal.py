@@ -763,11 +763,14 @@ class Translator:
                 if nrow != 1:
                     self.err(item.file, item.line, "the row of a GSAMG_ROW kernel is not its thread's index")
             if name == "kUFaces":
-                # the build may ask for OpenFOAM 14's form everywhere (GS_CELL_DIVDEVTAU
-                # in Allwmake, GS_OF14_DIVDEVTAU at run time)
+                # A Mac build takes the form of the OpenFOAM it is built against, whatever the
+                # host asks for: macfoam's OpenFOAM interpolates nuEff*grad(U) (OpenFOAM 12's
+                # form, GS_CELL_DIVDEVTAU in Allwmake), stock OpenFOAM 14 the two separately
+                # (GS_OF14_DIVDEVTAU=1 at run time). gpuFluidFoam asks for OpenFOAM 14's form
+                # to agree with a stock foamRun; on a Mac that broke agreement with its foamRun.
                 kbody, nrep = re.subn(
                     r"\bctl\.stressSeparate\b",
-                    "(ctl.stressSeparate || !GSM_CELL_DIVDEVTAU)", kbody)
+                    "(!GSM_CELL_DIVDEVTAU)", kbody)
                 if nrep != 1:
                     self.err(item.file, item.line, "kUFaces divDevTau pattern changed upstream")
             out.append(kbody + "\n")
