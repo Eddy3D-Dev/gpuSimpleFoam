@@ -34,6 +34,12 @@ rc=0
 python3 "$here/../validate/compare.py" foamRun control --tol $limit > log.compareControl || rc=$?
 grep -q '^T ' log.compareControl || { cat log.compareControl; exit 1; }
 [ $rc = 1 ] || { echo "the comparison does not see 250 W in place of 300 W"; exit 1; }
-python3 "$here/../validate/compare.py" foamRun gpuFluidFoam --tol $limit
+python3 "$here/../validate/compare.py" foamRun gpuFluidFoam --tol $limit || {
+    # where it goes wrong, and from which iteration on
+    for t in 1 2 3 4 5; do
+        python3 "$here/../validate/compare.py" foamRun gpuFluidFoam --time $t --worst 4
+    done
+    exit 1
+}
 grep "Pressure gradient" log.foamRun | tail -1
 grep "Pressure gradient" log.gpuFluidFoam | tail -1

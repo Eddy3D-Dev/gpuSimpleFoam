@@ -2,3 +2,5 @@ lnInclude/
 **/Make/linux64*
 **/Make/win64*
 **/Make/*/
+__pycache__/
+metal/build/

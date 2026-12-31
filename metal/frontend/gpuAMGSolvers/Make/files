@@ -1,0 +1,3 @@
+../../../src/gpuAMGSolvers/gpuAMGSolver.C
+
+LIB = $(FOAM_USER_LIBBIN)/libgpuAMGSolvers

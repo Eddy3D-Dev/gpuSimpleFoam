@@ -253,7 +253,11 @@ __global__ void kGasProps
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     const GasThermo th = fGasMix(mix, Y, n, i);
-    gProps(mix, th, Y, n, i, T[i], psi[i], mu[i], alphahe[i]);
+    double psiv, muv, alphav;   // Metal: no reference to device memory
+    gProps(mix, th, Y, n, i, T[i], psiv, muv, alphav);
+    psi[i] = psiv;
+    mu[i] = muv;
+    alphahe[i] = alphav;
 }
 
 //- PsiThermo::calculate(), cells
@@ -268,7 +272,11 @@ __global__ void kGasThermoCells
     const GasThermo th = fGasMix(mix, Y, n, c);
     const double Tc = gT(th, h[c], T[c]);
     T[c] = Tc;
-    gProps(mix, th, Y, n, c, Tc, psi[c], mu[c], alphahe[c]);
+    double psiv, muv, alphav;   // Metal: no reference to device memory
+    gProps(mix, th, Y, n, c, Tc, psiv, muv, alphav);
+    psi[c] = psiv;
+    mu[c] = muv;
+    alphahe[c] = alphav;
 }
 
 //- PsiThermo::calculate(), boundary faces: where T fixes its value, h from
@@ -294,7 +302,11 @@ __global__ void kGasThermoB
     {
         Tb[b] = gT(th, hb[b], Tb[b]);
     }
-    gProps(mix, th, Yb, nB, b, Tb[b], psib[b], mub[b], alphaheb[b]);
+    double psiv, muv, alphav;   // Metal: no reference to device memory
+    gProps(mix, th, Yb, nB, b, Tb[b], psiv, muv, alphav);
+    psib[b] = psiv;
+    mub[b] = muv;
+    alphaheb[b] = alphav;
 }
 
 //- The energy boundary conditions' updateCoeffs, as a mixed condition

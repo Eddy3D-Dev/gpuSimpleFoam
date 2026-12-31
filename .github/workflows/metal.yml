@@ -1,0 +1,39 @@
+# The Metal build on GitHub's Apple silicon runner: translator tests, compile, and the
+# ventilated room against foamRun. The runner's GPU is a virtual one: no speeds from here.
+name: Metal
+on:
+  pull_request:
+    paths: ['src/**', 'metal/**', 'tests/ventilatedRoom/**', '.github/workflows/metal.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metal:
+    # Two runner generations: GitHub's Mac queue is sometimes full for one of them.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Translator tests
+        run: python3 metal/tools/test_cu2metal.py
+      - name: OpenFOAM 14
+        run: brew install eigen macfoam/openfoam/openfoam@14
+      - name: Build
+        run: openfoam14 metal/Allwmake
+      - name: Every kernel compiles
+        run: metal/build/mslCompile metal/build/all/*.msl
+      - name: Ventilated room
+        run: openfoam14 tests/ventilatedRoom/run.sh "$RUNNER_TEMP/room" single
+      - name: Package
+        run: openfoam14 metal/package.sh "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpuSimpleFoam-${{ matrix.os }}
+          path: ${{ runner.temp }}/package/gpuSimpleFoam-mac.zip
+      - name: Logs
+        if: failure()
+        run: tail -n 60 "$RUNNER_TEMP"/room/log.* || true

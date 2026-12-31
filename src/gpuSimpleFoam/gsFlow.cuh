@@ -387,28 +387,25 @@ __global__ void kUFaces
         }
         if (ctl.convection == GS_LINEAR_UPWIND_V)
         {
-            // Exact OpenFOAM linearUpwindV directional limiter (linearUpwindV.C)
-            const double wMax = fromOwner ? (1.0 - wf) : wf;
-            const double sgn = fromOwner ? 1.0 : -1.0;
-            double maxCorr[3];
-            double sfCorrs = 0.0, maxCorrs = 0.0;
+            // linearUpwindV::correction: limit the whole vector, so that its
+            // part along the linear scheme's correction, maxCorr, does not
+            // exceed that correction, and drop it where the two oppose
+            const double wMax = fromOwner ? 1.0 - wf : wf;
+            const int cd = fromOwner ? n : o;
+            double corr2 = 0, maxCorr = 0;
             for (int j = 0; j < 3; j++)
             {
-                maxCorr[j] = wMax*sgn*(U[3*n+j] - U[3*o+j]);
-                sfCorrs += cj[j]*cj[j];
-                maxCorrs += cj[j]*maxCorr[j];
+                corr2 += cj[j]*cj[j];
+                maxCorr += cj[j]*(wMax*(U[3*cd+j] - U[3*cu+j]));
             }
-            if (sfCorrs > 0.0)
+            if (corr2 > 0)
             {
-                if (maxCorrs < 0.0)
-                {
-                    cj[0] = cj[1] = cj[2] = 0.0;
-                }
-                else if (sfCorrs > maxCorrs)
-                {
-                    const double lim = maxCorrs/(sfCorrs + 1.0e-300);
-                    cj[0] *= lim; cj[1] *= lim; cj[2] *= lim;
-                }
+                // + vSmall: numeric_limits<double>::min()
+                const double lim =
+                    maxCorr < 0 ? 0.0
+                  : corr2 > maxCorr ? maxCorr/(corr2 + 2.2250738585072014e-308)
+                  : 1.0;
+                for (int j = 0; j < 3; j++) cj[j] *= lim;
             }
         }
         for (int j = 0; j < 3; j++) e[j] -= ph*cj[j];

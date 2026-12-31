@@ -1,0 +1,7 @@
+EXE_INC = \
+    -I../../../src/gpuAMGSolvers \
+    -I../../../src/gpuSimpleFoam
+
+LIB_LIBS = \
+    -lOpenFOAM \
+    -L$(FOAM_USER_LIBBIN) -lgpuSimple -Wl,-rpath,$(FOAM_USER_LIBBIN)

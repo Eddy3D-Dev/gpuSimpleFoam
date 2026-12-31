@@ -95,6 +95,7 @@ def main():
     ap.add_argument("--fields", nargs="*", help="fields (default: every volume field in both)")
     ap.add_argument("--tol", type=float, help="fail when max|diff|/range is above this")
     ap.add_argument("--exact", action="store_true", help="fail unless every value is equal")
+    ap.add_argument("--worst", type=int, default=0, metavar="N", help="also print the rms and the N worst cells of each field")
     args = ap.parse_args()
 
     ta, tb = times(args.a), times(args.b)
@@ -134,6 +135,14 @@ def main():
         same = va == vb
         print(f"{f:<10} {na:>9} {dmax:>12.4e} {rng:>12.4e} {rel:>11.3e}  {'yes' if same else 'no'}"
               + ("" if finite else "  NON-FINITE"))
+        if args.worst and va and rng > 0:
+            nc = len(va)//na
+            diff = [max(abs(va[i + k] - vb[i + k]) for k in range(nc)) for i in range(0, len(va), nc)]
+            rms = math.sqrt(sum(d*d for d in diff)/na)/rng
+            top = sorted(range(na), key=diff.__getitem__, reverse=True)[:args.worst]
+            print(f"           rms/range {rms:.2e}, above 1e-3: {sum(d > 1e-3*rng for d in diff)}, worst "
+                  + ", ".join(f"{i}: {diff[i]/rng:.1e} ({'/'.join(f'{v:.6g}' for v in va[i*nc:i*nc + nc])}"
+                              f" vs {'/'.join(f'{v:.6g}' for v in vb[i*nc:i*nc + nc])})" for i in top))
         if not finite or (args.exact and not same) or (args.tol is not None and rel > args.tol):
             bad = True
     sys.exit(1 if bad else 0)

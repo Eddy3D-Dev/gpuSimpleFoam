@@ -77,7 +77,7 @@ enum gsConvection
     GS_UPWIND = 0,
     GS_LINEAR = 1,
     GS_LINEAR_UPWIND = 2,
-    GS_LINEAR_UPWIND_V = 3
+    GS_LINEAR_UPWIND_V = 3        /* linearUpwind with linearUpwindV's limiter */
 };
 
 /* Mesh, as OpenFOAM sees it.  Vectors are interleaved xyz (3 per item). */

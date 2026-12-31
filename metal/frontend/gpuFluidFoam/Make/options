@@ -1,0 +1,12 @@
+# gpuFluidFoam's unmodified front end against the Metal libgpuSimple (steady runs)
+EXE_INC = \
+    -I../../../src/gpuSimpleFoam \
+    -I$(LIB_SRC)/MomentumTransportModels/momentumTransportModels/lnInclude \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude
+
+EXE_LIBS = \
+    -lmomentumTransportModels \
+    -lfiniteVolume \
+    -lmeshTools \
+    -L$(FOAM_USER_LIBBIN) -lgpuSimple -Wl,-rpath,@loader_path/../lib
