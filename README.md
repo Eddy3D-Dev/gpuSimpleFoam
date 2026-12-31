@@ -688,6 +688,11 @@ The viscous stress on a face is OpenFOAM 14's `interpolate(nuEff)` times
 `interpolate(dev2(T(grad(U))))` here (`gsControls.stressSeparate`); gpuSimpleFoam keeps
 OpenFOAM 12's cell product.
 
+An OpenFOAM 14 patched to that cell product (Eddy3D's image and Linux install) needs
+`GS_CELL_DIVDEVTAU=1` in the environment of `wmake src/gpuFluidFoam`. Without it
+`tests/ventilatedRoom` is 1.2e-2 of the range of U from that `foamRun`; with it 6e-12 in every
+field (CPU build of `tests/cpu` on arm64, not a card).
+
 **A ventilated room.** A 6 x 4 x 3 m room (13,300 to 13,700 snappyHexMesh cells, perfectGas,
 `kEpsilon`, first-order upwind) with a supply of 200 L/s at 291 K, an open outlet and walls
 at 296 K, solved in the CPU build of `tests/cpu`, not on a card. Tolerances 1e-13, five

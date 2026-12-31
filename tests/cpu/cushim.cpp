@@ -20,8 +20,44 @@ cushim_switch:
     popq %r15; popq %r14; popq %r13; popq %r12; popq %rbx; popq %rbp
     ret
 )");
+const int savedRegisters = 6;
+#elif defined(__aarch64__)
+asm(R"(
+.text
+.globl cushim_switch
+cushim_switch:
+    sub sp, sp, #176
+    stp d8, d9, [sp]
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    stp x19, x20, [sp, #64]
+    stp x21, x22, [sp, #80]
+    stp x23, x24, [sp, #96]
+    stp x25, x26, [sp, #112]
+    stp x27, x28, [sp, #128]
+    str x29, [sp, #144]
+    str x30, [sp, #160]
+    mov x9, sp
+    str x9, [x0]
+    mov sp, x1
+    ldp d8, d9, [sp]
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp x19, x20, [sp, #64]
+    ldp x21, x22, [sp, #80]
+    ldp x23, x24, [sp, #96]
+    ldp x25, x26, [sp, #112]
+    ldp x27, x28, [sp, #128]
+    ldr x29, [sp, #144]
+    ldr x30, [sp, #160]
+    add sp, sp, #176
+    ret
+)");
+const int savedRegisters = 20;   // slots under the return address, the padding to 16 bytes included
 #else
-#error "cushim.cpp has a stack switch for x86-64 only"
+#error "cushim.cpp has a stack switch for x86-64 and arm64 only"
 #endif
 extern "C" void cushim_switch(void** from, void* to);
 
@@ -92,7 +128,7 @@ void runBlock(const int threads)
         );
         *--top = nullptr;
         *--top = reinterpret_cast<void*>(entry);
-        for (int r = 0; r < 6; r++) *--top = nullptr;
+        for (int r = 0; r < savedRegisters; r++) *--top = nullptr;
         sch.sp[t] = top;
         run(t);
         if (sch.state[t] != done)

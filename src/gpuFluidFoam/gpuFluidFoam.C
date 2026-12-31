@@ -896,7 +896,7 @@ int main(int argc, char *argv[])
     gsControls ctl;
     std::memset(&ctl, 0, sizeof(ctl));
     ctl.nu = 0;
-    ctl.stressSeparate = 1;   // OpenFOAM 14's linearViscousStress
+    ctl.stressSeparate = !GS_CELL_DIVDEVTAU;   // as the linearViscousStress of the OpenFOAM at hand (Make/options)
     ctl.porosity = porCell.empty() ? 0 : 1;
     ctl.convection = convectionU;
     ctl.bounded = boundedU ? 1 : 0;
